@@ -41,7 +41,7 @@ async function setup(t, overrides = {}, storage = new Map(), propOverrides = {})
   bindings.onMounted = fn => { mount = fn }; bindings.onBeforeUnmount = fn => { unmount = fn }
   bindings.downloadDesignText = payload => { downloads.push(copy(payload)) }
   const scope = vue.effectScope()
-  const state = scope.run(() => new Function(...Object.keys(bindings), `${script}\nreturn {active,contexts,iframeEl,group,panelOpen,dirty,dirtySource,undoAvailable,redoAvailable,passCount,failureCount,canvasStyle,aiDiff,statusLabel,entryRuntime,suggestedService,connectSuggestedService,suggestedApi,connectSuggestedApi,disconnectApi,loadInfo,loadPreview,activate,retry,receive,setMode,setDevice,setViewport,applyDeclarations,applyStyleDraft,resetSelected,resetRule,undo,redo,saveStyles,requestAi,receiveAi,applyAi,dismissAi,addCheck,addChecks,updateCheck,changeCheckState,setCheckState,removeCheck,persistLocal,discardAndReload,frameLoaded,navigatePreview,refreshLayers,selectLayer,clearCanvasSelection,resetProperty,changeProperty,canvasViewport,workspaceEl,viewportSize,zoomLevel,frameSize,setZoom,fitCanvas,focusSelection,onCanvasWheel,beginPan,movePan,endPan,onDesignKey,releaseSpace,spaceHeld,panning,layersOpen,panToolActive,selectionAncestors,toggleLayers,toggleProperties,savePreset,applyPreset,removePreset,exportCss,copyCss,exportChecks,syncInteraction,cancelTransform,receiveTransform,transformInProgress}`)(...Object.values(bindings)))
+  const state = scope.run(() => new Function(...Object.keys(bindings), `${script}\nreturn {active,contexts,iframeEl,sourceLayoutEl,panShieldEl,bindSourceFrame,onSourceSaved,group,panelOpen,dirty,dirtySource,undoAvailable,redoAvailable,passCount,failureCount,canvasStyle,aiDiff,statusLabel,entryRuntime,suggestedService,connectSuggestedService,suggestedApi,connectSuggestedApi,disconnectApi,loadInfo,loadPreview,activate,retry,receive,setMode,setDevice,setViewport,applyDeclarations,applyStyleDraft,resetSelected,resetRule,undo,redo,saveStyles,requestAi,receiveAi,applyAi,dismissAi,addCheck,addChecks,updateCheck,changeCheckState,setCheckState,removeCheck,persistLocal,discardAndReload,frameLoaded,navigatePreview,refreshLayers,selectLayer,clearCanvasSelection,resetProperty,changeProperty,canvasViewport,workspaceEl,viewportSize,zoomLevel,frameSize,setZoom,fitCanvas,focusSelection,onCanvasWheel,beginPan,movePan,endPan,onDesignKey,releaseSpace,spaceHeld,panning,layersOpen,panToolActive,selectionAncestors,toggleLayers,toggleProperties,savePreset,applyPreset,removePreset,exportCss,copyCss,exportChecks,syncInteraction,cancelTransform,receiveTransform,transformInProgress,editAddress,changeEntry,frontendAddressNote,apiAddressNote}`)(...Object.values(bindings)))
   const frameWindow = vue.markRaw({ postMessage: (message, target) => posted.push({ message: copy(message), target }) })
   state.iframeEl.value = { contentWindow: frameWindow }
   mount?.()
@@ -67,14 +67,118 @@ test('default loads actual project HTML in acceptance mode without any style wri
   assert.deepEqual(fixture.posted.slice(-2).map(item => item.message.type), ['mode', 'styles'])
 })
 
-test('a discovered project API suggestion needs an explicit connection and reaches only that preview configuration', async t => {
+test('native views use the visual editor, protect their XML draft, and save styles per view', async t => {
+  const path = 'stock/views/approval.xml'
+  const views = ['stock.form', 'stock.list'].map(id => ({ path, id, module: 'stock' }))
+  const result = (id, css = '', sha1 = '', revision = 'xml-1') => ({
+    path, view_id: id, native: { model: 'stock' }, revision,
+    visualStyle: { css, sha1, path: id + '.css', scope: 'pl-view-0123456789abcdef', manifestPath: 'stock/__manifest__.py' },
+  })
+  const fixture = await setup(t, {
+    designInfo: async () => ({ entries: [], supports_source_layouts: true }),
+    designSourceLayouts: async () => ({ views, default_id: views[0].id }),
+    designSourceLayout: async (_, __, id) => result(id),
+    saveDesignSourceStyles: async (_, data) => result(data.view_id, data.css, 'css-2', 'xml-3'),
+  })
+  await settle()
+  const { state, storage, calls } = fixture
+  const model = state.active.value
+  assert.equal(model.preview.nativeId, 'stock.form')
+  assert.equal(model.mode, 'edit')
+  state.bindSourceFrame(state.iframeEl.value)
+  fixture.message('ready')
+  const channel = model.channel
+  await state.changeEntry('source:stock.form')
+  assert.equal(model.channel, channel)
+  assert.equal(model.bridgeReady, true)
+  fixture.select()
+  state.applyDeclarations({ color: '#2255aa' })
+  const draftKey = 'code-agent-native-style-draft:' + JSON.stringify(['a', 'stock.form'])
+  assert.match(storage.get(draftKey), /2255aa/)
+  assert.equal(JSON.parse(storage.get('code-agent-frontend-design-v1:a')).draft, null)
+  await state.changeEntry('source:stock.list')
+  assert.equal(model.sourceId, 'stock.form')
+  model.sourceDirty = true
+  await state.saveStyles()
+  assert.ok(!calls.some(call => call.name === 'saveDesignSourceStyles'))
+  state.onSourceSaved(result('stock.form', '', '', 'xml-2'))
+  model.sourceDirty = false
+  await settle()
+  assert.equal(model.conflict, false)
+  assert.equal(state.dirty.value, true)
+  await state.saveStyles()
+  const payload = calls.find(call => call.name === 'saveDesignSourceStyles').args[1]
+  assert.deepEqual([payload.view_id, payload.path, payload.revision, payload.expected_sha1], ['stock.form', path, 'xml-2', ''])
+  assert.match(payload.css, /2255aa/)
+  assert.equal(state.dirty.value, false)
+  assert.equal(storage.has(draftKey), false)
+  await state.changeEntry('source:stock.list')
+  await settle()
+  assert.equal(model.preview.nativeId, 'stock.list')
+  assert.deepEqual([...model.rules], [])
+  assert.ok(!calls.some(call => call.name === 'designPreview' || call.name === 'saveDesignStyles'))
+})
+
+test('native desktop preview follows the app viewport across panel resizes, zoom, and device changes', async t => {
+  const view = { path: 'orders/views/form.xml', id: 'orders.form', module: 'orders' }
+  const stored = new Map([['code-agent-frontend-design-v1:a', JSON.stringify({ version: 2, zoom: 100 })]])
+  const fixture = await setup(t, {
+    designInfo: async () => ({ entries: [], supports_source_layouts: true }),
+    designSourceLayouts: async () => ({ views: [view], default_id: view.id }),
+    designSourceLayout: async () => ({
+      path: view.path, view_id: view.id, native: { model: 'orders', kind: 'form' }, revision: 'v1',
+      visualStyle: { css: '', sha1: '', path: 'form.css', scope: 'pl-view-0123456789abcdef' },
+    }),
+  }, stored)
+  await settle()
+  const { state } = fixture
+  fixture.browserWindow.innerWidth = 1720
+  fixture.listeners.get('resize')()
+  attachCanvas(fixture, { clientWidth: 1148, clientHeight: 700 })
+  await settle()
+  assert.equal(state.frameSize.value.width, 1720)
+  const scale = () => Number(state.canvasStyle.value.transform.match(/^scale\(([^)]+)\)$/)[1])
+  const initial = scale()
+  assert.ok(initial > .5 && initial < .65, 'both the sheet and the right-side chatter fit in the available width')
+  nearly(scale() * 100, state.zoomLevel.value)
+  state.bindSourceFrame(state.iframeEl.value)
+  fixture.message('ready')
+  const interaction = fixture.posted.filter(({message}) => message.type === 'interaction').at(-1).message
+  nearly(interaction.zoom, initial * 100)
+
+  attachCanvas(fixture, { clientWidth: 1190, clientHeight: 700 })
+  await settle()
+  assert.equal(state.frameSize.value.width, 1720, 'opening or closing an inspector must not change the native breakpoint')
+  assert.ok(scale() > initial)
+  await state.setZoom(100)
+  assert.equal(scale(), 1)
+  attachCanvas(fixture, { clientWidth: 1020, clientHeight: 700 })
+  await settle()
+  assert.equal(scale(), 1, '1:1 remains an actual pixel-for-pixel view')
+  await state.fitCanvas()
+  assert.ok(scale() < 1)
+  state.setDevice('tablet')
+  assert.equal(state.frameSize.value.width, 768)
+  state.setDevice('phone')
+  assert.equal(state.frameSize.value.width, 390)
+  state.setViewport({ width: 1399, height: 800 })
+  assert.deepEqual(copy(state.frameSize.value), { width: 1399, height: 800 })
+  state.setDevice('fluid')
+  fixture.browserWindow.innerWidth = 1320
+  fixture.listeners.get('resize')()
+  await settle()
+  assert.equal(state.frameSize.value.width, 1320, 'narrowing the host window itself must still change the native breakpoint')
+  assert.equal(fixture.calls.some(call => call.name.startsWith('save')), false)
+})
+
+test('a discovered project API fills its field without connecting until the explicit preview action', async t => {
   const suggested = 'http://127.0.0.1:8080/api/'
   const fixture = await setup(t, {
     designInfo: async () => ({ entries: [{ path: 'index.html', api_suggested_url: suggested }], stylesheet }),
     designPreview: async (pid, payload) => ({ ...preview(pid), api_url: payload.api_url || '', api_proxy_url: payload.api_url ? 'http://127.0.0.1:9000/api/v1/code/frontend-design-api/unit-ticket/' : '' }),
   }); await settle()
   assert.equal(fixture.state.suggestedApi.value, suggested)
-  assert.equal(fixture.state.active.value.apiUrl, '')
+  assert.equal(fixture.state.active.value.apiUrl, suggested)
   assert.equal(Object.hasOwn(fixture.calls.find(call => call.name === 'designPreview').args[1], 'api_url'), false)
   await fixture.state.connectSuggestedApi()
   assert.equal(fixture.calls.filter(call => call.name === 'designPreview').at(-1).args[1].api_url, suggested)
@@ -163,7 +267,7 @@ test('cross-project late preview response cannot replace the current project or 
   assert.equal(fixture.state.active.value.projectId, 'b')
   assert.equal(fixture.state.active.value.selected.selector, '#other')
   assert.match(fixture.state.active.value.document, /b 保存/)
-  assert.match(old.document, /a 保存/)
+  assert.equal(old.document, '', 'an inactive project never accepts a late preview response')
   assert.equal(fixture.calls.filter(call => call.name === 'saveDesignStyles').length, 0)
 })
 
@@ -557,6 +661,133 @@ test('raw source entry shows service requirements without connecting or renderin
   assert.equal(fixture.events.length, 0)
 })
 
+const detectedPreview = (payload, { ready = false, suffix = '', requires = true } = {}) => ({
+  ...preview('discovered'), html: payload.url || !requires ? preview('discovered').html : '',
+  entry_path: payload.entry_path, source_kind: payload.url ? 'dev-server' : 'html',
+  runtime: { ...rawRuntime, requires_dev_server: requires },
+  discovery: {
+    frontend: { url: `http://127.0.0.1:5199/${suffix}`, source: 'frontend/vite.config.ts', ready },
+    api: { url: `http://127.0.0.1:8080/api/${suffix}`, source: 'frontend/vite.config.ts · /api 代理', ready: false },
+  },
+  api_url: payload.api_url || '', api_proxy_url: payload.api_url ? 'http://127.0.0.1:9000/api/v1/code/frontend-design-api/test-ticket/' : '',
+})
+
+test('discovery fills both addresses with provenance and never connects a configured-only service', async t => {
+  const fixture = await setup(t, { designPreview: async (_, payload) => detectedPreview(payload) }); await settle()
+  const state = fixture.state.active.value
+  assert.equal(state.url, 'http://127.0.0.1:5199/')
+  assert.equal(state.apiUrl, 'http://127.0.0.1:8080/api/')
+  assert.equal(state.serviceRequired, true)
+  assert.match(fixture.state.frontendAddressNote.value, /vite.config.ts.*待连接/)
+  assert.match(fixture.state.apiAddressNote.value, /\/api 代理.*待连接/)
+  assert.deepEqual(fixture.calls.filter(call => call.name === 'designPreview').map(call => call.args[1]), [{ entry_path: 'index.html', url: '' }])
+  await fixture.state.loadInfo(); await settle()
+  assert.equal(fixture.calls.filter(call => call.name === 'designPreview').at(-1).args[1].url, '', 'refreshing discovery does not connect the autofilled URL')
+})
+
+test('each entry retains its own manual addresses and explicit clearing survives discovery and remount', async t => {
+  const storage = new Map(), entries = [{ path: 'a/index.html' }, { path: 'b/index.html' }]
+  const overrides = { designInfo: async () => ({ entries }), designPreview: async (_, payload) => detectedPreview(payload, { suffix: payload.entry_path[0] + '/' }) }
+  const fixture = await setup(t, overrides, storage); await settle()
+  fixture.state.editAddress('url', 'http://localhost:6200/manual/')
+  fixture.state.editAddress('apiUrl', 'http://localhost:6201/custom/')
+  fixture.state.active.value.entryPath = 'b/index.html'; await fixture.state.changeEntry(); await settle()
+  assert.equal(fixture.state.active.value.url, 'http://127.0.0.1:5199/b/')
+  assert.equal(fixture.state.active.value.apiUrl, 'http://127.0.0.1:8080/api/b/')
+  const switched = fixture.calls.filter(call => call.name === 'designPreview').at(-1).args[1]
+  assert.deepEqual(switched, { entry_path: 'b/index.html', url: '' })
+  fixture.state.active.value.entryPath = 'a/index.html'; await fixture.state.changeEntry(); await settle()
+  assert.equal(fixture.state.active.value.url, 'http://localhost:6200/manual/')
+  assert.equal(fixture.state.active.value.apiUrl, 'http://localhost:6201/custom/')
+  fixture.state.editAddress('url', '')
+  await fixture.state.disconnectApi(); await fixture.state.loadInfo(); await settle()
+  assert.equal(fixture.state.active.value.url, '')
+  assert.equal(fixture.state.active.value.apiUrl, '')
+  fixture.dispose()
+  const restored = await setup(t, overrides, storage); await settle()
+  assert.equal(restored.state.active.value.url, '')
+  assert.equal(restored.state.active.value.apiUrl, '')
+  assert.match(restored.state.frontendAddressNote.value, /已清空/)
+  assert.match(restored.state.apiAddressNote.value, /已断开/)
+  assert.equal(restored.calls.filter(call => call.name === 'designPreview').length, 1)
+})
+
+test('a ready integration service connects once and a discovery refresh cannot create an automatic retry loop', async t => {
+  const fixture = await setup(t, { designPreview: async (_, payload) => detectedPreview(payload, { ready: true }) }); await settle()
+  assert.equal(fixture.calls.filter(call => call.name === 'designPreview').length, 2)
+  assert.equal(fixture.state.active.value.loadedUrl, 'http://127.0.0.1:5199/')
+  assert.match(fixture.state.frontendAddressNote.value, /已连接/)
+  assert.match(fixture.state.apiAddressNote.value, /已配置只读接口/)
+  await fixture.state.loadInfo(); await settle()
+  assert.equal(fixture.calls.filter(call => call.name === 'designPreview').length, 3, 'only discovery is retried, not the automatic connection')
+})
+
+test('failed ready-service connection is bounded and an ordinary HTML page never jumps into a discovered dev server', async t => {
+  const fixture = await setup(t, { designPreview: async (_, payload) => {
+    if (payload.url) throw new Error('开发服务已退出')
+    return detectedPreview(payload, { ready: true })
+  } }); await settle()
+  assert.equal(fixture.calls.filter(call => call.name === 'designPreview').length, 2)
+  assert.match(fixture.state.active.value.loadError, /已退出/)
+  await fixture.state.loadInfo(); await settle()
+  assert.equal(fixture.calls.filter(call => call.name === 'designPreview').length, 3)
+  fixture.dispose()
+  const plain = await setup(t, { designPreview: async (_, payload) => detectedPreview(payload, { ready: true, requires: false }) }); await settle()
+  assert.equal(plain.calls.filter(call => call.name === 'designPreview').length, 1)
+  assert.equal(plain.state.active.value.loadedUrl, '')
+  assert.match(plain.state.active.value.document, /discovered 保存/)
+})
+
+test('returning to a project whose pending preview was discarded issues a fresh preview', async t => {
+  const pending = deferred(); let first = true
+  const fixture = await setup(t, { designPreview: async pid => {
+    if (pid === 'a' && first) { first = false; return pending.promise }
+    return preview(pid)
+  } }); await settle()
+  const old = fixture.state.active.value
+  fixture.props.projectId = 'b'; await settle()
+  pending.resolve(preview('obsolete')); await settle()
+  assert.equal(old.document, '')
+  assert.equal(old.loaded, false)
+  fixture.props.projectId = 'a'; await settle()
+  assert.match(fixture.state.active.value.document, /a 保存/)
+  assert.equal(fixture.calls.filter(call => call.name === 'designPreview' && call.args[0] === 'a').length, 2)
+})
+
+test('entry switching drops a pending discovery response and preserves manual input entered during discovery', async t => {
+  const pending = deferred()
+  const fixture = await setup(t, {
+    designInfo: async () => ({ entries: [{ path: 'a/index.html' }, { path: 'b/index.html' }] }),
+    designPreview: async (_, payload) => payload.entry_path === 'a/index.html' ? pending.promise : detectedPreview(payload, { suffix: 'b/' }),
+  }); await settle()
+  fixture.state.active.value.entryPath = 'b/index.html'; await fixture.state.changeEntry(); await settle()
+  pending.resolve(detectedPreview({ entry_path: 'a/index.html', url: '' }, { suffix: 'a/' })); await settle()
+  assert.equal(fixture.state.active.value.runtimeEntry, 'b/index.html')
+  assert.equal(fixture.state.active.value.url, 'http://127.0.0.1:5199/b/')
+  const next = deferred()
+  fixture.stubs.designPreview = () => next.promise
+  const loading = fixture.state.loadInfo(); await settle()
+  fixture.state.editAddress('url', '')
+  fixture.state.editAddress('apiUrl', 'http://localhost:6501/manual/')
+  next.resolve(detectedPreview({ entry_path: 'b/index.html', url: '' }, { ready: true })); await loading; await settle()
+  assert.equal(fixture.state.active.value.url, '')
+  assert.equal(fixture.state.active.value.apiUrl, 'http://localhost:6501/manual/')
+  assert.equal(fixture.calls.filter(call => call.name === 'designPreview').length, 3)
+})
+
+test('entry selection cannot discard a live unsaved design draft', async t => {
+  const fixture = await setup(t); await settle(); fixture.select()
+  fixture.state.applyDeclarations({ color: '#2255aa' })
+  const calls = fixture.calls.length, document = fixture.state.active.value.document
+  fixture.state.active.value.entries.push({ path: 'other/index.html' })
+  fixture.state.active.value.entryPath = 'other/index.html'; await fixture.state.changeEntry(); await settle()
+  assert.equal(fixture.state.active.value.entryPath, 'index.html')
+  assert.equal(fixture.calls.length, calls)
+  assert.equal(fixture.state.active.value.document, document)
+  assert.equal(fixture.state.active.value.rules[0].declarations.color, '#2255aa')
+  assert.match(fixture.state.active.value.notice, /未保存样式/)
+})
+
 test('explicit service connection uses selected project and exits the source requirement state', async t => {
   const fixture = await setup(t, {
     designInfo: async () => ({ entries: [{ path: 'frontend/index.html', runtime: rawRuntime }] }),
@@ -753,6 +984,33 @@ test('canvas shortcuts leave inputs and editable ancestors untouched and support
   assert.equal(prevented, 2)
   fixture.state.onDesignKey(designKey({ key: 'Escape' }))
   assert.equal(fixture.state.active.value.selected, null)
+})
+
+test('native hand drag and wheel pass the remaining distance into the form in iframe pixels', async t => {
+  const fixture = await setup(t); await settle()
+  const { state } = fixture
+  const viewport = attachCanvas(fixture)
+  let top = 10
+  Object.defineProperty(viewport, 'scrollTop', { get: () => top, set: value => { top = Math.max(0, Math.min(20, value)) } })
+  const innerScroll = []
+  state.sourceLayoutEl.value = { scrollContent: data => innerScroll.push(data) }
+  state.bindSourceFrame({ getBoundingClientRect: () => ({ left: 20, top: 40, right: 320, bottom: 240 }) })
+  const model = state.active.value
+  model.preview.nativeId = 'risk'; model.zoom = 200
+  state.setMode('edit'); model.canvasTool = 'pan'
+  await settle()
+  state.panShieldEl.value = vue.markRaw({})
+  const pointer = { button: 0, pointerId: 1, clientX: 70, clientY: 140, preventDefault() {} }
+  state.beginPan(pointer)
+  state.movePan({ ...pointer, clientY: 90 })
+  // Ten pixels fit outside; the forty left over are twenty pixels at 200%.
+  assert.deepEqual(innerScroll, [{ x: 25, y: 50, deltaX: 0, deltaY: 20 }])
+  state.movePan({ ...pointer, clientY: 90 })
+  assert.equal(innerScroll.length, 1)
+  state.endPan()
+  state.onCanvasWheel({ ...pointer, target: state.panShieldEl.value, deltaX: 0, deltaY: 2, deltaMode: 1 })
+  assert.equal(innerScroll.at(-1).deltaY, 16)
+  assert.equal(state.dirty.value, false)
 })
 
 test('space and middle-button panning track only the active pointer and stop on release, hide or mode changes', async t => {

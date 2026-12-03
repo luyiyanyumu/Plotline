@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 
 // Real EditorPane, Vue, Monaco and Chrome; all HTTP APIs and language sockets
 // are isolated fixtures. This never opens a user tab or writes a project file.
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const base = process.argv[2] || 'http://127.0.0.1:5175', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || fileURLToPath(new URL('../.tmp/lsp-performance-browser', import.meta.url)))
 fs.mkdirSync(output, { recursive: true })
@@ -77,7 +77,7 @@ createApp({setup(){return()=>h('div',{id:'app'},[h('header',{class:'fixture-head
 Object.assign(state,{pane,current,highlight,nextTick,files,monaco:ensureMonaco()});
 Object.defineProperty(state,'editor',{get(){return state.monaco.editor.getEditors()[0]}});
 </script></body></html>`
-const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 let page, failure
 try {
   const context = await browser.newContext({ viewport: { width: 1400, height: 940 }, serviceWorkers: 'block' })

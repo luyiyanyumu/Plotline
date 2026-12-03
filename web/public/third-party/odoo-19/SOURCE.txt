@@ -1,0 +1,20 @@
+Odoo Community browser UI, 19.0.20260908
+
+The source for the scripts, field widgets, layouts, stylesheets, templates
+and translations in this directory is distributed in the official package:
+https://nightly.odoo.com/19.0/nightly/deb/odoo_19.0.20260908_all.deb
+SHA-256: 6e643c947355fdf231a180bd51116a1d39de6eff434410122d55799c336f14dc
+The matching official container tag is odoo:19.0-20260908.
+
+Plotline builds the upstream web.assets_backend bundle from the web, mail and uom
+add-on manifests, using Odoo's JavaScript transpiler, original QWeb templates
+and LibSass. The preview loads individual view modules through Odoo's loader
+and supplies transient browser storage. The compiler and adapter are included
+in the Plotline source in scripts/build_odoo_browser_runtime.py,
+scripts/odoo-browser-loader.js and scripts/build_odoo_browser_translations.py.
+
+avatar.png is Odoo's original base/static/img/avatar.png. The isolated browser
+preview uses this local placeholder for simulated user records.
+
+Copyright holders and third-party notices are listed in COPYRIGHT.txt.
+LICENSE.txt contains the Odoo Community license.

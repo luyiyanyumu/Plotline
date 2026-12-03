@@ -11,7 +11,9 @@ $exe = Join-Path $OutputDirectory 'WindowChromeVerification.exe'
 $compile = @('/nologo','/target:winexe','/platform:x64','/utf8output','/main:CodeAgent.DesktopLauncher.WindowChromeVerification',('/out:'+$exe),('/win32manifest:'+(Join-Path $workspace 'desktop\launcher\app.manifest')),
     '/reference:System.dll','/reference:System.Core.dll','/reference:System.Drawing.dll','/reference:System.Windows.Forms.dll','/reference:System.Web.Extensions.dll',
     ('/reference:'+(Join-Path $sdk 'Microsoft.Web.WebView2.Core.dll')),('/reference:'+(Join-Path $sdk 'Microsoft.Web.WebView2.WinForms.dll')),
-    (Join-Path $workspace 'desktop\launcher\Program.cs'),(Join-Path $workspace 'desktop\launcher\WindowChromeVerification.cs'))
+    ('/resource:' + (Join-Path $workspace 'web\public\brand\code-agent-mark.png') + ',CodeAgent.StartupMark.png'),
+    (Join-Path $workspace 'desktop\launcher\Program.cs'),(Join-Path $workspace 'desktop\launcher\NativeResponseBody.cs'),
+    (Join-Path $workspace 'desktop\launcher\StartupSurface.cs'),(Join-Path $workspace 'desktop\launcher\WindowChromeVerification.cs'))
 & $compiler @compile
 if ($LASTEXITCODE -ne 0) { throw 'Native chrome fixture compilation failed.' }
 $fixture = Start-Process -FilePath $exe -ArgumentList ('"' + $OutputDirectory + '" "' + $sdk + '"') -WorkingDirectory $workspace -WindowStyle Hidden -PassThru

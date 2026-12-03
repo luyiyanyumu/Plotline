@@ -57,7 +57,7 @@ internal static class PayloadHarness
         {
             if (args[0] == "self")
             {
-                using (Stream payload = PayloadSource.Open())
+                using (Stream payload = args.Length > 1 ? PayloadSource.OpenAppendedFile(args[1]) : PayloadSource.Open())
                 using (ZipArchive archive = new ZipArchive(payload, ZipArchiveMode.Read))
                 using (StreamReader text = new StreamReader(archive.GetEntry("payload.txt").Open()))
                     Assert(text.ReadToEnd() == "hello from portable payload");
@@ -202,11 +202,11 @@ def test_real_native_exe_uses_streamed_overlay_and_embedded_fallback(harness, tm
     arguments = options + [f"/out:{appended}"] + base_arguments[-2:]
     result = subprocess.run(arguments, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
-    helpers = (ROOT / "scripts/build-windows-installer.ps1").read_text(encoding="utf-8-sig").split("# Build starts here.", 1)[0]
+    helpers = (ROOT / "scripts/append-windows-payload.ps1").read_text(encoding="utf-8-sig")
     driver = tmp_path / "append production payload.ps1"
-    driver.write_text(helpers + "\nAdd-AppendedPayload -ExecutablePath $Root -ArchivePath $ReusePayloadArchive | ConvertTo-Json -Compress\n", encoding="utf-8-sig")
+    driver.write_text("param($Root,$ReusePayloadArchive)\n" + helpers + "\nAdd-AppendedPayload -ExecutablePath $Root -ArchivePath $ReusePayloadArchive | ConvertTo-Json -Compress\n", encoding="utf-8-sig")
     result = subprocess.run([PS, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver),
-                             "-PayloadDirectory", str(tmp_path), "-Root", str(appended), "-ReusePayloadArchive", str(archive)],
+                             "-Root", str(appended), "-ReusePayloadArchive", str(archive)],
                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     content = appended.read_bytes()
@@ -216,3 +216,5 @@ def test_real_native_exe_uses_streamed_overlay_and_embedded_fallback(harness, tm
     assert content[-32:] == hashlib.sha256(archive.read_bytes()).digest()
     result = invoke(appended, "self")
     assert result.returncode == 0, result.stdout + result.stderr
+    assert invoke(appended, "self", hashlib.sha256(archive.read_bytes()).hexdigest()).returncode == 0
+    assert invoke(appended, "self", "0" * 64).returncode == 9

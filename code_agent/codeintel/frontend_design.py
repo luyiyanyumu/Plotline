@@ -7,6 +7,7 @@ capabilities; neither proxy carries the code assistant's credentials.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import ipaddress
@@ -15,6 +16,7 @@ import mimetypes
 import os
 import re
 import secrets
+import shlex
 import tempfile
 import threading
 import time
@@ -38,6 +40,19 @@ MAX_DISCOVERY_ENTRIES = 80
 ASSET_ROUTE = "/api/v1/code/frontend-design-assets/"
 API_ROUTE = "/api/v1/code/frontend-design-api/"
 _DISCOVERY_SKIP = {"node_modules", ".git", ".hg", ".svn", ".venv", "venv", "__pycache__", "coverage", "target", ".next", ".nuxt"}
+_DISCOVERY_DOCS = {"doc", "docs", "documentation"}
+_DISCOVERY_EXAMPLES = {"demo", "demos", "example", "examples", "fixtures", "sample", "samples", "test", "tests", "storybook-static"}
+_DISCOVERY_BUILDS = {"build", "dist", "out", "output", "artifacts", "release", "releases"}
+_README_HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.+)")
+_README_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_README_NON_DEV = re.compile(r"\b(?:prod(?:uction)?|legacy|historical|archived?)\b|生产|正式环境|历史|归档|旧版", re.I)
+_README_NON_WEB = re.compile(r"\b(?:backend|database|api)\b|后端|数据库|接口", re.I)
+_README_WEB_WORDS = r"\b(?:local|locally|development|dev|frontend|web|browser|preview|application)\b|开发|前端|网页|页面|本地|本机|预览|浏览器|应用"
+_README_WEB = re.compile(_README_WEB_WORDS, re.I)
+_README_WEB_LABEL = re.compile(rf"(?:{_README_WEB_WORDS})(?:\*{{1,2}})?\s*[:：]", re.I)
+_README_ENTRY = re.compile(r"\b(?:entry(?:\s+point)?|url|address|server|open|visit|access)\b|入口|地址|访问|打开|服务", re.I)
+_README_URL = re.compile(r"https?://(?:\[::1\]|[^\s\[\]`<>\"'()；，。、：;])+", re.I)
+_BROWSER_AUTHORITY = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", re.I)
 _SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3", ".db", ".log", ".toml", ".yaml", ".yml"}
 _ASSET_SUFFIXES = {".html", ".htm", ".css", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".svelte", ".json", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico", ".woff", ".woff2", ".ttf", ".otf", ".mp3", ".mp4", ".webm", ".ogg", ".wav", ".wasm", ".map"}
 _HMR_STUB = b'export function createHotContext(){return {data:{},accept(){},acceptExports(){},dispose(){},prune(){},decline(){},invalidate(){},on(){},off(){},send(){}}}; export function injectQuery(u){return u}; export function updateStyle(id,css){let n=document.getElementById(id);if(!n){n=document.createElement("style");n.id=id;document.head.append(n)}n.textContent=css}; export function removeStyle(id){document.getElementById(id)?.remove()};'
@@ -372,6 +387,172 @@ def _metadata_file(root: Path, path: Path) -> str:
         return ""
 
 
+def _browser_service_url(raw: Any, blocked_ports: set[int]) -> str:
+    if not isinstance(raw, str) or len(raw) > 4096 or re.search(r"[\s\\?#\x00-\x1f\x7f]", raw):
+        return ""
+    try:
+        parsed = urlsplit(raw)
+        if parsed.scheme not in {"http", "https"} or not _BROWSER_AUTHORITY.fullmatch(parsed.netloc) or parsed.port == 0:
+            return ""
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if port in blocked_ports:
+            return ""
+        return urlunsplit((parsed.scheme, parsed.netloc.lower(), parsed.path or "/", "", ""))
+    except ValueError:
+        return ""
+
+
+def _readme_service_urls(text: str):
+    """Read explicitly labeled browser entries from Markdown prose only."""
+    headings = []
+    fence = ""
+    for line in re.sub(r"<!--.*?(?:-->|\Z)", "", text, flags=re.S).splitlines():
+        delimiter = _README_FENCE.match(line)
+        if fence:
+            if delimiter and delimiter[1].startswith(fence) and not delimiter[2].strip():
+                fence = ""
+            continue
+        if delimiter:
+            fence = delimiter[1]
+            continue
+        heading = _README_HEADING.match(line)
+        if heading:
+            depth = len(heading[1])
+            headings = [(level, title) for level, title in headings if level < depth]
+            headings.append((depth, heading[2]))
+        if (line.startswith(("    ", "\t")) or _README_NON_DEV.search(line)
+                or any(_README_NON_DEV.search(title) or _README_NON_WEB.search(title) for _, title in headings)):
+            continue
+        web_section = bool(headings and _README_WEB.search(headings[-1][1]))
+        for clause in re.split(r"[；;。]", line):
+            explicit_entry = _README_WEB_LABEL.search(clause) or (
+                _README_ENTRY.search(clause) and (web_section or _README_WEB.search(clause))
+            )
+            if _README_NON_WEB.search(clause) or not explicit_entry:
+                continue
+            for match in _README_URL.finditer(clause):
+                yield match[0].rstrip(".,")
+
+
+_MAX_SERVICE_ENTRIES = 12
+
+
+def _project_service_entries(root: Path, blocked_ports: set[int], discovery_context: Callable[[str], dict] | None) -> list[dict]:
+    entries = {}
+    if discovery_context is not None:
+        try:
+            context = discovery_context(".")
+        except (ValueError, OSError, RuntimeError):
+            context = {}
+        frontend = context.get("frontend") if isinstance(context, dict) else None
+        if isinstance(frontend, dict) and (url := _browser_service_url(frontend.get("url"), blocked_ports)):
+            source = "当前项目联调" if frontend.get("source") == "当前项目联调" else "已保存的项目联调配置"
+            entries[url] = {"url": url, "label": "项目联调入口", "source": source}
+            if source == "当前项目联调" and frontend.get("ready") is True:
+                entries[url]["ready"] = True
+    for name in ("README.md", "README"):
+        text = _metadata_file(root, root / name)
+        if not text:
+            continue
+        for raw in _readme_service_urls(text):
+            if url := _browser_service_url(raw, blocked_ports):
+                entries.setdefault(url, {"url": url, "label": "项目开发入口", "source": name})
+            if len(entries) >= _MAX_SERVICE_ENTRIES:
+                break
+        break
+    return list(entries.values())
+
+
+def _discovery_rank(parts: tuple[str, ...]) -> int:
+    names = {part.lower() for part in parts}
+    if names & _DISCOVERY_DOCS:
+        return 3
+    if names & _DISCOVERY_EXAMPLES:
+        return 2
+    return int(bool(names & _DISCOVERY_BUILDS))
+
+
+def _service_frame_policy(headers: httpx.Headers) -> str:
+    # Multiple enforcing CSP policies intersect. The desktop workbench and
+    # the project service have different origins. An explicit allowlist may
+    # or may not include this particular desktop instance.
+    ancestors = []
+    for policy in headers.get_list("content-security-policy", split_commas=True):
+        for directive in policy.split(";"):
+            name, *sources = directive.lower().split() or [""]
+            if name == "frame-ancestors":
+                ancestors.append(set(sources))
+                break
+    if ancestors:
+        if any(sources <= {"'none'", "'self'"} for sources in ancestors):
+            return "restricted"
+        return "no_restriction_detected" if all("*" in sources for sources in ancestors) else "unknown"
+    options = {value.strip().lower() for value in headers.get_list("x-frame-options", split_commas=True)}
+    if options & {"deny", "sameorigin"}:
+        return "restricted"
+    return "unknown" if options else "no_restriction_detected"
+
+
+async def _probe_service(url: str, transport: httpx.AsyncBaseTransport | None, blocked_ports: set[int]) -> dict:
+    unknown = {"status": "unknown", "frame_policy": "unknown"}
+    origin = httpx.URL(url)
+    current = url
+    visited = set()
+    try:
+        # The bare transport has no cookie jar, proxy from the environment,
+        # redirect handling, or client request log containing a login query.
+        async with asyncio.timeout(2), (transport or httpx.AsyncHTTPTransport(trust_env=False)) as connection_pool:
+            for _ in range(5):
+                if current in visited or len(current) > 4096 or re.search(r"[\s\\\x00-\x1f\x7f]", current):
+                    return unknown
+                visited.add(current)
+                parsed = urlsplit(current)
+                if not _browser_service_url(parsed._replace(query="", fragment="").geturl(), blocked_ports):
+                    return unknown
+                _parts(parsed.path)
+                target = httpx.URL(current)
+                if (target.scheme, target.host, target.port) != (origin.scheme, origin.host, origin.port):
+                    return unknown
+                # Pin localhost to loopback, preserving the HTTP virtual host
+                # and TLS certificate name. A new bare request per hop never
+                # carries browser credentials or cookies set by a redirect.
+                connection = target.copy_with(host="127.0.0.1") if target.host == "localhost" else target
+                request = httpx.Request("HEAD", connection, headers={"Host": target.netloc.decode("ascii"),
+                                        "Accept": "text/html, application/xhtml+xml"},
+                                        extensions={"sni_hostname": target.host})
+                response = await connection_pool.handle_async_request(request)
+                try:
+                    if response.status_code in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("location", "")
+                        if not location or len(location) > 4096 or re.search(r"[\s\\\x00-\x1f\x7f]", location):
+                            return unknown
+                        current = urljoin(current, location).split("#", 1)[0]
+                        continue
+                    if response.status_code in {401, 403}:
+                        policy = _service_frame_policy(response.headers)
+                        return {"status": "online", "frame_policy": "restricted" if policy == "restricted" else "unknown"}
+                    media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                    if (response.is_success and response.status_code not in {204, 205}
+                            and media_type in {"text/html", "application/xhtml+xml"}):
+                        return {"status": "online", "frame_policy": _service_frame_policy(response.headers)}
+                    return unknown
+                finally:
+                    await response.aclose()
+    except httpx.ConnectError as exc:
+        # Only a refused TCP connection establishes that there is no listener.
+        cause = exc.__cause__
+        while cause is not None:
+            if isinstance(cause, ConnectionRefusedError):
+                break
+            cause = cause.__cause__ or cause.__context__
+        if cause is not None or "refused" in str(exc).lower() or "10061" in str(exc):
+            return {"status": "offline", "frame_policy": "unknown"}
+        return unknown
+    except (TimeoutError, httpx.HTTPError, httpx.InvalidURL, ValueError, DesignError):
+        pass
+    return unknown
+
+
 def _package(root: Path, directory: Path) -> dict | None:
     try:
         value = json.loads(_metadata_file(root, directory / "package.json"))
@@ -386,13 +567,13 @@ def _static_resource_root(root: Path, entry: Path) -> str:
     return entry.parent.relative_to(root).as_posix().removeprefix(".") if independent or built else ""
 
 
-def _static_vite_port(source: str) -> int | None:
+def _static_vite_port(source: str, server_key: str = "server") -> int | None:
     tokens = _js_tokens(source)
     # Only an explicit server object and numeric port literal. Calls,
     # environment reads, spreads and duplicate keys are never evaluated.
     candidates = []
     for index in range(len(tokens) - 3):
-        if tokens[index][1] != "server" or [item[1] for item in tokens[index + 1:index + 3]] != [":", "{"]:
+        if tokens[index][1] != server_key or [item[1] for item in tokens[index + 1:index + 3]] != [":", "{"]:
             continue
         depth, ports, uncertain = 1, [], False
         cursor = index + 3
@@ -449,10 +630,10 @@ def _object_members(tokens: list[tuple[str, str]]) -> dict[str, list[tuple[str, 
     return members
 
 
-def _static_vite_api_url(source: str) -> str:
+def _static_vite_api_url(source: str, server_key: str = "server") -> str:
     tokens, candidates = _js_tokens(source), []
     for index in range(len(tokens) - 3):
-        if tokens[index][0] not in {"id", "string"} or tokens[index][1] != "server" or [item[1] for item in tokens[index + 1:index + 3]] != [":", "{"]:
+        if tokens[index][0] not in {"id", "string"} or tokens[index][1] != server_key or [item[1] for item in tokens[index + 1:index + 3]] != [":", "{"]:
             continue
         cursor, depth = index + 2, 0
         while cursor < len(tokens):
@@ -469,7 +650,9 @@ def _static_vite_api_url(source: str) -> str:
         api = proxy.get("/api", []) if proxy else []
         if len(api) != 1:
             api_object = _object_members(api)
-            api = api_object.get("target", []) if api_object else []
+            # A rewrite changes the meaning of /api and cannot be represented
+            # by this read-only prefix-preserving design proxy.
+            api = api_object.get("target", []) if api_object and not ({"rewrite", "pathRewrite", "router"} & api_object.keys()) else []
         if len(api) == 1 and api[0][0] == "string" and "\\" not in api[0][1]:
             try:
                 candidates.append(_loopback_api_url(api[0][1], {8765, 5175}))
@@ -478,50 +661,329 @@ def _static_vite_api_url(source: str) -> str:
     return candidates[0] if len(candidates) == 1 else ""
 
 
-def suggested_api_url(root: Path, entry: Path) -> str:
-    # Prefer the nearest owning frontend configuration. Historical dist
-    # artifacts often omit it, so a conventional root/frontend is a bounded
-    # fallback. Reading uses the same symlink, hidden and size restrictions.
-    directories, directory = [], entry.parent
+def _has_server_api_mapping(source: str, server_key: str) -> bool:
+    """An explicit incompatible mapping must suppress unrelated fallbacks."""
+    tokens = _js_tokens(source)
+    for index, token in enumerate(tokens):
+        if token[1] != server_key or [item[1] for item in tokens[index + 1:index + 3]] != [":", "{"]:
+            continue
+        cursor, depth = index + 2, 0
+        while cursor < len(tokens):
+            kind, value = tokens[cursor]
+            if kind == "punct" and value == "{":
+                depth += 1
+            elif kind == "punct" and value == "}":
+                depth -= 1
+                if not depth:
+                    break
+            cursor += 1
+        server = _object_members(tokens[index + 2:cursor + 1])
+        proxy = _object_members(server.get("proxy", [])) if server else None
+        if proxy and "/api" in proxy:
+            return True
+    return False
+
+
+_DESIGN_ENV_KEYS = {
+    "PORT", "VITE_PORT", "NUXT_PORT", "VITE_API_URL", "VITE_API_BASE_URL",
+    "VUE_APP_API_URL", "VUE_APP_API_BASE_URL", "VUE_APP_BASE_API",
+    "NEXT_PUBLIC_API_URL", "NEXT_PUBLIC_API_BASE_URL",
+    "REACT_APP_API_URL", "REACT_APP_API_BASE_URL",
+}
+_DESIGN_ENV_FILES = (".env", ".env.development", ".env.local", ".env.development.local")
+_DESIGN_SERVER_FILES = ("application.properties", "application.yml", "application.yaml")
+
+
+def _selected_config_text(root: Path, path: Path) -> str:
+    """Read only named metadata; this is never an asset/proxy capability.
+
+    Hidden environment files and YAML remain forbidden to preview assets.
+    Only the allowlisted endpoint keys below can escape this function's callers.
+    """
+    if path.name not in {*_DESIGN_ENV_FILES, *_DESIGN_SERVER_FILES}:
+        return _metadata_file(root, path)
+    try:
+        rel = path.relative_to(root)
+        if any(part in {".", ".."} or part.startswith(".") for part in rel.parts[:-1]):
+            return ""
+        current = root
+        for part in rel.parts:
+            current = current / part
+            if current.is_symlink():
+                return ""
+        target = safe_child(root, rel.as_posix())
+        return _text(_read(target, _PREFLIGHT_TEXT))
+    except (DesignError, OSError, ValueError):
+        return ""
+
+
+def _endpoint(url: str = "", source: str = "", ready: bool = False) -> dict:
+    return {"url": url, "source": source if url else "", "ready": bool(url and ready)}
+
+
+def _safe_endpoint(raw: str, source: str, *, api: bool = False, blocked_ports: set[int] | None = None, ready: bool = False) -> dict:
+    try:
+        # Suggestions must never expose credentials/query tokens, even though
+        # manually supplied preview URLs may use ordinary query parameters.
+        if not isinstance(raw, str) or "?" in raw or "#" in raw or urlsplit(raw).port == 0 or urlsplit(raw).netloc.endswith(":"):
+            return _endpoint()
+        url = (_loopback_api_url if api else _loopback_url)(raw, (blocked_ports or set()) | {8765, 5175})
+        return _endpoint(url, source, ready)
+    except (DesignError, ValueError):
+        return _endpoint()
+
+
+def _frontend_owner(root: Path, entry: Path) -> tuple[Path, dict]:
+    directory = entry.parent
     for _ in range(12):
-        directories.append(directory)
+        package = _package(root, directory)
+        if package is not None:
+            return directory, package
         if directory == root:
             break
         directory = directory.parent
-    if root not in directories:
-        directories.append(root)
-    directories.extend(root / name for name in ("frontend", "web") if root / name not in directories)
-    for directory in directories:
-        for name in ("vite.config.js", "vite.config.ts", "vite.config.mjs", "vite.config.mts", "vite.config.cjs", "vite.config.cts"):
-            target = _static_vite_api_url(_metadata_file(root, directory / name))
-            if target:
-                return target
-    return ""
+    return entry.parent, {}
 
 
-def source_runtime(root: Path, entry: Path, data: bytes) -> dict:
+def _selected_env(root: Path, directory: Path, framework: str, script: str) -> dict[str, tuple[str, str]]:
+    values = {}
+    # These are development commands. A custom mode/production environment is
+    # intentionally left unresolved instead of borrowing development values.
+    if re.search(r"--mode(?:[=\s])|NODE_ENV\s*=", script):
+        return values
+    filenames = ((".env", ".env.local", ".env.development", ".env.development.local")
+                 if framework in {"vite", "vue-cli-service"} else _DESIGN_ENV_FILES)
+    if framework not in {"vite", "vue-cli-service", "next", "react-scripts"}:
+        filenames = ()
+    for name in filenames:
+        path = directory / name
+        for line in _selected_config_text(root, path).splitlines():
+            match = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.*?)\s*$", line)
+            if not match or match[1] not in _DESIGN_ENV_KEYS:
+                continue
+            value = match[2].split(" #", 1)[0].strip()
+            if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+                value = value[1:-1]
+            if not value or len(value) > 4096 or any(char in value for char in "$`{}\\\r\n"):
+                values[match[1]] = ("", path.relative_to(root).as_posix() + " · " + match[1])
+                continue
+            values[match[1]] = (value, path.relative_to(root).as_posix() + " · " + match[1])
+    return values
+
+
+def _script_endpoint(script: str, env: dict, source: str) -> tuple[str, dict, bool]:
+    """Inspect a single dev command, without executing shell/config code."""
+    try:
+        if any(symbol in script for symbol in ("&&", "||", ";", "|", ">", "<", "`", "\n", "$(")):
+            return "", _endpoint(), True
+        words = shlex.split(script)
+    except ValueError:
+        return "", _endpoint(), True
+    values = dict(env)
+    if words and words[0] in {"cross-env", "env"}:
+        words.pop(0)
+    while words and re.match(r"^[A-Za-z_][A-Za-z_0-9]*=", words[0]):
+        key, value = words.pop(0).split("=", 1)
+        if key in {"PORT", "VITE_PORT", "NUXT_PORT"}:
+            values[key] = (value if re.fullmatch(r"\d{1,5}", value) else "", source + " · " + key)
+    if not words:
+        return "", _endpoint(), True
+    framework = words[0]
+    defaults = {"vite": 5173, "vue-cli-service": 8080, "next": 3000, "react-scripts": 3000, "nuxt": 3000, "nuxi": 3000}
+    if framework not in defaults:
+        return "", _endpoint(), True
+    ports = []
+    for index, word in enumerate(words[1:], 1):
+        if word in {"--port", "-p"}:
+            ports.append(words[index + 1] if index + 1 < len(words) else "")
+        elif word.startswith("--port="):
+            ports.append(word.split("=", 1)[1])
+    if ports:
+        if len(ports) == 1 and re.fullmatch(r"\d{1,5}", ports[0]):
+            return framework, _safe_endpoint("http://127.0.0.1:" + ports[0], source + " · --port"), True
+        return framework, _endpoint(), True
+    # Vite does not itself consume PORT, unlike Next/CRA/Vue CLI/Nuxt.
+    keys = ("NUXT_PORT", "PORT") if framework in {"nuxt", "nuxi"} else ("PORT",)
+    if framework != "vite":
+        for key in keys:
+            if key in values:
+                value, origin = values[key]
+                # Next's .env is loaded after its HTTP port is selected.
+                if framework == "next" and origin != source + " · " + key:
+                    continue
+                return framework, _safe_endpoint("http://127.0.0.1:" + value, origin), True
+    return framework, _endpoint(), False
+
+
+def _static_next_api_url(source: str) -> str:
+    # Only the conventional literal rewrites() { return [...] } form. No
+    # expressions, conditionals, spreads or evaluated Next config imports.
+    tokens = _js_tokens(source)
+    found = []
+    for index, token in enumerate(tokens):
+        if token != ("id", "rewrites") or [part[1] for part in tokens[index + 1:index + 6]] != ["(", ")", "{", "return", "["]:
+            continue
+        cursor, candidates = index + 6, []
+        valid = True
+        while cursor < len(tokens) and tokens[cursor][1] != "]":
+            if tokens[cursor][1] == ",":
+                cursor += 1
+                continue
+            if tokens[cursor][1] != "{":
+                valid = False
+                break
+            end = cursor + 1
+            while end < len(tokens) and tokens[end][1] != "}":
+                end += 1
+            members = _object_members(tokens[cursor:end + 1])
+            if not members or set(members) - {"source", "destination"}:
+                valid = False
+                break
+            origin, target = members.get("source", []), members.get("destination", [])
+            if len(origin) != 1 or len(target) != 1 or origin[0][0] != "string" or target[0][0] != "string":
+                valid = False
+                break
+            if origin[0][1] in {"/api/:path*", "/api/:path+"}:
+                suffix = origin[0][1][len("/api"):]
+                destination = target[0][1]
+                if destination.endswith("/api" + suffix):
+                    result = _safe_endpoint(destination[:-len(suffix)], "", api=True)
+                    if result["url"]:
+                        candidates.append(result["url"])
+            cursor = end + 1
+        if valid and tokens[cursor + 1:cursor + 2] in ([('punct', ';')], [('punct', '}')]):
+            found.extend(candidates)
+    return found[0] if len(found) == 1 else ""
+
+
+def _backend_endpoint(root: Path, directory: Path) -> dict:
+    # Check a small fixed set of sibling backend configs; never walk the
+    # project, load application profiles, or inspect credentials/source trees.
+    bases = [directory.parent / name for name in ("backend", "server")]
+    if directory.parent != root:
+        bases += [root / name for name in ("backend", "server")]
+    matches = []
+    for base in dict.fromkeys(bases):
+        for name in _DESIGN_SERVER_FILES:
+            path = base / "src/main/resources" / name
+            text = _selected_config_text(root, path)
+            if not text or "\n---" in text:
+                continue
+            values, stack = {}, []
+            for line in text.splitlines():
+                if name.endswith("properties"):
+                    match = re.match(r"\s*(server\.(?:port|servlet\.context-path))\s*[=:]\s*([^#!]+)", line)
+                    if match:
+                        values.setdefault(match[1], []).append(match[2].strip())
+                else:
+                    match = re.match(r"^( *)([A-Za-z][A-Za-z0-9_-]*)\s*:\s*(.*?)\s*(?:#.*)?$", line)
+                    if not match:
+                        continue
+                    depth = len(match[1])
+                    while stack and stack[-1][0] >= depth:
+                        stack.pop()
+                    key = ".".join([part[1] for part in stack] + [match[2]])
+                    if match[3]:
+                        if key in {"server.port", "server.servlet.context-path"}:
+                            values.setdefault(key, []).append(match[3].strip("\"'"))
+                    else:
+                        stack.append((depth, match[2]))
+            ports = values.get("server.port", [])
+            contexts = values.get("server.servlet.context-path", [""])
+            if len(ports) != 1 or not re.fullmatch(r"\d{1,5}", ports[0]) or len(contexts) != 1 or contexts[0] not in {"", "/", "/api", "/api/"}:
+                continue
+            match = _safe_endpoint("http://127.0.0.1:" + ports[0] + "/api", path.relative_to(root).as_posix() + " · server.port", api=True)
+            if match["url"]:
+                matches.append(match)
+    return matches[0] if len(matches) == 1 else _endpoint()
+
+
+def selected_configuration(root: Path, entry: Path) -> dict:
+    """Bounded endpoint metadata for the selected entry's owning package."""
+    directory, package = _frontend_owner(root, entry)
+    scripts = package.get("scripts", {})
+    selected = next((name for name in ("dev", "start", "serve") if isinstance(scripts, dict) and isinstance(scripts.get(name), str) and scripts[name].strip()), "")
+    manager = str(package.get("packageManager", "npm")).split("@", 1)[0]
+    manager = manager if manager in {"npm", "pnpm", "yarn", "bun"} else "npm"
+    command = f"{manager} run {selected}" if selected else ""
+    source = (directory / "package.json").relative_to(root).as_posix() + " · scripts." + selected
+    script = scripts[selected] if selected else ""
+    framework, _, _ = _script_endpoint(script, {}, source)
+    env = _selected_env(root, directory, framework, script)
+    framework, frontend, port_override = _script_endpoint(script, env, source) if selected else ("", _endpoint(), False)
+    api = _endpoint()
+    has_config = False
+    api_mapping_blocked = False
+    for stem, server_key in (("vite.config", "server"), ("vue.config", "devServer"), ("next.config", "")):
+        for ext in ("js", "ts", "mjs", "mts", "cjs", "cts"):
+            path = directory / f"{stem}.{ext}"
+            text = _metadata_file(root, path)
+            if not text:
+                continue
+            has_config = True
+            origin = path.relative_to(root).as_posix()
+            if server_key:
+                port = _static_vite_port(text, server_key)
+                if not frontend["url"] and not port_override and port:
+                    frontend = _safe_endpoint(f"http://127.0.0.1:{port}", origin + " · " + server_key + ".port")
+                target = _static_vite_api_url(text, server_key)
+                api_mapping_blocked = api_mapping_blocked or (not target and _has_server_api_mapping(text, server_key))
+            else:
+                target = _static_next_api_url(text)
+                api_mapping_blocked = api_mapping_blocked or (not target and ("id", "rewrites") in _js_tokens(text))
+            if not api["url"] and target:
+                api = _safe_endpoint(target, origin + " · " + (server_key + ".proxy /api" if server_key else "rewrites /api"), api=True)
+    if not frontend["url"] and not port_override and framework and (not has_config or framework in {"next", "react-scripts"}):
+        defaults = {"vite": 5173, "vue-cli-service": 8080, "next": 3000, "react-scripts": 3000, "nuxt": 3000, "nuxi": 3000}
+        frontend = _safe_endpoint(f"http://127.0.0.1:{defaults[framework]}", source + " · " + framework + " 默认端口")
+    if api_mapping_blocked:
+        api = _endpoint()
+    if not api_mapping_blocked and not api["url"] and isinstance(package.get("proxy"), str):
+        api = _safe_endpoint(package["proxy"], (directory / "package.json").relative_to(root).as_posix() + " · proxy", api=True)
+    if not api_mapping_blocked and not api["url"]:
+        prefix = {"vite": "VITE_", "vue-cli-service": "VUE_APP_", "next": "NEXT_PUBLIC_", "react-scripts": "REACT_APP_"}.get(framework, "-")
+        suggestions = [_safe_endpoint(value, origin, api=True) for key, (value, origin) in env.items() if key.startswith(prefix) and "API" in key]
+        suggestions = [item for item in suggestions if item["url"]]
+        if len({item["url"] for item in suggestions}) == 1:
+            api = suggestions[0]
+    if not api_mapping_blocked and not api["url"]:
+        # Retain the bounded conventional fallback for historical build HTML
+        # without an owning package; never borrow a sibling application's URL
+        # when the selected entry has its own package.
+        if not package:
+            directories, current = [], directory
+            for _ in range(12):
+                directories.append(current)
+                if current == root:
+                    break
+                current = current.parent
+            directories.extend(root / name for name in ("frontend", "web"))
+            for base in dict.fromkeys(directories):
+                for ext in ("js", "ts", "mjs", "mts", "cjs", "cts"):
+                    path = base / ("vite.config." + ext)
+                    target = _static_vite_api_url(_metadata_file(root, path))
+                    if target:
+                        api = _safe_endpoint(target, path.relative_to(root).as_posix() + " · server.proxy /api", api=True)
+                        break
+                if api["url"]:
+                    break
+    if not api_mapping_blocked and not api["url"]:
+        api = _backend_endpoint(root, directory)
+    return {"working_dir": directory.relative_to(root).as_posix(), "command": command, "frontend": frontend, "api": api}
+
+
+def suggested_api_url(root: Path, entry: Path) -> str:
+    return selected_configuration(root, entry)["api"]["url"]
+
+
+def source_runtime(root: Path, entry: Path, data: bytes, *, configuration: dict | None = None) -> dict:
     resource_root = _static_resource_root(root, entry)
     relative = entry.relative_to(root).as_posix()
     parser = _ModuleEntries()
     parser.feed(_text(data))
     runtime = {"requires_dev_server": False, "reason": "", "source_entry": "", "working_dir": entry.parent.relative_to(root).as_posix(), "command": "", "suggested_url": ""}
-    directory = entry.parent
-    for _ in range(12):
-        package = _package(root, directory)
-        if package is not None:
-            runtime["working_dir"] = directory.relative_to(root).as_posix()
-            scripts = package.get("scripts")
-            if isinstance(scripts, dict) and isinstance(scripts.get("dev"), str) and scripts["dev"].strip():
-                runtime["command"] = "npm run dev"
-            for name in ("vite.config.js", "vite.config.ts", "vite.config.mjs", "vite.config.mts", "vite.config.cjs", "vite.config.cts"):
-                port = _static_vite_port(_metadata_file(root, directory / name))
-                if port and port not in {8765, 5175}:
-                    runtime["suggested_url"] = f"http://127.0.0.1:{port}"
-                    break
-            break
-        if directory == root:
-            break
-        directory = directory.parent
+    configuration = configuration or selected_configuration(root, entry)
+    runtime.update(working_dir=configuration["working_dir"], command=configuration["command"], suggested_url=configuration["frontend"]["url"])
 
     for src, inline in parser.modules:
         try:
@@ -853,7 +1315,8 @@ class FrontendDesignService:
         data = _read(target) if target.exists() else b""
         return {"path": rel, "text": _text(data), "sha1": sha1(data) if target.exists() else ""}
 
-    def discover(self, project: dict) -> dict:
+    def discover(self, project: dict, *, blocked_ports: set[int] | None = None,
+                 discovery_context: Callable[[str], dict] | None = None) -> dict:
         """List entries without reading or preflighting every candidate.
 
         Build archives may contain dozens of bundled applications. Their source
@@ -864,6 +1327,8 @@ class FrontendDesignService:
         if not root.is_dir():
             raise DesignError("项目目录已移动或不可用，请重新打开项目", 409)
         entries = []
+        project_kind = ""
+        supports_source_layouts = False
         visited = 0
         truncated = False
         for directory, dirs, files in os.walk(root, followlinks=False):
@@ -871,13 +1336,20 @@ class FrontendDesignService:
             if visited > MAX_DISCOVERY_DIRECTORIES:
                 truncated = True
                 break
-            dirs[:] = sorted(d for d in dirs if d.lower() not in _DISCOVERY_SKIP and not d.startswith(".") and not (Path(directory) / d).is_symlink())
+            folder = Path(directory)
+            if "__manifest__.py" in files and "views" in dirs:
+                supports_source_layouts = True
+            dirs[:] = sorted(
+                (d for d in dirs if d.lower() not in _DISCOVERY_SKIP and not d.startswith(".") and not (folder / d).is_symlink()),
+                key=lambda name: (_discovery_rank((name,)), name),
+            )
             for filename in files:
                 if filename.lower() == "index.html":
-                    path = Path(directory) / filename
+                    path = folder / filename
                     if path.is_symlink():
                         continue
-                    rel = path.relative_to(root).as_posix()
+                    relative_path = path.relative_to(root)
+                    rel = relative_path.as_posix()
                     # Unknown is distinct from a verified static page. The
                     # selected entry receives the complete runtime/API metadata
                     # from preview(), with all existing validation intact.
@@ -885,14 +1357,50 @@ class FrontendDesignService:
                                "reason": "选择入口后检查运行方式。", "source_entry": "",
                                "working_dir": path.parent.relative_to(root).as_posix(),
                                "command": "", "suggested_url": ""}
-                    entries.append({"path": rel, "label": rel, "runtime": runtime, "api_suggested_url": ""})
-            if len(entries) >= MAX_DISCOVERY_ENTRIES:
-                truncated = True
-                break
-        entries = sorted(entries, key=lambda item: (item["path"].count("/"), item["path"]))[:MAX_DISCOVERY_ENTRIES]
-        stylesheet = self.stylesheet(root, root / entries[0]["path"]) if entries else {"path": "", "text": "", "sha1": ""}
-        return {"entries": entries, "stylesheet": stylesheet, "truncated": truncated,
+                    entry = {"path": rel, "label": rel, "runtime": runtime, "api_suggested_url": ""}
+                    parts = relative_path.parts
+                    rank = _discovery_rank(parts[:-1])
+                    if len(parts) >= 3 and tuple(part.lower() for part in parts[-3:-1]) == ("static", "description"):
+                        manifest = folder.parent.parent / "__manifest__.py"
+                        if not manifest.is_symlink() and manifest.is_file():
+                            project_kind = "odoo"
+                            rank = 3
+                    if rank >= 2:
+                        entry["kind"] = "documentation" if rank == 3 else "example"
+                    entries.append((rank, entry))
+        # Apply the output limit after ranking, so an early archive or examples
+        # tree cannot hide a real application visited later in the scan.
+        truncated = truncated or len(entries) > MAX_DISCOVERY_ENTRIES
+        entries.sort(key=lambda item: (item[0], item[1]["path"].count("/"), item[1]["path"]))
+        default_entry_path = entries[0][1]["path"] if entries and entries[0][0] < 2 else ""
+        # Existing HTML previews resolve integration hints against the owning
+        # package only after selection. Service-only discovery uses the root.
+        service_entries = _project_service_entries(root, (blocked_ports or set()) | {8765, 5175},
+                                                   discovery_context if not default_entry_path else None)
+        stylesheet = self.stylesheet(root, root / default_entry_path) if default_entry_path else {"path": "", "text": "", "sha1": ""}
+        return {"entries": [entry for _, entry in entries[:MAX_DISCOVERY_ENTRIES]], "service_entries": service_entries,
+                "stylesheet": stylesheet, "truncated": truncated,
+                "project_kind": project_kind, "supports_source_layouts": supports_source_layouts, "default_entry_path": default_entry_path,
                 "warnings": ["页面入口发现达到扫描上限，列表可能不完整。"] if truncated else []}
+
+    async def service_status(self, project: dict, *, url: str, blocked_ports: set[int],
+                             discovery_context: Callable[[str], dict] | None = None) -> dict:
+        blocked = blocked_ports | {8765, 5175}
+        target = _browser_service_url(url, blocked)
+        if target:
+            root = Path(project["root_path"]).resolve()
+            if not root.is_dir():
+                raise DesignError("项目目录已移动或不可用，请重新打开项目", 409)
+            # README entries normally need just one bounded metadata read.
+            # Root integration hints are eligible only for a service-only
+            # project; defer the filesystem scan to that ambiguous case.
+            entries = await asyncio.to_thread(_project_service_entries, root, blocked, None)
+            if discovery_context and not any(entry["url"] == target for entry in entries[:_MAX_SERVICE_ENTRIES - 1]):
+                info = await asyncio.to_thread(self.discover, project, blocked_ports=blocked, discovery_context=discovery_context)
+                entries = info["service_entries"]
+            if any(entry["url"] == target for entry in entries):
+                return await _probe_service(target, self.transport, blocked)
+        raise DesignError("请选择当前项目识别出的本机服务入口")
 
     def _new_ticket(self, project: dict, root: Path, entry_path: str, api_base: str, remote: str = "", resource_root: str = "", api_target: str = "") -> PreviewTicket:
         now = self.clock()
@@ -930,11 +1438,28 @@ class FrontendDesignService:
         except httpx.HTTPError as exc:
             raise DesignError("无法连接项目的前端开发服务，请先在终端启动项目", 502) from exc
 
-    async def preview(self, project: dict, *, entry_path: str, url: str, api_base: str, blocked_ports: set[int] | None = None, api_url: str = "") -> dict:
+    async def preview(self, project: dict, *, entry_path: str, url: str, api_base: str, blocked_ports: set[int] | None = None, api_url: str = "", discovery_context: Callable[[str], dict] | None = None) -> dict:
         root, entry, entry_data = self._entry(project, entry_path)
-        runtime = source_runtime(root, entry, entry_data)
+        configuration = await asyncio.to_thread(selected_configuration, root, entry)
+        runtime = source_runtime(root, entry, entry_data, configuration=configuration)
+        discovery = {role: configuration[role] for role in ("frontend", "api")}
+        if discovery_context is not None:
+            try:
+                context = await asyncio.to_thread(discovery_context, configuration["working_dir"])
+            except (ValueError, OSError, RuntimeError):
+                context = {}
+            for role in ("frontend", "api"):
+                candidate = context.get(role, {}) if isinstance(context, dict) else {}
+                if isinstance(candidate, dict):
+                    candidate = _safe_endpoint(candidate.get("url", ""), candidate.get("source", ""), api=role == "api", blocked_ports=blocked_ports, ready=candidate.get("ready") is True)
+                    if candidate["url"]:
+                        discovery[role] = candidate
+        # Apply the actual desktop instance's dynamic ports to static hints as
+        # well as session hints; hard-coded development ports are insufficient.
+        discovery = {role: _safe_endpoint(value["url"], value["source"], api=role == "api", blocked_ports=blocked_ports, ready=value["ready"]) for role, value in discovery.items()}
+        runtime["suggested_url"] = discovery["frontend"]["url"].rstrip("/")
         api_target = _loopback_api_url(api_url, blocked_ports or {8765, 5175}) if api_url.strip() else ""
-        metadata = {"entry_path": entry_path, "entry_sha1": sha1(entry_data), "stylesheet": self.stylesheet(root, entry), "runtime": runtime, "api_url": api_target, "api_proxy_url": "", "api_suggested_url": suggested_api_url(root, entry)}
+        metadata = {"entry_path": entry_path, "entry_sha1": sha1(entry_data), "stylesheet": self.stylesheet(root, entry), "runtime": runtime, "discovery": discovery, "api_url": api_target, "api_proxy_url": "", "api_suggested_url": discovery["api"]["url"]}
         data = entry_data
         remote = _loopback_url(url, blocked_ports or {8765, 5175}) if url.strip() else ""
         if runtime["requires_dev_server"] and not remote:

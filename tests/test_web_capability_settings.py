@@ -17,6 +17,7 @@ from code_agent.web import search
 
 @pytest.fixture(autouse=True)
 def isolated(agent_home, monkeypatch):
+    monkeypatch.setattr(search, "_unsupported_native", None)
     for name in ("CODE_AGENT_PROVIDER", "CODE_AGENT_MODEL_DEFAULT", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL",
                  "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODE_AGENT_SEARCH_API_KEY", "CODE_AGENT_SEARCH_BASE_URL",
                  "CODE_AGENT_SEARCH_MODEL", "CODE_AGENT_SEARCH_API_VERSION", "CODE_AGENT_SEARCH_MAX_USES",
@@ -42,10 +43,10 @@ def official(**extra):
 
 
 def test_model_settings_key_is_reused_dynamically_without_secret_disclosure():
-    assert search.availability()["available"] is False
+    assert search.availability()["search_mode"] == "builtin"
     official()
     info = search.availability()
-    assert info["available"] is True and info["credential_source"] == "model_settings"
+    assert info["search_mode"] == "native_first" and info["credential_source"] == "model_settings"
     assert "fixture-model-key" not in json.dumps(info)
     assert search.api_key() == "fixture-model-key"
     settings.save({"api_key": "updated-fixture-key"})
@@ -66,14 +67,14 @@ def test_other_provider_or_gateway_keys_are_never_sent_to_official_search(provid
                    "model_default": "deepseek-chat"})
     assert search.api_key() == ""
     info = search.availability()
-    assert info["available"] is False and info["reason_code"] == "WEB_PROVIDER_CREDENTIAL_MISSING"
+    assert info["search_mode"] == "builtin" and info["reason_code"] == "WEB_PROVIDER_CREDENTIAL_MISSING"
     assert "fixture-other-service-key" not in json.dumps(info)
 
 
 def test_custom_search_requires_independent_key_and_respects_credential_priority(monkeypatch):
     official(search={"base_url": "https://search-gateway.invalid/anthropic/v1"})
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture-env-chat-key")
-    assert search.api_key() == "" and search.availability()["available"] is False
+    assert search.api_key() == "" and search.availability()["search_mode"] == "builtin"
     monkeypatch.setenv("CODE_AGENT_SEARCH_API_KEY", "fixture-search-env-key")
     assert search.api_key() == "fixture-search-env-key"
     settings.save({"search_api_key": "fixture-search-legacy-key"})
@@ -84,10 +85,10 @@ def test_custom_search_requires_independent_key_and_respects_credential_priority
 
 @pytest.mark.parametrize("endpoint", ["not-a-url", "ftp://search.invalid", "https://user:secret@search.invalid/v1",
     "https://search.invalid/v1?api_key=secret", "https://search.invalid:bad/v1"])
-def test_invalid_search_endpoint_is_unavailable_and_safe(endpoint):
+def test_invalid_native_search_endpoint_uses_builtin_and_is_safe(endpoint):
     settings.save({"search_api_key": "fixture-search-key", "search": {"base_url": endpoint}})
     info = search.availability()
-    assert info["available"] is False and info["reason_code"] == "WEB_PROVIDER_CONFIG_INVALID"
+    assert info["search_mode"] == "builtin" and info["reason_code"] == "WEB_PROVIDER_CONFIG_INVALID"
     assert info["base_url"] == ""
     assert "secret" not in json.dumps(info) and "fixture-search-key" not in json.dumps(info)
     assert search.api_key() == ""
@@ -110,12 +111,13 @@ def test_actual_search_uses_same_model_settings_credential_and_structured_result
 
 
 def test_api_hot_model_configuration_enables_toggle_and_persists_schema(client):
-    assert client.get("/api/v1/web").json()["available"] is False
+    initial = client.get("/api/v1/web").json()
+    assert initial["available"] is True and initial["search_backend"] == "bing"
     response = client.put("/api/v1/settings/model", json={"provider": "deepseek", "api_key": "fixture-model-key",
         "base_url": "https://api.deepseek.com", "model_default": "deepseek-chat"})
     assert response.status_code == 200
     capability = client.get("/api/v1/web").json()
-    assert capability["available"] is True and "fixture-model-key" not in json.dumps(capability)
+    assert capability["search_mode"] == "native_first" and "fixture-model-key" not in json.dumps(capability)
     sid = client.post("/api/v1/sessions", json={}).json()["id"]
     toggled = client.post(f"/api/v1/sessions/{sid}/web", json={"enabled": True})
     assert toggled.status_code == 200 and toggled.json()["web_enabled"] is True
@@ -132,10 +134,11 @@ def test_api_hot_model_configuration_enables_toggle_and_persists_schema(client):
     assert not (set(WEB_TOOL_NAMES) & set(rebuilt._build_loop().registry.names()))
 
 
-def test_api_rejects_unavailable_enable_and_invalid_bool_but_always_allows_disable(client):
+def test_api_enables_builtin_without_credentials_and_rejects_invalid_bool(client):
     sid = client.post("/api/v1/sessions", json={}).json()["id"]
-    unavailable = client.post(f"/api/v1/sessions/{sid}/web", json={"enabled": True})
-    assert unavailable.status_code == 409 and "API key" in unavailable.json()["detail"]
+    enabled = client.post(f"/api/v1/sessions/{sid}/web", json={"enabled": True})
+    assert enabled.status_code == 200 and enabled.json()["web_enabled"] is True
+    assert client.get("/api/v1/web").json()["search_mode"] == "builtin"
     for enabled in ("false", "true", 0, 1, None, {}, []):
         invalid = client.post(f"/api/v1/sessions/{sid}/web", json={"enabled": enabled})
         assert invalid.status_code == 422
@@ -145,7 +148,7 @@ def test_api_rejects_unavailable_enable_and_invalid_bool_but_always_allows_disab
     assert client.app.state.sessions.session_repo.get(sid)["web_enabled"] == 0
 
 
-def test_lost_capability_reconciles_saved_runtime_and_schema(client):
+def test_loss_of_native_credentials_keeps_builtin_runtime_enabled(client):
     official()
     sid = client.post("/api/v1/sessions", json={}).json()["id"]
     manager = client.app.state.sessions
@@ -153,9 +156,10 @@ def test_lost_capability_reconciles_saved_runtime_and_schema(client):
     manager.set_web_enabled(sid, owner, True)
     runtime = manager.get_runtime(sid, owner)
     settings.save({"api_key": ""})
-    assert manager.get_meta(sid, owner)["web_enabled"] == 0
-    assert not runtime.web_enabled and manager.session_repo.get(sid)["web_enabled"] == 0
-    assert not (set(WEB_TOOL_NAMES) & set(runtime._build_loop().registry.names()))
+    assert manager.get_meta(sid, owner)["web_enabled"] == 1
+    assert runtime.web_enabled and manager.session_repo.get(sid)["web_enabled"] == 1
+    assert set(WEB_TOOL_NAMES) <= set(runtime._build_loop().registry.names())
+    assert client.get("/api/v1/web").json()["search_backend"] == "bing"
 
 
 def test_prompt_web_override_is_validated_and_persisted_without_running_model(client):
@@ -173,6 +177,5 @@ def test_prompt_web_override_is_validated_and_persisted_without_running_model(cl
     asyncio.run(runtime.submit("fixture", web=False))
     assert runtime.web_enabled is False and manager.session_repo.get(sid)["web_enabled"] == 0
     settings.save({"api_key": ""})
-    with pytest.raises(ValueError, match="API key"):
-        asyncio.run(runtime.submit("fixture", web=True))
-    assert manager.session_repo.get(sid)["web_enabled"] == 0
+    asyncio.run(runtime.submit("fixture", web=True))
+    assert manager.session_repo.get(sid)["web_enabled"] == 1

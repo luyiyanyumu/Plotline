@@ -12,7 +12,7 @@
     "build.mjs": "78bdad95d16219c033f9082c62342e6240c364e37b36061a9f44be36eccdb1e6",
     "package-lock.json": "b0d9cbcaac10b3888fdb44a50dc102d82f390acf728bf904655589d799ea9645",
     "package.json": "d3b1a2d220c5370e744a7398c3d03f0ebae294347736ae9b56dbca183b8b1caa",
-    "runner.mjs": "ab26102cb47821bb26d10e08b822334fe7dc4e8ae7eba3a4c643d24ed12ec11a",
+    "runner.mjs": "052c4816e1c5dfd131a57577af9df3ae3edb4a70a23d38bfe20e90ae25acd911",
     "src/index.ts": "41979941f8d966d4b100054dc1693687bef031e7f7545eda537c02c06757ec69",
     "vendor/deepseek-harness/LICENSE": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be",
     "vendor/deepseek-harness/packages/core/agent-loop/README.md": "4c9fb8c7bcd7e563e5f24abbb1d9f52479ed7388ffa50e288bc1ec1eca4ab551",

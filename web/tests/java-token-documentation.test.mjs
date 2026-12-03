@@ -159,6 +159,74 @@ test('cached indexes stay document-specific and stale indexes are replaced', () 
   assert.equal(describeJavaToken(), null)
 })
 
+test('ordinary import targets and their qualifiers show the exact source path without requiring JDT', () => {
+  const text = '@Demo(Foo.class) package app;\nimport sample. /* internal */\nOuter.Inner;\nclass Client {}'
+  const index = createJavaTokenIndex(text)
+  const target = at(text, 'Inner', { index })
+  assert.equal(target.category, '类型导入')
+  assert.equal(target.localOnly, false, 'a later language-server receipt can refine the lexical result')
+  assert.equal(target.symbol.typeLabel, '导入路径')
+  assert.equal(target.symbol.type, 'sample.Outer.Inner')
+  assert.match(target.purpose, /简短名称/)
+  assert.match(markdown(target), /导入路径：\*\* `sample\.Outer\.Inner`/)
+  assert.match(markdown(target), /识别依据：源码导入语句/)
+  assert.equal(at(text, 'Outer', { index }).category, '导入限定名称')
+  assert.equal(at(text, 'internal', { index }).category, '注释')
+  const last = index.tokens.find(token => token.word === 'Inner').codeIndex
+  assert.deepEqual(index.importLocations.get(last), { name: 'sample.Outer.Inner', static: false, wildcard: false, last })
+  assert.deepEqual([...index.imports], ['sample.Outer.Inner'])
+})
+
+test('static and wildcard imports explain their syntax without treating members or qualifiers as resolved types', () => {
+  const text = 'import static sample.Tools.answer; import sample.types.*; import static sample.Tools.*;'
+  const member = at(text, 'answer')
+  assert.equal(member.category, '静态成员导入')
+  assert.match(member.purpose, /字段、方法或嵌套类型/)
+  assert.equal(member.symbol.type, 'sample.Tools.answer')
+  assert.equal(at(text, 'Tools').category, '导入限定名称')
+  assert.equal(at(text, 'types').category, '导入限定名称')
+  const wildcard = at(text, '*')
+  assert.equal(wildcard.category, '通配导入')
+  assert.equal(wildcard.symbol.type, 'sample.types.*')
+  const staticWildcard = at(text, '*', { offset: text.lastIndexOf('*') })
+  assert.equal(staticWildcard.category, '静态通配导入')
+  assert.equal(staticWildcard.symbol.type, 'sample.Tools.*')
+  assert.deepEqual([...createJavaTokenIndex(text).imports], ['sample.types.*'])
+})
+
+test('only complete top-level import syntax can supply a qualified path', () => {
+  const invalid = [
+    'import sample.Thing', 'import sample..Thing;', 'import sample. Thing extra;',
+    'import sample."ignored"Thing;', 'import sample.*.Thing;', 'import static sample.Thing;',
+    'class Demo { import sample.Thing;', 'class Demo {}; import sample.Thing;',
+  ]
+  for (const text of invalid) {
+    const index = createJavaTokenIndex(text)
+    assert.equal(index.importLocations.size, 0, text)
+    assert.equal(index.imports.size, 0, text)
+    assert.doesNotMatch(markdown(at(text, 'Thing', { index })), /导入路径/, text)
+  }
+  for (const [text, category] of [['// import sample.Thing;', '注释'], ['String source = "import sample.Thing;";', '字符串字面量']]) {
+    const index = createJavaTokenIndex(text)
+    assert.equal(index.importLocations.size, 0)
+    assert.equal(at(text, 'Thing', { index }).category, category)
+  }
+})
+
+test('Java import fallback preserves server documentation and more specific semantic categories', () => {
+  const text = 'import sample.Service;'
+  const summary = { kind: 'markdown', value: '描述可以发布的项目服务。' }
+  const proseOnly = at(text, 'Service', { hoverContents: summary })
+  assert.equal(proseOnly.category, '类型导入')
+  assert.equal(proseOnly.purpose, summary.value)
+  const resolved = at(text, 'Service', { semanticToken: { type: 'interface', modifiers: ['importDeclaration'] },
+    hoverContents: [{ language: 'java', value: 'public interface sample.Service' }, summary] })
+  assert.equal(resolved.category, '接口')
+  assert.equal(resolved.purpose, summary.value)
+  assert.equal(resolved.symbol.type, 'sample.Service')
+  assert.match(markdown(resolved), /识别依据：语言服务器语义信息/)
+})
+
 test('Spring RequestParam help requires qualified evidence and preserves annotation-member category', () => {
   const usage = '@RequestParam(required = false) String query;'
   assert.doesNotMatch(markdown(at(usage, 'RequestParam')), /Spring Web/)
@@ -316,15 +384,14 @@ test('translated nine-argument Set.of purpose retains generic result types and p
   assert.equal(hoverContents[0].value, signature)
 })
 
-test('translated language-server prose does not displace verified Chinese library help', () => {
+test('Chinese language-server prose replaces the curated summary for a resolved dependency', () => {
   const text = 'import org.springframework.web.bind.annotation.GetMapping;'
   const result = at(text, 'GetMapping', { hoverContents: [
     { language: 'java', value: 'org.springframework.web.bind.annotation.GetMapping' },
-    { kind: 'markdown', value: '语言服务器返回的另一份中文说明。' },
+    { kind: 'markdown', value: '按当前依赖版本处理特定的 GET 请求。' },
   ], documentationTranslation: { language: 'zh-CN', source: 'configured-model' } })
-  assert.match(result.purpose, /HTTP.*GET/)
-  assert.match(markdown(result), /作用依据：官方 API 摘要/)
-  assert.doesNotMatch(markdown(result), /作用依据：.*模型中文翻译/)
+  assert.equal(result.purpose, '按当前依赖版本处理特定的 GET 请求。')
+  assert.match(markdown(result), /作用依据：语言服务器文档（模型中文翻译）/)
 })
 
 test('Java storage labels follow declaration modifiers while keeping exact source docs and binding identity', () => {

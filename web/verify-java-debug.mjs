@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // Actual DebugPanel with isolated HTTP state. No JVM, user project or model call.
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const origin = new URL(process.argv[2] || 'http://127.0.0.1:5175').origin
 const output = path.resolve(process.argv[3] || fileURLToPath(new URL('../.tmp/java-debug-browser', import.meta.url)))
 fs.mkdirSync(output, { recursive: true })
@@ -21,7 +21,7 @@ const state=window.__debugFixture={requests:[],locations:[],opened:[],errors:[]}
 createApp({setup(){return()=>h('div',{id:'app'},[h('header',{class:'head'},'Java 调试 · 隔离验收'),h('main',{class:'main'},[h(DebugPanel,{ref:pane,projectId:'java-debug-fixture',file:file.value,breakpoints:[{path:'src/Main.java',line:7},{path:'main.py',line:3}],onStartRequest:payload=>state.requests.push(payload),onLocation:payload=>state.locations.push(payload),onOpenFile:payload=>state.opened.push(payload),onError:message=>state.errors.push(message)})])])}}).mount('#app');
 Object.assign(state,{file,pane,nextTick,start:()=>pane.value.start(state.requests.at(-1))});
 </script></body></html>`
-const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 let page, failure
 try {
   const context = await browser.newContext({ viewport: { width: 1240, height: 750 }, serviceWorkers: 'block' })

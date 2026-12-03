@@ -39,8 +39,8 @@ m.languages.registerDocumentSymbolProvider('java',{provideDocumentSymbols(){stat
 state.editor=m.editor.create(document.getElementById('editor'),{model:m.editor.createModel('public class Example {\n    public void target() {}\n    public void caller() {\n        target();\n    }\n}\n','java',uri),theme:'code-agent-light',automaticLayout:true,minimap:{enabled:false},scrollBeyondLastLine:false,contextmenu:true});state.editor.onDidChangeModelContent(()=>state.edits.push('fixture-only'));document.getElementById('readonly').onclick=()=>state.editor.updateOptions({readOnly:!state.editor.getOption(m.editor.EditorOption.readOnly)});
 </script></body></html>`
   }
-  const loaded=await import(process.env.PLAYWRIGHT_CORE_PATH||'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
-  browser=await(loaded.default||loaded).chromium.launch({executablePath:process.env.CHROME_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true})
+  const loaded=await import(process.env.PLAYWRIGHT_CORE_PATH||'playwright-core')
+  browser=await(loaded.default||loaded).chromium.launch({executablePath:process.env.CHROME_PATH || undefined,headless:true})
   const context=await browser.newContext({viewport:{width:1440,height:1040},serviceWorkers:'block'})
   await context.route('**/*',route=>{const url=new URL(route.request().url());if(url.origin!==base){report.unexpected.push(url.href);return route.abort()}if(url.pathname==='/api/v1/code/projects/menu-fixture/symbol/business/resolve')return route.fulfill({contentType:'application/json',body:'{"entity":null,"business":null}'});if(url.pathname.startsWith('/api/')){report.unexpected.push(url.href);return route.abort()}return route.continue()})
   page=await context.newPage();page.setDefaultTimeout(15000);page.on('pageerror',error=>report.errors.push(error.message))

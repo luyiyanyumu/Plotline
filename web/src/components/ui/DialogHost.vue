@@ -90,6 +90,7 @@ onBeforeUnmount(() => { modal.value?.close() })
             <p v-if="options.input.hint" id="app-dialog-hint" class="dialog-hint">{{ options.input.hint }}</p>
           </div>
           <div v-if="request.error" id="app-dialog-error" class="dialog-error" role="alert"><UiIcon name="warning" :size="17" /><span>{{ request.error }}</span></div>
+          <details v-if="request.errorDetails" class="dialog-error-details"><summary>查看 Git 原始输出</summary><pre>{{ request.errorDetails }}</pre></details>
         </div>
         <footer class="dialog-footer">
           <span class="dialog-pending" role="status">{{ request.busy ? (options.pendingText || '正在处理…') : '' }}</span>
@@ -128,6 +129,7 @@ onBeforeUnmount(() => { modal.value?.close() })
 .dialog-error { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: 8px; color: #b42318; background: var(--err-soft); font-size: 13px; overflow-wrap: anywhere; }
 .dialog-error svg { flex: none; margin-top: 2px; }
 .dialog-error span { min-width: 0; }
+.dialog-error-details { font-size: 12px; color: var(--muted); }.dialog-error-details summary { cursor: pointer; }.dialog-error-details pre { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; line-height: 1.7; border: 1px solid var(--border); border-radius: 6px; padding: 10px; }
 .dialog-footer { padding: 16px 28px; display: flex; justify-content: flex-end; align-items: center; gap: 10px; border-top: 1px solid var(--border); background: var(--panel-soft); }
 .dialog-footer button { min-height: 38px; padding-inline: 18px; }
 .dialog-pending { margin-right: auto; color: var(--muted); font-size: 12px; }

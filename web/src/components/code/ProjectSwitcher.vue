@@ -99,7 +99,15 @@ onBeforeUnmount(() => {
   <div ref="root" class="project-switcher">
     <button ref="trigger" class="project-switcher-trigger" type="button" aria-label="切换项目" aria-haspopup="dialog" :aria-expanded="menuOpen" :aria-controls="`${id}-project-menu`" :data-project-id="project?.id" :disabled="busy" :title="project ? `${projectName(project)}\n${project.root_path}` : '打开或创建一个项目'" @click="toggleMenu" @keydown="triggerKeydown">
       <span class="current-icon"><ProjectIcon name="folder" /></span>
-      <span class="current-copy"><strong>{{ projectName(project) }}</strong><span v-if="busy">{{ phaseText }}</span><span v-else-if="project" class="current-detail"><span class="current-path">{{ project.root_path }}</span><span v-if="branch" class="current-branch"><ProjectIcon name="branch" />{{ branch }}</span></span><span v-else>打开文件夹，开始工作</span></span>
+      <span class="current-copy">
+        <strong>{{ projectName(project) }}</strong>
+        <span v-if="busy">{{ phaseText }}</span>
+        <span v-else-if="project" class="current-detail">
+          <span class="current-path">{{ project.root_path }}</span>
+          <span v-if="branch" class="current-branch"><ProjectIcon name="branch" /><span>{{ branch }}</span></span>
+        </span>
+        <span v-else>打开文件夹，开始工作</span>
+      </span>
       <ProjectIcon name="chevron" class="trigger-chevron" :class="{ expanded: menuOpen }" />
     </button>
     <p v-if="error && !menuOpen" class="switcher-error" role="alert">{{ error }}</p>
@@ -131,24 +139,41 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.project-switcher { width: 100%; min-width: 0; padding: 8px; }
-.project-switcher-trigger { display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; padding: 9px 7px; border: 1px solid transparent; background: transparent; text-align: left; border-radius: 8px; }
-.project-switcher-trigger:hover:not(:disabled), .project-switcher-trigger[aria-expanded="true"] { background: var(--panel); border-color: var(--border); }
-.current-icon { display: grid; place-items: center; width: 34px; height: 34px; flex: none; color: var(--accent); background: var(--panel); border: 1px solid var(--border); border-radius: 7px; }
-.current-icon .project-icon { width: 18px; height: 18px; }.current-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 5px; }
+.project-switcher { width: 100%; min-width: 0; padding: 5px 6px; border-bottom: 1px solid var(--ide-divider, var(--border)); }
+.project-switcher-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  text-align: left;
+}
+.project-switcher-trigger:hover:not(:disabled), .project-switcher-trigger[aria-expanded="true"] { background: var(--hover); }
+.project-switcher-trigger:focus-visible { outline-offset: -2px; box-shadow: none; }
+.current-icon { display: grid; place-items: center; flex: none; width: 18px; height: 20px; color: var(--text-2); }
+.current-icon .project-icon { width: 16px; height: 16px; }
+.current-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; line-height: var(--lh-tight); }
 .current-copy strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--text); }
 .current-copy > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: var(--fs-2xs); }
 .current-detail { display: flex; align-items: center; gap: 7px; min-width: 0; }.current-path { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.current-branch { display: inline-flex; align-items: center; gap: 2px; flex: 0 1 auto; max-width: 38%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.current-branch .project-icon { width: 11px; height: 11px; }.trigger-chevron { width: 15px; height: 15px; color: var(--muted); transition: transform .15s; }.trigger-chevron.expanded { transform: rotate(180deg); }
-.project-menu { position: fixed; z-index: 1400; box-sizing: border-box; display: flex; flex-direction: column; overflow: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 9px; box-shadow: 0 12px 36px #20273520, 0 2px 6px #20273508; color: var(--text); padding: 6px; }
+.current-branch { display: inline-flex; align-items: center; gap: 3px; flex: 0 1 auto; min-width: 0; max-width: 38%; }
+.current-branch > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.current-branch .project-icon { width: 11px; height: 11px; }
+.trigger-chevron { width: 14px; height: 14px; color: var(--muted); transition: transform .15s; }
+.trigger-chevron.expanded { transform: rotate(180deg); }
+.project-menu { position: fixed; z-index: 1400; box-sizing: border-box; display: flex; flex-direction: column; overflow: auto; overscroll-behavior: contain; background: var(--panel); border: 1px solid var(--border-strong); border-radius: var(--dropdown-radius); box-shadow: var(--dropdown-shadow); color: var(--text); padding: 6px; }
 .menu-commands { padding: 2px; }.menu-commands button, .workspace-commands button { display: flex; width: 100%; align-items: center; gap: 9px; background: transparent; border: 0; text-align: left; padding: 9px 10px; font-size: var(--fs-sm); min-width: 0; min-height: 35px; border-radius: 5px; }
 .menu-commands button:hover:not(:disabled), .workspace-commands button:hover:not(:disabled) { background: var(--panel-soft); }.menu-commands .project-icon { color: var(--text-2); width: 17px; height: 17px; }
 .menu-commands button > span { flex: 1; }.menu-commands kbd { background: transparent; border: 0; font: inherit; color: var(--muted); font-size: var(--fs-2xs); padding: 0; }
 .menu-recents { border-top: 1px solid var(--border); margin-top: 4px; padding: 12px 2px 5px; }.recent-heading { display: flex; align-items: center; justify-content: space-between; padding: 0 9px 8px; color: var(--muted); font-size: var(--fs-2xs); }.recent-heading > span:first-child { font-weight: var(--fw-semibold); }
 .project-search { display: flex; align-items: center; gap: 6px; margin: 0 7px 7px; padding: 6px 8px; background: var(--panel-soft); border: 1px solid var(--border); border-radius: 6px; }.project-search .project-icon { width: 14px; height: 14px; color: var(--muted); }
 .project-search input { flex: 1; min-width: 0; background: transparent; border: 0; border-radius: 0; padding: 0; min-height: 20px; outline: none; font-size: var(--fs-2xs); }.project-search:focus-within { border-color: var(--accent-border); box-shadow: var(--focus-ring); }
-.menu-project-list { max-height: 230px; overflow: auto; }.menu-project { display: flex; align-items: center; border-radius: 6px; }.menu-project:hover { background: var(--panel-soft); }.menu-project.current { background: var(--accent-soft); }
+.menu-project-list { max-height: 230px; overflow: auto; }.menu-project { display: flex; align-items: center; border-radius: var(--dropdown-option-radius); }.menu-project:hover { background: var(--hover); }.menu-project.current { background: var(--accent-soft); }
 .project-select { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; padding: 9px 8px; border: 0; background: transparent; text-align: left; border-radius: 6px; }.project-select:hover:not(:disabled) { background: transparent; }.project-select > .project-icon { color: var(--muted); width: 16px; height: 16px; }
 .project-select > span { display: flex; flex: 1; min-width: 0; flex-direction: column; gap: 4px; }.project-select strong, .project-select small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.project-select strong { font-size: var(--fs-xs); font-weight: var(--fw-medium); }.project-select small { color: var(--muted); font-size: var(--fs-2xs); }.project-select > .project-check { color: var(--accent); width: 14px; height: 14px; }
 .project-name-line { display: flex; align-items: center; gap: 5px; min-width: 0; }.project-name-line strong { flex: 1; min-width: 0; }.unavailable-label { flex: none; color: var(--warn); font-style: normal; font-size: var(--fs-2xs); white-space: nowrap; }
@@ -159,5 +184,5 @@ onBeforeUnmount(() => {
 .switcher-error { margin: 3px 12px 8px; color: var(--err); font-size: var(--fs-2xs); line-height: 1.5; overflow-wrap: anywhere; }
 @media (hover: none) { .remove-shortcut { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .trigger-chevron { transition: none; } }
-@media (max-width: 400px) { .project-switcher-trigger { padding: 9px; gap: 8px; }.current-branch { display: none; } }
+@media (max-width: 400px) { .current-branch { display: none; } }
 </style>

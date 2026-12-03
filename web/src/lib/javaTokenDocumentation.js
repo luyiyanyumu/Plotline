@@ -432,22 +432,63 @@ function buildRoles(index) {
   }
 }
 
+function collectImports(index) {
+  const { allTokens, tokens, imports, importLocations } = index
+  const next = (i) => {
+    while (['comment', 'documentation'].includes(allTokens[i]?.kind)) i++
+    return i
+  }
+  function readImport(start) {
+    let i = next(start + 1)
+    const isStatic = allTokens[i]?.word === 'static'
+    if (isStatic) i = next(i + 1)
+    const parts = []
+    while (i < allTokens.length) {
+      const part = allTokens[i]
+      const wildcard = parts.length > 0 && part.word === '*'
+      if (!wildcard && (part.kind !== 'identifier' || Object.hasOwn(KEYWORDS, part.word) || part.word === 'non-sealed')) return null
+      parts.push(part)
+      const delimiter = next(i + 1)
+      if (allTokens[delimiter]?.word === ';') {
+        if (parts.length < (isStatic ? 3 : 2)) return null
+        const name = parts.map(token => token.word).join('.')
+        const location = { name, static: isStatic, wildcard, last: part.codeIndex }
+        for (const token of parts) importLocations.set(token.codeIndex, location)
+        if (!isStatic) imports.add(name)
+        return delimiter
+      }
+      if (wildcard || allTokens[delimiter]?.word !== '.') return null
+      i = next(delimiter + 1)
+    }
+    return null
+  }
+
+  // Only the compilation-unit header can contain imports. Use the original
+  // token stream so a literal in a malformed import cannot join path segments.
+  let parentheses = 0, previous = null
+  for (let i = next(0); i < allTokens.length; i = next(i + 1)) {
+    const token = allTokens[i], word = token.word
+    if (!parentheses && (['{', '}', 'class', 'interface', 'enum'].includes(word)
+      || word === 'record' && contextual(tokens, token.codeIndex, index))) break
+    if (!parentheses && word === 'import' && (previous === null || previous === ';')) i = readImport(i) ?? i
+    if (word === '(') parentheses++
+    else if (word === ')' && parentheses) parentheses--
+    previous = allTokens[i].word
+  }
+}
+
 /** Build once for a document version; callers may retain several independent indexes. */
 export function createJavaTokenIndex(text) {
   text = typeof text === 'string' ? text : ''
   const allTokens = scan(text)
   const tokens = allTokens.filter(token => !['comment', 'documentation', 'string', 'char', 'textBlock'].includes(token.kind))
-  const index = { text, allTokens, tokens, pairs: pairTokens(tokens), roles: new Map(), declarations: new Map(), imports: new Set(), typeRanges: [], methodRanges: [], parameterRanges: [], switchRanges: [], moduleRange: null }
+  const index = { text, allTokens, tokens, pairs: pairTokens(tokens), roles: new Map(), declarations: new Map(), imports: new Set(), importLocations: new Map(), typeRanges: [], methodRanges: [], parameterRanges: [], switchRanges: [], moduleRange: null }
   const braceRanges = []
   for (const [start, end] of index.pairs) if (tokens[start]?.word === '{') braceRanges.push({ start, end })
   index.braceAt = rangeLookup(braceRanges, tokens.length)
   tokens.forEach((token, i) => { token.codeIndex = i })
+  collectImports(index)
   for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i].word === 'import' && tokens[i + 1]?.word !== 'static') {
-      let qualified = ''
-      for (let j = i + 1; j < tokens.length && tokens[j].word !== ';'; j++) qualified += tokens[j].word
-      index.imports.add(qualified)
-    }
     if (tokens[i].word === 'switch' && tokens[i + 1]?.word === '(') {
       const close = index.pairs.get(i + 1)
       if (tokens[close + 1]?.word === '{') index.switchRanges.push([close + 1, index.pairs.get(close + 1) ?? tokens.length])
@@ -511,6 +552,16 @@ function hoverEvidence(contents, word) {
 
 function localRole(index, token) {
   const i = token.codeIndex
+  const imported = index.importLocations.get(i)
+  if (imported) {
+    if (i !== imported.last) return { category: '导入限定名称', description: '限定导入目标的名称路径。路径前缀可以包含包名或外部类型名。', inferred: true }
+    if (imported.static) return imported.wildcard
+      ? { category: '静态通配导入', description: '按需导入目标类型可访问的静态成员，以便在当前文件中使用简短名称。', inferred: true }
+      : { category: '静态成员导入', description: '导入指定的静态成员。它可以是字段、方法或嵌套类型，具体定义需查看所属类型。', inferred: true }
+    return imported.wildcard
+      ? { category: '通配导入', description: '按需导入目标包或类型中可访问的类型，以便在当前文件中使用简短名称。', inferred: true }
+      : { category: '类型导入', description: '将指定类型的简短名称引入当前文件。类型的具体用途可从它的定义或依赖文档获取。', inferred: true }
+  }
   if (index.roles.has(i)) return index.roles.get(i)
   const before = index.tokens[i - 1]?.word
   // A known source type may qualify its own static fields. Do not bind arbitrary
@@ -591,14 +642,16 @@ function purposeText(value) {
 }
 
 /** Return a small, untrusted Markdown supplement, or null outside lexical tokens. */
-export function describeJavaToken({ text = '', offset, semanticToken = null, hoverContents = null, documentationTranslation = null, index = null } = {}) {
+export function describeJavaToken({ text = '', offset, semanticToken = null, hoverContents = null, purposeHoverContents = hoverContents, documentationTranslation = null, index = null } = {}) {
   if (typeof text !== 'string' || !Number.isInteger(offset) || offset < 0 || offset >= text.length) return null
   if (!index || index.text !== text) {
     if (!previousIndex || previousIndex.text !== text) previousIndex = createJavaTokenIndex(text)
     index = previousIndex
   }
   const token = tokenAt(index, offset)
-  if (!token || token.kind === 'punctuation') return null
+  const imported = index.importLocations.get(token?.codeIndex)
+  if (!token || token.kind === 'punctuation' && !imported) return null
+  const keyword = Object.hasOwn(KEYWORDS, token.word) ? KEYWORDS[token.word] : null
   let role, source = null, localOnly = false
   const lexical = {
     comment: ['注释', '用于解释代码，不参与 Java 语句的执行。'],
@@ -612,8 +665,8 @@ export function describeJavaToken({ text = '', offset, semanticToken = null, hov
     const [category, description] = lexical[token.kind]
     role = { category, description }
     localOnly = true
-  } else if (KEYWORDS[token.word] || contextual(index.tokens, token.codeIndex, index)) {
-    const [category, description] = KEYWORDS[token.word] || CONTEXTUAL[token.word]
+  } else if (keyword || !imported && contextual(index.tokens, token.codeIndex, index)) {
+    const [category, description] = keyword || CONTEXTUAL[token.word]
     role = { category, description }
     localOnly = true
   } else {
@@ -646,23 +699,26 @@ export function describeJavaToken({ text = '', offset, semanticToken = null, hov
     const attributes = (role.modifiers || modifiers).map(modifier => MODIFIERS[modifier]).filter(Boolean)
     if (attributes.length) role = { ...role, attributes: [...new Set(attributes)] }
   }
-  const symbolPurpose = localOnly ? null : resolveJavaSymbolPurpose({ index, token, role, hoverContents, documentationTranslation })
+  const symbolPurpose = localOnly ? null : resolveJavaSymbolPurpose({ index, token, role, hoverContents: purposeHoverContents, documentationTranslation })
   const builtinPurpose = localOnly ? null : resolveJavaBuiltinPurpose({ index, token, role, hoverContents })
-  // Chinese library explanations take precedence over server prose; this file's own
-  // documentation describes custom symbols, including similarly named declarations.
-  const purpose = symbolPurpose?.source !== '语言服务器文档' && symbolPurpose
-    || builtinPurpose || symbolPurpose
-  if (builtinPurpose?.category && role.category === '标识符（语义尚未解析）') role = { ...role, category: builtinPurpose.category }
+  // Language-server Chinese describes the resolved dependency version. Keep the
+  // curated summary as a fallback while the actual document is unavailable.
+  const purpose = symbolPurpose && (symbolPurpose.source !== '语言服务器文档' || /\p{Script=Han}/u.test(symbolPurpose.text))
+    ? symbolPurpose : builtinPurpose || symbolPurpose
+  if (builtinPurpose?.category && (role.category === '标识符（语义尚未解析）' || imported && role.inferred)) role = { ...role, category: builtinPurpose.category }
   // Keep the stable binding category above for scope resolution and Javadoc.
   // Only the final presentation uses the more precise, familiar terminology.
   const category = displayCategory(role)
   const fallbackPurpose = syntaxPurpose({ ...role, category })
   const displayWord = ['comment', 'documentation', 'string', 'textBlock'].includes(token.kind) && token.word.length > 64 ? token.word.slice(0, 61) + '…' : token.word
   const lines = [`${code(displayWord)} · **${category}**`, `**作用：** ${purpose ? purposeText(purpose.text) : fallbackPurpose}`]
-  if (role.type) lines.push(`**${role.typeLabel || '类型'}：** ${code(role.type)}`)
+  const type = role.type || imported?.name, typeLabel = role.type ? role.typeLabel || '类型' : '导入路径'
+  if (type) lines.push(`**${typeLabel}：** ${code(type)}`)
+  if (role.type && imported && role.type !== imported.name) lines.push(`**导入路径：** ${code(imported.name)}`)
   if (role.attributes?.length) lines.push(`**属性：** ${role.attributes.join('、')}`)
   else if (role.declaration) lines.push('**属性：** 声明位置')
   if (source) lines.push(`识别依据：${source}。`)
+  else if (imported) lines.push('识别依据：源码导入语句。')
   else if (role.inferred) lines.push('识别依据：当前代码语法位置（尚未经过类型解析）。')
   if (purpose) lines.push(`作用依据：${purposeText(purpose.source)}${purpose.translation ? '（模型中文翻译）' : ''}。`)
   else if (!localOnly) lines.push('作用依据：Java 语法用途。')
@@ -670,7 +726,7 @@ export function describeJavaToken({ text = '', offset, semanticToken = null, hov
   const declaration = Number.isInteger(role.declarationTokenIndex) ? index.tokens[role.declarationTokenIndex] : null
   return { start: token.start, end: token.end, word: token.word, category, localOnly,
     symbol: { name: displayWord, language: 'java', category, purpose: purpose?.text || fallbackPurpose,
-      ...(role.type ? { type: role.type, typeLabel: role.typeLabel || '类型' } : {}),
+      ...(type ? { type, typeLabel } : {}),
       ...(role.attributes?.length ? { attributes: [...role.attributes] } : {}) },
     ...(declaration ? { declarationOffset: declaration.start } : {}),
     purpose: purpose?.text || fallbackPurpose, contents: [{ kind: 'markdown', value: lines.join('\n\n') }] }

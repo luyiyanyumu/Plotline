@@ -94,7 +94,7 @@ class Tool(ABC):
         raise NotImplementedError
 
     def schema(self) -> dict[str, Any]:
-        """给模型看的 function 定义（不含中文介绍）。"""
+        """Model function schema; shared explanation prose stays in the system prompt."""
         return {
             "name": self.name,
             "description": self.description,

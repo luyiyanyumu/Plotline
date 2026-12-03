@@ -4,7 +4,7 @@
 
 **方法与证据边界**
 
-- DSH 端：抽离 `app.asar` 中 `@deepseek-ai/dsh-tool-*` / `@deepseek-ai/dsh-*-policy` 包的 `README.zh.md`（22 份，落在 `E:\CH-agent\.tmp\dsh_pkgs\`）作为权威来源。DSH 版本 `@deepseek-ai/dsh-desktop-runtime@0.2.0-rc.2`（读自 `dsh/package.json`）。**未读 `lib/index.js`**，所以"实现细节"层面只覆盖 README 说明的范围。
+- DSH 端：抽离 `app.asar` 中 `@deepseek-ai/dsh-tool-*` / `@deepseek-ai/dsh-*-policy` 包的 `README.zh.md`（22 份，落在 `.tmp/dsh_pkgs/`）作为权威来源。DSH 版本 `@deepseek-ai/dsh-desktop-runtime@0.2.0-rc.2`（读自 `dsh/package.json`）。**未读 `lib/index.js`**，所以"实现细节"层面只覆盖 README 说明的范围。
 - code-agent 端：`build_registry`（`code_agent/api/app.py:105-179`、`code_agent/cli.py:23-58`）+ 全部工具类源码 + `permissions/` / `sandbox/` / `context/` / `agent/` / `sessions/` / `codeintel/`。所有结论都带 `文件:行`。
 
 ---
@@ -485,4 +485,4 @@ CRLF 读回 LF；若一边按原始字节、一边按解码文本算摘要，**�
 
 ---
 
-*本报告基于 DSH 0.2.0-rc.2 的随包 README 与 `E:\CH-agent` 工作区源码。DSH 端的实现细节以 `app.asar` 内 `lib/index.js` 为准（README 覆盖不到的部分已在 §8 列出）。*
+*本报告基于 DSH 0.2.0-rc.2 的随包 README 与 本仓库源码。DSH 端的实现细节以 `app.asar` 内 `lib/index.js` 为准（README 覆盖不到的部分已在 §8 列出）。*

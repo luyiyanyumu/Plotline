@@ -5,11 +5,13 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import net from 'node:net'
+import { performance } from 'node:perf_hooks'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { ensureRuntime, runtimePaths } from './cli.mjs'
 import { bundledDataHome, loadBundledRuntime } from './bundled-runtime.mjs'
 
 const moduleRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const delay = ms => new Promise(done => setTimeout(done, ms))
+const delay = (ms, signal) => sleep(ms, undefined, { signal })
 
 export function redactLog(value) {
   return String(value)
@@ -75,7 +77,8 @@ export async function portOccupied(port) {
 
 export class LauncherServices {
   constructor({ root = moduleRoot, home, mode = 'source', backendPort = 8765, frontendPort = 5175,
-    run = execute, platform = process.platform, env = process.env, log = () => {}, spawnProcess = spawn, logDir } = {}) {
+    run = execute, platform = process.platform, env = process.env, log = () => {}, spawnProcess = spawn, logDir,
+    readinessTimeoutMs = 50000 } = {}) {
     this.root = resolve(root)
     this.mode = mode
     this.home = mode === 'bundled' ? bundledDataHome({ home, env }) : resolve(home || env.CODE_AGENT_HOME || join(homedir(), '.code-agent'))
@@ -84,6 +87,7 @@ export class LauncherServices {
     this.run = run
     this.log = log
     this.spawnProcess = spawnProcess
+    this.readinessTimeoutMs = readinessTimeoutMs
     this.logDir = logDir || (mode === 'source' ? join(this.root, 'logs') : join(this.home, 'logs'))
     this.services = [
       { id: 'backend', name: '后端服务', port: backendPort, url: `http://127.0.0.1:${backendPort}`, logKey: 'backend' },
@@ -105,7 +109,9 @@ export class LauncherServices {
       this.python = this.bundledRuntime.python
       this.env.CODE_AGENT_HOME = this.home
       this.env.CODE_AGENT_NODE = this.bundledRuntime.node
-      this.env.CODE_AGENT_HARNESS_NODE_DIR = join(this.root, 'code_agent', 'harness', 'node')
+      if (this.bundledRuntime.rustHarness) {
+        this.env.CODE_AGENT_RUST_HARNESS = this.bundledRuntime.rustHarness
+      } else this.env.CODE_AGENT_HARNESS_NODE_DIR = join(this.root, 'code_agent', 'harness', 'node')
       this.env.CODE_AGENT_WEB_DIST = join(this.root, 'web', 'dist')
       this.env.PYTHONDONTWRITEBYTECODE = '1'
       const inheritedPath = Object.entries(this.env).find(([name]) => name.toUpperCase() === 'PATH')?.[1]
@@ -168,25 +174,27 @@ export class LauncherServices {
     return this.run(command, args, { cwd: this.root, env: this.env, timeout: 15000, capture: true })
   }
 
-  async healthResponse(url) {
+  async healthResponse(url, { signal } = {}) {
     for (let attempt = 0; attempt < 2; attempt++) {
+      signal?.throwIfAborted()
       try {
-        const response = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(3500) })
+        const requestTimeout = AbortSignal.timeout(3500)
+        const response = await fetch(url, { redirect: 'manual', signal: signal ? AbortSignal.any([signal, requestTimeout]) : requestTimeout })
         return { response, text: await response.text() }
       } catch (error) {
-        if (attempt === 1) throw error
+        if (signal?.aborted || attempt === 1 || error.cause?.code === 'ECONNREFUSED') throw error
         // A reused local socket may close across a restart/idle timeout.
         // Retry this read once; HTTP failures themselves remain failures.
-        await delay(75)
+        await delay(75, signal)
       }
     }
   }
 
-  async probe(service) {
+  async probe(service, options) {
     const url = service.id === 'backend' ? `${service.url}/healthz` : `${service.url}__code_agent_health`
-    let { response, text } = await this.healthResponse(url)
+    let { response, text } = await this.healthResponse(url, options)
     if (service.id === 'frontend' && response.status === 404) {
-      const fallback = await this.healthResponse(service.url)
+      const fallback = await this.healthResponse(service.url, options)
       response = fallback.response
       text = fallback.text
     }
@@ -221,6 +229,45 @@ export class LauncherServices {
     // A slow Windows snapshot started before a lifecycle action must not
     // overwrite the newly started/stopped service with a stale foreign state.
     return version !== this.identityVersion ? this.status() : services
+  }
+
+  async waitUntilReady(service, child) {
+    // A retry count only bounds sleeps: slow requests (including response bodies
+    // and the frontend fallback) must consume the same wall-clock budget.
+    const deadline = performance.now() + this.readinessTimeoutMs
+    const expired = new Error(`${service.name}已启动进程，但未在时限内就绪，请查看日志。`)
+    const cancellation = new AbortController()
+    const { signal } = cancellation
+    let timer
+    const timeout = new Promise((done, reject) => {
+      timer = setTimeout(() => { cancellation.abort(expired); reject(expired) }, this.readinessTimeoutMs)
+    })
+    const waiting = (async () => {
+      let pause = 100
+      for (;;) {
+        signal.throwIfAborted()
+        if (performance.now() >= deadline) throw expired
+        if (child.exitCode !== null) throw new Error(`${service.name}启动失败（退出码 ${child.exitCode}），请查看日志。`)
+        try {
+          const result = await this.probe(service, { signal })
+          signal.throwIfAborted()
+          if (performance.now() >= deadline) throw expired
+          if (result.healthy) return
+        } catch (error) {
+          if (signal.aborted) throw signal.reason
+          if (performance.now() >= deadline) throw expired
+        }
+        await delay(Math.min(pause, Math.max(0, deadline - performance.now())), signal)
+        pause = Math.min(500, pause + 50)
+      }
+    })()
+    try {
+      // Observe late failures too, even if a transport ignores cancellation.
+      await Promise.race([waiting, timeout])
+    } finally {
+      clearTimeout(timer)
+      cancellation.abort(expired)
+    }
   }
 
   async start(id) {
@@ -268,17 +315,7 @@ export class LauncherServices {
       this.children.set(id, { pid: child.pid, created: Date.now(), child })
       child.unref()
       this.log(`${service.name}已创建进程 PID ${child.pid}`)
-      for (let attempt = 0; attempt < 100; attempt++) {
-        if (child.exitCode !== null) throw new Error(`${service.name}启动失败（退出码 ${child.exitCode}），请查看日志。`)
-        try {
-          if ((await this.probe(service)).healthy) {
-            this.invalidateIdentity()
-            return
-          }
-        } catch {}
-        await delay(500)
-      }
-      throw new Error(`${service.name}已启动进程，但未在时限内就绪，请查看日志。`)
+      await this.waitUntilReady(service, child)
     } finally { this.states.delete(id); this.invalidateIdentity() }
   }
 

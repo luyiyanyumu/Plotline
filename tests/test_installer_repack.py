@@ -284,7 +284,7 @@ def test_repack_only_compiles_setup_and_preserves_payload(tmp_path: Path, append
         "-ReusePayloadArchive", str(archive),
     ] + (["-ForceAppendedPayload"] if appended else []), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
-    metadata = json.loads((output / "Code-agent-Setup-0.10.2-win-x64.exe.json").read_text(encoding="utf-8-sig"))
+    metadata = json.loads((output / "Plotline-Setup-0.10.2-win-x64.exe.json").read_text(encoding="utf-8-sig"))
     assert metadata["reusedPayloadArchive"] is True
     assert metadata["payloadArchiveSha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
     assert metadata["payloadFormat"] == ("appended-zip-v1" if appended else "embedded-resource")

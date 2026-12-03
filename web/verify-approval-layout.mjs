@@ -5,7 +5,7 @@ import { parse, compileScript, compileStyle } from '@vue/compiler-sfc'
 
 // Production components with fixture-only HTTP and WebSocket. No real approval,
 // model request, shell command, or project write is permitted by this fixture.
-const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const { chromium } = loaded.default || loaded
 const base = process.argv[2] || 'http://127.0.0.1:5175', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || '../.tmp/approval-layout-browser')
@@ -41,7 +41,7 @@ assert.ok(modalRule, 'Independent chat modal-mask style exists')
 const overlayFixture = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="fixture"></div><script type="module">import {createApp,h} from '${vuePath}';import Component from '/fixture-chat-approval.js';import '/src/style.css';Component.__scopeId='${scopeId}';createApp({render(){return h('div',{class:'modal-mask'},[h(Component,{approval:${JSON.stringify(longApproval('fixture-chat'))},readonly:true,onDecide:decision=>window.overlayDecisions.push(decision)})])}}).mount('#fixture');</script><style>html,body,#fixture{height:100%;width:100%;margin:0;overflow:hidden}${modalRule}${chatStyle}</style></html>`
 
 const checks = [], errors = [], unexpected = [], writes = [], measurements = []
-const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 let releaseDecision = null
 const teamFor = approval => ({ lead: { session_id: 'fixture-lead', role: 'lead', title: 'Lead', state: 'idle', effective_permission: 'read-only' }, agents: [{ session_id: 'fixture-worker', parent_session_id: 'fixture-lead', lead_session_id: 'fixture-lead', role: 'node', title: '补验三条命令并修正脚本注释路径', depth: 1, state: approval ? 'waiting' : 'idle', phase: approval ? 'waiting_approval' : '', current_tool: 'bash', started_at: Date.now() - 30000, last_progress_at: Date.now() - 22000, effective_permission: 'read-only', blocked_reason: approval?.reason || '', ...(approval ? { pending_approval: approval } : {}) }], limits: { max_depth: 3, max_parallel: 2 }, running: 0, queued: 0 })
 

@@ -48,8 +48,8 @@ api.code=new Proxy({map:async()=>fixture.map,indexStatus:async()=>({change_seq:1
 MindMap.updated=()=>fixture.updates++;
 createApp({setup:()=>()=>h('div',{class:'fixture-ide'},[h('header','Code-agent · 思维导图性能测试夹具（1541 节点）'),h('main',[h(MindMap,{projectId:'isolated-performance-fixture',tree:'main',onSelect:node=>fixture.selected.push(node.id)})])])}).mount('#app');
 </script><style>body{margin:0;overflow:hidden}.fixture-ide{height:100dvh;display:flex;flex-direction:column}.fixture-ide>header{padding:10px 16px;height:42px;box-sizing:border-box;border-bottom:1px solid var(--border)}.fixture-ide>main{display:flex;flex:1;min-height:0;min-width:0}</style></body></html>`
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
-const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
+const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 const report = { passed: false, mode, functionalOnly, environment: { browser: browser.version(), viewport: { width: 1440, height: 960 }, cpuThrottling: 1,
   compiledComponentSha256: createHash('sha256').update(moduleSource).digest('hex'), data: { directories: dirs, files: dirs * files, expectedNodes: 1541, expectedLinks: 1540 },
   note: 'Headless Chrome local laboratory replay, Vite development runtime, no CPU/network throttling. Per-event script/task duration and RAF intervals are diagnostic, not real-user FPS or INP.' }, samples: [], checks: [], errors: [], forbidden: [] }

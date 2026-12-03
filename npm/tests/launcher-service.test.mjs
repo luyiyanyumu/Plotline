@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import http from 'node:http'
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
@@ -313,6 +314,15 @@ test('HTTP frontend failures remain unhealthy without retry or backend fallback'
   assert.match(result.detail, /503/)
 })
 
+test('a refused connection does not use the stale HTTP connection retry', async t => {
+  const { service } = await fixture(t)
+  let requests = 0
+  const refused = new TypeError('fetch failed', { cause: Object.assign(new Error('connection refused'), { code: 'ECONNREFUSED' }) })
+  t.mock.method(globalThis, 'fetch', async () => { requests++; throw refused })
+  await assert.rejects(service.probe(service.services[0]), error => error === refused)
+  assert.equal(requests, 1)
+})
+
 test('status retries a slow pre-start snapshot after lifecycle identity invalidation', { timeout: 2000 }, async t => {
   const { service } = await fixture(t)
   const previous = { ...identities, frontend: { pid: null, created: null, owned: false } }
@@ -388,4 +398,73 @@ test('start-all starts both listeners concurrently and settles partial success b
   assert.equal(finished, false, 'partial success must remain tracked until the sibling has settled')
   release(); await rejected
   assert.deepEqual(completed, ['frontend'])
+})
+
+for (const id of ['backend', 'frontend']) {
+  test(`${id} readiness deadline aborts a stalled HTTP body, including frontend fallback`, { timeout: 3000 }, async t => {
+    const { service } = await fixture(t)
+    service.readinessTimeoutMs = 120
+    const requested = []
+    const server = http.createServer((request, response) => {
+      requested.push(request.url)
+      if (request.url === '/__code_agent_health') {
+        response.writeHead(404); response.end('not found'); return
+      }
+      response.writeHead(200, { 'Content-Type': 'application/json' })
+      response.write('{"ok":true') // Deliberately never finish the response body.
+    })
+    await new Promise(done => server.listen(0, '127.0.0.1', done))
+    t.after(async () => { server.closeAllConnections(); await new Promise(done => server.close(done)) })
+    const target = { id, name: id, url: `http://127.0.0.1:${server.address().port}${id === 'frontend' ? '/' : ''}` }
+    const started = performance.now()
+    await assert.rejects(service.waitUntilReady(target, { exitCode: null }), /未在时限内就绪/)
+    assert.ok(performance.now() - started < 1000, 'a stalled body must not consume the 3.5-second per-request timeout')
+    assert.deepEqual(requested, id === 'frontend' ? ['/__code_agent_health', '/'] : ['/healthz'])
+  })
+}
+
+test('readiness deadline cancels stale-socket retry sleep without issuing a later request', { timeout: 2000 }, async t => {
+  const { service } = await fixture(t)
+  service.readinessTimeoutMs = 35
+  let requests = 0
+  t.mock.method(globalThis, 'fetch', async () => { requests++; throw new TypeError('socket closed') })
+  await assert.rejects(service.waitUntilReady(service.services[0], { exitCode: null }), /未在时限内就绪/)
+  await new Promise(done => setTimeout(done, 100))
+  assert.equal(requests, 1, 'the cancelled 75ms retry must not create another HTTP request')
+})
+
+test('startup deadline clears starting state, observes a late body failure and later reuses the healthy child', { timeout: 3000 }, async t => {
+  const { service, spawns } = await fixture(t)
+  await mkdir(dirname(service.python), { recursive: true })
+  await writeFile(service.python, 'placeholder, never executed')
+  service.readinessTimeoutMs = 40
+  const status = service.status.bind(service)
+  service.status = async () => service.services.map(item => ({ ...item, state: 'stopped' }))
+  let rejectBody, healthy = false, requestSignal
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (healthy) return new Response(String(url).includes('/healthz')
+      ? '{"ok":true,"version":"0.10.2"}' : '{"ok":true,"service":"code-agent-frontend"}')
+    requestSignal = options.signal
+    return { ok: true, status: 200, text: () => new Promise((done, reject) => { rejectBody = reject }) }
+  })
+  service.spawnProcess = (...args) => {
+    spawns.push(args)
+    const child = Object.assign(new EventEmitter(), { pid: 444, exitCode: null, unref() {}, kill() { assert.fail('startup timeout must preserve the service') } })
+    queueMicrotask(() => child.emit('spawn'))
+    return child
+  }
+  await assert.rejects(service.start('backend'), /未在时限内就绪/)
+  assert.equal(service.states.size, 0)
+  assert.equal(service.identityCache, null)
+  assert.equal(service.children.get('backend').pid, 444)
+  assert.equal(requestSignal.aborted, true)
+  // A broken transport can reject after the caller has already timed out.
+  // node:test also fails this regression if that becomes an unhandled rejection.
+  rejectBody(new Error('late response body failure'))
+  await new Promise(done => setImmediate(done))
+  healthy = true
+  service.status = status
+  assert.equal((await service.status())[0].state, 'healthy')
+  await service.start('backend')
+  assert.equal(spawns.length, 1, 'a service that becomes ready later is reused, not duplicated')
 })

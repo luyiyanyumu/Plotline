@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // Isolated Monaco page: no app state, user drafts, backend or language processes.
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const base = process.argv[2] || 'http://127.0.0.1:5175', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || fileURLToPath(new URL('../.tmp/editor-highlighting-browser', import.meta.url)))
 fs.mkdirSync(output, { recursive: true })
@@ -109,7 +109,7 @@ window.WebSocket=FixtureSocket;
 const client=new LspClient({projectId:'fixture',lang:'java',autoReconnect:false});client.connect();client.openDocument({uri:models.java.uri.toString(),model:models.java});client.registerProviders();
 window.__highlight={monaco,models,editor,client,frames,samples};
 </script></body></html>`
-const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 let failure
 try {
   const context = await browser.newContext({ viewport: { width: 1420, height: 820 }, serviceWorkers: 'block' })

@@ -5,6 +5,7 @@ import vm from 'node:vm'
 import { parse } from '@vue/compiler-sfc'
 import { computed, effectScope, nextTick, reactive, ref, watch } from 'vue'
 import { buildToolCards, summarizeToolArgs } from '../src/composables/useAgentSession.js'
+import { useComposerAttachments } from '../src/composables/useComposerAttachments.js'
 import { eventTime, sessionPresentation, internalMessagePresentation, incompleteCompletion } from '../src/lib/sessionPresentation.js'
 import { teamNoticePresentation } from '../src/lib/agentTeam.js'
 import { PREFERENCE_DEFAULTS, shouldSendMessage } from '../src/lib/preferences.js'
@@ -16,8 +17,8 @@ async function panel(t) {
     load: async () => { session.questionError.value = '' }, send: async () => true, answerQuestions: async (...args) => calls.push(['answer', ...args]), dismissQuestions: async (...args) => calls.push(['dismiss', ...args]) }
   session.pendingQuestions = computed(() => session.questions.value.filter(value => value.status === 'pending'))
   const source = (await readFile(new URL('../src/components/code/AiPanel.vue', import.meta.url), 'utf8')).match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*\r?\n/gm, '')
-  const ctx = vm.createContext({ computed, nextTick, ref, watch, onBeforeUnmount() {}, useAgentSession: () => session, buildToolCards, summarizeToolArgs, eventTime, sessionPresentation, internalMessagePresentation, incompleteCompletion, teamNoticePresentation,
-    usePreferences: () => ({ preferences: PREFERENCE_DEFAULTS }), shouldSendMessage, defineProps: () => props, defineEmits: () => (...args) => events.push(args) })
+  const ctx = vm.createContext({ computed, nextTick, ref, watch, onBeforeUnmount() {}, useAgentSession: () => session, useComposerAttachments, buildToolCards, summarizeToolArgs, eventTime, sessionPresentation, internalMessagePresentation, incompleteCompletion, teamNoticePresentation,
+    usePreferences: () => ({ preferences: PREFERENCE_DEFAULTS }), shouldSendMessage, defineExpose() {}, defineProps: () => props, defineEmits: () => (...args) => events.push(args) })
   scope.run(() => vm.runInContext(`${source}\nglobalThis.subject={pendingQuestions,questionGroups,archivedQuestions,currentPhase,questionDraft,saveQuestionDraft,questionError,questionNotices,questionStateError,answerQuestion,dismissQuestion,refreshApprovals,messages,input,canSend}`, ctx))
   t.after(() => scope.stop())
   return { props, session, calls, events, s: ctx.subject }

@@ -19,7 +19,7 @@ import time
 
 import pytest
 
-from code_agent.agent import loop as loop_mod
+from code_agent.agent import tool_runtime as runtime_mod
 from code_agent.agent.breaker import FailureBreaker, fingerprint
 from code_agent.agent.loop import AgentLoop
 from code_agent.models.events import ToolCall
@@ -55,6 +55,15 @@ class FakeTool(Tool):
 
 def _make_loop(workspace, tools, script, *, on_tool_executed=None,
                breaker=None, max_turns=None):
+    # Scripted model responses explicitly declare their test operation before
+    # execution; production never manufactures a missing public explanation.
+    script = [turn.model_copy(deep=True) for turn in script]
+    for turn in script:
+        for call in turn.tool_calls:
+            call.arguments.setdefault("_approval", {
+                "purpose": f"核查 {call.name} 测试夹具的超时行为。",
+                "effects": ["仅运行本地可控假工具，验证超时或取消回执。"],
+            })
     reg = ToolRegistry()
     pm = PermissionManager(workspace_root=workspace)
     for tool in tools:
@@ -125,18 +134,18 @@ def test_global_default_is_off_and_tool_declaration_wins(monkeypatch):
     loop.registry.register(PlainTool())
     loop.registry.register(BudgetTool())
 
-    monkeypatch.setattr(loop_mod, "TOOL_TIMEOUT_DEFAULT", 0.0)
+    monkeypatch.setattr(runtime_mod, "TOOL_TIMEOUT_DEFAULT", 0.0)
     assert loop._tool_timeout("plain_tool") is None, "默认全局兜底必须是关的"
     assert loop._tool_timeout("budget_tool") == 5.0
 
-    monkeypatch.setattr(loop_mod, "TOOL_TIMEOUT_DEFAULT", 0.25)
+    monkeypatch.setattr(runtime_mod, "TOOL_TIMEOUT_DEFAULT", 0.25)
     assert loop._tool_timeout("plain_tool") == 0.25
     assert loop._tool_timeout("budget_tool") == 5.0, "工具自己的声明优先于全局兜底"
 
 
 def test_registry_without_get_falls_back_to_no_timeout(monkeypatch):
     """鸭子类型注册表没有 .get：探测失败一律不设限（宁可不管，也不乱管）。"""
-    monkeypatch.setattr(loop_mod, "TOOL_TIMEOUT_DEFAULT", 0.25)
+    monkeypatch.setattr(runtime_mod, "TOOL_TIMEOUT_DEFAULT", 0.25)
 
     class DuckRegistry:
         async def dispatch(self, name, arguments, ctx):     # pragma: no cover - 不该被调到
@@ -162,20 +171,28 @@ def test_builtin_tools_are_untouched_and_web_tools_declare_upstream_30s():
 def test_slow_tool_hits_the_deadline_and_says_how_to_recover(workspace):
     """timeout=0.05 的工具睡 1s：loop 不等满 1s，回超时结果并继续收口。"""
 
+    timing = {}
+
     class SlowTool(FakeTool):
         name = "slow_tool"
         timeout = 0.05
+
+        async def execute(self, arguments, ctx):
+            timing["started"] = time.monotonic()
+            return await super().execute(arguments, ctx)
 
     slow = SlowTool(delay=1.0)
     loop = _make_loop(
         workspace,
         [slow],
         [OfflineProvider.tool_call_turn("slow_tool", {}), OfflineProvider.text_turn("换个方式")],
+        on_tool_executed=lambda *_: timing.update(finished=time.monotonic()),
     )
 
-    started = time.monotonic()
     result = asyncio.run(loop.run("跑个慢工具"))
-    elapsed = time.monotonic() - started
+    # Measure the actual dispatch allowance, excluding Harness process startup
+    # and model request latency, neither of which belongs to a tool deadline.
+    elapsed = timing["finished"] - timing["started"]
 
     assert elapsed < 0.7, f"没在 deadline 处收手，等了 {elapsed:.2f}s"
     assert result.text == "换个方式", "一次超时不该终止整轮对话"
@@ -246,7 +263,10 @@ def test_repeated_identical_timeouts_trip_the_breaker(workspace):
 
     class AlwaysCallProvider(OfflineProvider):
         async def chat(self, messages, tools):
-            return OfflineProvider.tool_call_turn("slow_tool", {"q": "同一次调用"})
+            return OfflineProvider.tool_call_turn("slow_tool", {"q": "同一次调用", "_approval": {
+                "purpose": "重复运行本地慢工具以核查重复失败处理。",
+                "effects": ["运行可控 SlowTool 夹具并读取其超时结果。"],
+            }})
 
     loop = _make_loop(
         workspace,
@@ -276,7 +296,9 @@ def test_external_cancellation_is_not_turned_into_a_timeout(workspace):
             await asyncio.Event().wait()          # 永远挂着，只等外部取消
 
     loop = _make_loop(workspace, [BlockingTool()], script=[])
-    tc = ToolCall(name="blocking_tool", arguments={})
+    tc = ToolCall(name="blocking_tool", arguments={"_approval": {
+        "purpose": "核查外部取消是否原样传播。", "effects": ["运行等待取消的 BlockingTool 夹具。"],
+    }})
     ctx = ToolContext(session_id=loop.session_id, workspace=workspace)
 
     async def scenario() -> None:

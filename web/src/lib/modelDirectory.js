@@ -27,6 +27,11 @@ export function selectionName(directory) {
   return choice?.name || current.model
 }
 
+export function providerName(directory) {
+  const id = directory?.current?.provider
+  return directory?.groups?.find(group => group.id === id)?.name || id || '选择提供方'
+}
+
 export function reasoningSelection(directory) {
   const current = directory?.current
   const model = directory?.groups?.find(group => group.id === current?.provider)

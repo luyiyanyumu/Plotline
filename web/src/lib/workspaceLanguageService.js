@@ -22,6 +22,8 @@ export class WorkspaceLanguageService {
     this.documents = new Map()
     this.keys = new Map()
     this.clients = new Map()
+    this.recentLanguages = []
+    this.capacityLimited = false
     this.disposed = false
   }
 
@@ -57,20 +59,21 @@ export class WorkspaceLanguageService {
     slot.state = 'connecting'; slot.detail = ''
     try {
       client.connect()
-      slot.ready = Promise.resolve(client.waitForReady()).then(() => {
-        if (!current()) return null
+      const ready = Promise.resolve(client.waitForReady()).then(() => {
+        if (!current() || slot.ready !== ready) return null
         slot.state = 'ready'
         this._flushSlot(slot)
         this.onStatus({ ...context, state: 'ready', detail: slot.detail, client })
         this.onCapabilities({ ...context, capabilities: client.capabilities || {}, client })
         return client
       }).catch(error => {
-        if (current()) {
+        if (current() && slot.ready === ready && slot.state === 'connecting') {
           slot.state = 'error'; slot.detail = error.message
           this.onStatus({ ...context, state: 'error', detail: error.message, client })
         }
         return null
       })
+      slot.ready = ready
     } catch (error) {
       slot.state = 'error'; slot.detail = error.message
       slot.ready = Promise.resolve(null)
@@ -104,50 +107,91 @@ export class WorkspaceLanguageService {
     if (slot.client.documents.size) slot.client.registerProviders()
   }
 
-  // Rows contain the current drafts, including inactive tabs. Switching the
-  // focused editor only changes the model reference; it never sends didClose.
-  syncDocuments(rows = []) {
+  _connectionPlan(rows, activeKey, maxSessions) {
+    const plan = new Map()
+    const include = (lang, serverId) => {
+      if (!this.capacityLimited || plan.size < maxSessions) plan.set(slotKey(lang, serverId), { lang, serverId })
+    }
+    if (!this.capacityLimited) {
+      for (const { lang, servers } of rows) for (const id of servers || ['']) include(lang, id)
+      return plan
+    }
+
+    // The active alias is last in the editor's rows and owns the final model
+    // and server list for its URI.
+    const byUri = new Map(rows.map(row => [row.uri, row]))
+    const byLanguage = new Map()
+    for (const { lang, servers } of byUri.values()) {
+      if (!byLanguage.has(lang)) byLanguage.set(lang, new Set())
+      for (const id of servers || ['']) byLanguage.get(lang).add(id)
+    }
+    const active = byUri.get(rows.find(row => row.key === activeKey)?.uri)
+    this.recentLanguages = [...new Set([active?.lang, ...this.recentLanguages])]
+      .filter(lang => byLanguage.has(lang))
+    const languages = new Set([...this.recentLanguages, ...byLanguage.keys()])
+    if (active) for (const id of active.servers || ['']) include(active.lang, id)
+    for (const lang of languages) {
+      const primary = byLanguage.get(lang).values().next()
+      if (!primary.done) include(lang, primary.value)
+    }
+    for (const lang of languages) for (const id of byLanguage.get(lang)) include(lang, id)
+    return plan
+  }
+
+  _releaseUnusedClients() {
+    const desired = new Set(), languages = new Set()
+    for (const record of this.documents.values()) {
+      languages.add(record.lang)
+      for (const id of record.servers) desired.add(slotKey(record.lang, id))
+    }
+    for (const [key, slot] of this.clients) {
+      if (!desired.has(key) && (this.capacityLimited || languages.has(slot.lang))) {
+        this.clients.delete(key)
+        slot.client.dispose()
+      }
+    }
+    return desired
+  }
+
+  // Keep inactive drafts and models even if the server budget pauses analysis.
+  syncDocuments(rows = [], { activeKey, maxSessions } = {}) {
     if (this.disposed) return Promise.resolve([])
+    const validRows = rows.filter(row => row?.key && row.uri && row.lang && typeof row.text === 'string')
+    this.capacityLimited = Number.isInteger(maxSessions) && maxSessions > 0
+    const plan = this._connectionPlan(validRows, activeKey, maxSessions)
     const seen = new Set(), pending = new Set()
-    for (const row of rows) {
-      if (!row?.key || !row.uri || !row.lang || typeof row.text !== 'string') continue
+    for (const row of validRows) {
       seen.add(row.key)
       const previous = this.keys.get(row.key)
-      if (previous && previous !== row.uri) this.closeDocument(row.key)
+      if (previous && previous !== row.uri) this._closeDocument(row.key)
       let record = this.documents.get(row.uri)
       if (record && record.lang !== row.lang) {
-        for (const key of [...record.keys]) this.closeDocument(key)
+        for (const key of [...record.keys]) this._closeDocument(key)
         record = null
       }
       if (!record) {
         record = { uri: row.uri, lang: row.lang, text: row.text, model: row.model,
-          keys: new Set(), servers: new Set(row.servers || ['']), sent: new Map(), timer: null,
+          keys: new Set(), servers: new Set(), sent: new Map(), timer: null,
           saveSeq: 0, savedText: null, savedSent: new Map() }
         this.documents.set(row.uri, record)
       }
       record.keys.add(row.key); this.keys.set(row.key, row.uri)
       if (row.model) record.model = row.model
-      const desiredServers = new Set(row.servers || [''])
+      const desiredServers = new Set([...(row.servers || [''])].filter(id => plan.has(slotKey(row.lang, id))))
       for (const serverId of record.servers) if (!desiredServers.has(serverId)) {
         const key = slotKey(record.lang, serverId), slot = this.clients.get(key)
         if (slot?.client.documents.has(record.uri)) slot.client.closeDocument(record.uri)
         record.sent.delete(key); record.savedSent.delete(key)
       }
       record.servers = desiredServers
-      for (const serverId of desiredServers) {
-        pending.add(this._ensureClient(row.lang, serverId).ready)
-      }
       this.changeDocument(row.uri, row.text)
     }
-    for (const key of [...this.keys.keys()]) if (!seen.has(key)) this.closeDocument(key)
-    for (const [key, slot] of this.clients) {
-      const matching = [...this.documents.values()].filter(record => record.lang === slot.lang)
-      // An explicit catalog disable removes its providers and connection; closing
-      // the last tab keeps the workspace service ready for the next file.
-      if (matching.length && !matching.some(record => record.servers.has(slot.serverId))) {
-        this.clients.delete(key)
-        slot.client.dispose()
-      }
+    for (const key of [...this.keys.keys()]) if (!seen.has(key)) this._closeDocument(key)
+    // Give retired connections a chance to release their backend slot before
+    // the active file and the other selected services connect.
+    const desired = this._releaseUnusedClients()
+    for (const [key, { lang, serverId }] of plan) {
+      if (desired.has(key)) pending.add(this._ensureClient(lang, serverId).ready)
     }
     for (const slot of this.clients.values()) this._flushSlot(slot, undefined, true)
     return Promise.allSettled([...pending])
@@ -181,6 +225,12 @@ export class WorkspaceLanguageService {
   }
 
   closeDocument(document) {
+    const closed = this._closeDocument(document)
+    if (closed && this.capacityLimited) this._releaseUnusedClients()
+    return closed
+  }
+
+  _closeDocument(document) {
     const key = typeof document === 'string' ? document : document?.key
     const uri = this.keys.get(key) || document?.uri || document?.file?.uri
     const record = uri && this.documents.get(uri)
@@ -198,7 +248,10 @@ export class WorkspaceLanguageService {
   clientsFor(lang) { return [...this.clients.values()].filter(slot => slot.lang === lang && slot.state === 'ready').map(slot => slot.client) }
   statesFor(lang) { return [...this.clients.values()].filter(slot => slot.lang === lang) }
   clientFor(lang, capability) {
-    return this.clientsFor(lang).find(client => !capability || client.capabilities?.[capability]) || null
+    const clients = this.clientsFor(lang).filter(client => !capability || client.capabilities?.[capability])
+    if (capability === 'hoverProvider') return clients.reduce((best, client) => !best
+      || (client.hoverPriority || 0) > (best.hoverPriority || 0) ? client : best, null)
+    return clients[0] || null
   }
 
   reconnect() {

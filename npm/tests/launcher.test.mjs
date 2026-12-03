@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { createLauncher, launchControlPanel } from '../launcher.mjs'
 import { main, parseArgs } from '../cli.mjs'
 
-async function fixture(t, overrides = {}) {
+async function fixture(t, overrides = {}, launcherOptions = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'code-agent launcher '))
   const root = join(directory, 'package with spaces')
   await mkdir(join(root, 'npm', 'launcher-ui'), { recursive: true })
@@ -23,7 +23,7 @@ async function fixture(t, overrides = {}) {
   ]
   const manager = { logDir: join(root, 'logs'), services, env: {}, initialize: async () => {},
     status: async () => structuredClone(services), action: async (...args) => { calls.push(args) }, ...overrides }
-  const launcher = await createLauncher({ root, mode: 'source', port: 0, manager, open: async url => { calls.push(['open', url]) } })
+  const launcher = await createLauncher({ root, mode: 'source', port: 0, manager, open: async url => { calls.push(['open', url]) }, ...launcherOptions })
   t.after(async () => { await launcher.close(); await rm(directory, { recursive: true, force: true }) })
   const html = await (await fetch(launcher.url)).text()
   const token = /content="([a-f0-9]{64})"/.exec(html)[1]
@@ -40,6 +40,28 @@ async function fixture(t, overrides = {}) {
   }
   return { root, manager, services, calls, launcher, html, token, post, finished }
 }
+
+test('portable Rust updates stay on the standalone EXE distribution', async t => {
+  const { post, finished, launcher } = await fixture(t, { bundledRuntime: { rustHarness: 'plotline-engine.exe' } })
+  for (const action of ['check-update', 'update']) {
+    assert.equal((await post({ action, target: 'all' })).status, 202)
+    const result = await finished()
+    assert.equal(result.state, 'succeeded')
+    assert.match(result.message, /Plotline Rust\.exe/)
+  }
+  const status = await (await fetch(launcher.url + '/api/status')).json()
+  assert.equal(status.update.available, false)
+  assert.equal(status.update.downloadPage, undefined)
+})
+
+test('installed Rust routes update checks to the installer release', async t => {
+  const { root, post, finished } = await fixture(t, { bundledRuntime: { rustHarness: 'plotline-engine.exe' } }, {
+    mode: 'bundled', checkUpdate: async () => ({ available: true, latest: '0.10.8', message: '安装包已发布' }),
+  })
+  await writeFile(join(root, 'Plotline Rust Uninstall.exe'), 'installed edition fixture')
+  assert.equal((await post({ action: 'check-update', target: 'all' })).status, 202)
+  assert.equal((await finished()).message, '安装包已发布')
+})
 
 test('standalone page embeds per-process credential, CSP and real status', async t => {
   const { launcher, html } = await fixture(t)

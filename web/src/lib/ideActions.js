@@ -1,4 +1,6 @@
 // One command catalog drives menus and editor shortcuts without masking workspace shortcuts.
+import { supportedSyntaxLanguages } from './languageSyntaxDocumentation.js'
+
 export const ideActions = [
   { id: 'complete', label: '代码补全', action: 'editor.action.triggerSuggest', capability: 'completionProvider', group: 'code', shortcut: 'Ctrl+Space', keys: ['CtrlCmd', 'Space'], writes: true },
   { id: 'parameters', label: '参数信息', action: 'editor.action.triggerParameterHints', capability: 'signatureHelpProvider', group: 'code', shortcut: 'Ctrl+Shift+Space', keys: ['CtrlCmd', 'Shift', 'Space'] },
@@ -29,7 +31,8 @@ export function ideCapability(capabilities, language, capability) {
   return !!capabilities?.[capability] || !!builtin[language]?.includes(capability)
 }
 export function ideActionState(item, { capabilities = {}, language = '', readonly = false, busy = false, ready = true } = {}) {
-  const supported = item.id === 'documentation' ? language === 'java' || ideCapability(capabilities, language, 'hoverProvider')
+  const supported = item.id === 'documentation' ? language === 'java' || supportedSyntaxLanguages.includes(language)
+    || ['scss', 'less', 'handlebars', 'razor'].includes(language) || ideCapability(capabilities, language, 'hoverProvider')
     : item.id === 'symbols' ? ideCapability(capabilities, language, 'documentSymbolProvider') || !!capabilities.workspaceSymbolProvider
       : ideCapability(capabilities, language, item.capability)
   const reason = !ready ? '请先打开代码文件' : !supported ? '当前语言服务暂不支持此操作'

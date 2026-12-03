@@ -227,6 +227,47 @@ class IntegrationRuntime:
         raw = self.store.get(project_id, user_id)
         return {"config": self._validate(project_id, user_id, raw if raw is not None else self._default(candidates)), "candidates": candidates}
 
+    def design_context(self, project_id, user_id, frontend_cwd):
+        """Small, project/entry-scoped endpoint hints; no discovery or probes.
+
+        Do not call configuration(): it scans run candidates and supplies
+        generic default ports which are not evidence about this application.
+        Environment, arguments, health URLs and logs never leave this accessor.
+        """
+        root = self.runtime._root(project_id, user_id)
+        expected = self.runtime._cwd(root, frontend_cwd or "")
+
+        def matches(config):
+            try:
+                frontend = config.get("frontend", {})
+                return isinstance(frontend, dict) and self.runtime._cwd(root, frontend.get("cwd", "")) == expected
+            except (ValueError, OSError, RuntimeBusy):
+                return False
+
+        with self._lock:
+            session = self._sessions.get((user_id, project_id))
+            if session and session.status in ACTIVE and not session.cancel.is_set() and matches(session.config):
+                config = {key: session.config.get(key) for key in ("frontend_url", "backend_url", "api_prefix", "strip_api_prefix")}
+                states = {role: session.services.get(role, {}).get("status") for role in ROLES}
+                source = "当前项目联调"
+            else:
+                config = None
+                states = {}
+                source = "已保存的项目联调配置"
+        if config is None:
+            saved = self.store.get(project_id, user_id)
+            if not isinstance(saved, dict) or not matches(saved):
+                return {}
+            config = {key: saved.get(key) for key in ("frontend_url", "backend_url", "api_prefix", "strip_api_prefix")}
+        result = {"frontend": {"url": config.get("frontend_url") or "", "source": source, "ready": states.get("frontend") == "ready"}}
+        # The design proxy preserves /api. A rewrite/custom prefix belongs to
+        # the full integration proxy and must not silently change semantics.
+        if not config.get("strip_api_prefix") and str(config.get("api_prefix") or "/api").rstrip("/") == "/api":
+            backend = config.get("backend_url")
+            if isinstance(backend, str) and urlsplit(backend).path in {"", "/"}:
+                result["api"] = {"url": backend.rstrip("/") + "/api/", "source": source, "ready": states.get("backend") == "ready"}
+        return result
+
     def save_config(self, project_id, user_id, config):
         value = self._validate(project_id, user_id, config)
         self.store.put(project_id, user_id, value)

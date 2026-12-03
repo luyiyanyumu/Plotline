@@ -8,7 +8,7 @@ const isAdmin = computed(() => props.user?.role === 'admin')
 const settings = ref([
   {
     id: 'permission', title: '默认执行权限',
-    hint: '决定新会话能够直接执行哪些操作，以及何时申请授权。',
+    hint: '决定新会话的执行权限；保存完全权限时，也会应用到当前账号的全部已有会话。',
     load: () => api.permissionSettings(), save: mode => api.savePermissionSettings(mode),
     config: null, draft: '', loading: false, saving: false, error: '', notice: '',
   },
@@ -25,6 +25,10 @@ function checkedConfig(value) {
 
 function changed(setting) {
   return !!setting.config && setting.draft !== setting.config.mode
+}
+
+function canSave(setting) {
+  return !!setting.config && (changed(setting) || setting.draft === 'full-access')
 }
 
 function selectedDescription(setting) {
@@ -52,7 +56,7 @@ async function loadSetting(setting) {
 }
 
 async function saveSetting(setting) {
-  if (!isAdmin.value || setting.loading || setting.saving || !changed(setting)) return
+  if (!isAdmin.value || setting.loading || setting.saving || !canSave(setting)) return
   clearFeedback(setting)
   if (!setting.config.modes.some(mode => mode.id === setting.draft)) {
     setting.error = '请选择可用的设置选项'
@@ -63,7 +67,9 @@ async function saveSetting(setting) {
     const config = checkedConfig(await setting.save(setting.draft))
     setting.config = config
     setting.draft = config.mode
-    setting.notice = '已保存，新会话生效'
+    setting.notice = config.mode === 'full-access'
+      ? '已应用完全权限，当前账号的全部会话免审批，待审批操作将继续执行'
+      : '已保存，新会话生效，已有会话保留自己的设置'
   } catch (error) {
     setting.error = error?.message || '保存失败，请重试'
   } finally {
@@ -78,10 +84,10 @@ onMounted(() => Promise.allSettled(settings.value.map(loadSetting)))
   <section class="execution-settings" aria-labelledby="execution-settings-title">
     <header class="group-header">
       <div>
-        <h3 id="execution-settings-title">新会话默认设置</h3>
-        <p>新建普通会话会采用这些默认值，已有会话保留自己的设置。</p>
+        <h3 id="execution-settings-title">执行权限设置</h3>
+        <p>保存完全权限后，当前账号的已有会话和新会话全部免审批，待审批操作将继续执行。其他档位仅作为新会话默认值。</p>
       </div>
-      <span class="scope-label">服务端设置</span>
+      <span class="scope-label">保存后生效</span>
     </header>
 
     <form v-for="setting in settings" :key="setting.id" class="setting-row" novalidate @submit.prevent="saveSetting(setting)">
@@ -96,10 +102,8 @@ onMounted(() => Promise.allSettled(settings.value.map(loadSetting)))
             <select :id="`execution-${setting.id}`" v-model="setting.draft" :disabled="!isAdmin || setting.saving" :aria-describedby="`execution-${setting.id}-hint execution-${setting.id}-description`" @change="clearFeedback(setting)">
               <option v-for="mode in setting.config.modes" :key="mode.id" :value="mode.id">{{ mode.label }}</option>
             </select>
-            <button v-if="isAdmin" class="save-button" type="submit" :disabled="!changed(setting) || setting.saving">{{ setting.saving ? '保存中…' : '保存' }}</button>
           </div>
           <p :id="`execution-${setting.id}-description`" class="mode-description">{{ selectedDescription(setting) }}</p>
-          <p v-if="changed(setting) && !setting.saving && !setting.error" class="draft-state">有未保存的更改</p>
         </template>
         <div v-if="setting.error" class="feedback error" role="alert">
           <span>{{ setting.error }}</span>
@@ -107,9 +111,14 @@ onMounted(() => Promise.allSettled(settings.value.map(loadSetting)))
         </div>
         <p v-if="setting.notice" class="feedback success" role="status">{{ setting.notice }}</p>
       </div>
+      <footer v-if="setting.config && isAdmin" class="setting-actions">
+        <span v-if="changed(setting) && !setting.saving && !setting.error" class="draft-state">有未保存的更改</span>
+        <button class="save-button primary" type="submit" :disabled="!canSave(setting) || setting.saving">{{ setting.saving ? '保存中…' : setting.draft === 'full-access' && !changed(setting) ? '应用到全部会话' : '保存权限设置' }}</button>
+      </footer>
     </form>
 
     <div class="scope-notes">
+      <h4>权限如何生效</h4>
       <p><strong>Lead 的能力</strong><span>由角色单独控制，可读取、指挥与审计。选择完全权限也不会为 Lead 增加 Bash 等执行工具。</span></p>
       <p><strong>编辑器只读</strong><span>只控制你在编辑器里的手动修改，与智能体的执行权限分别设置。</span></p>
       <p v-if="!isAdmin" class="admin-note">当前账号可查看设置；修改需要管理员权限。</p>
@@ -118,34 +127,37 @@ onMounted(() => Promise.allSettled(settings.value.map(loadSetting)))
 </template>
 
 <style scoped>
-.execution-settings { min-width: 0; }
-.group-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding-bottom: 20px; }
-.group-header h3 { margin: 0; color: var(--text); font-size: 15px; font-weight: 600; }
-.group-header p { margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
-.scope-label { flex: none; padding: 3px 7px; border: 1px solid var(--border); border-radius: 5px; color: var(--muted); font-size: 10px; white-space: nowrap; }
-.setting-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, .9fr); align-items: start; gap: 32px; padding: 22px 0; border-top: 1px solid var(--border); }
+.execution-settings { min-width: 0; container: execution-settings / inline-size; }
+.group-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding-bottom: 18px; }
+.group-header h3 { margin: 0; color: var(--text); font-size: 13px; font-weight: 600; }
+.group-header p { max-width: 560px; margin: 6px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
+.scope-label { flex: none; padding-top: 1px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.setting-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(200px, .9fr); align-items: start; column-gap: 28px; row-gap: 16px; padding: 20px 0; border-top: 1px solid var(--border); }
 .setting-copy { min-width: 0; }
 .setting-copy label { display: block; color: var(--text); font-size: 13px; font-weight: 500; line-height: 1.6; }
 .setting-copy p { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
 .setting-control { min-width: 0; }
 .control-line { display: flex; gap: 8px; }
-.control-line select { flex: 1; min-width: 0; min-height: 34px; width: 100%; background: var(--panel); font-size: 12px; }
-.save-button { min-height: 34px; min-width: 56px; flex: none; font-size: 12px; }
-.mode-description, .draft-state, .loading { margin: 7px 0 0; color: var(--muted); font-size: 11px; line-height: 1.7; overflow-wrap: anywhere; }
+.control-line select { flex: 1; min-width: 0; min-height: 32px; width: 100%; background: var(--panel); font-size: 13px; border-radius: 6px; }
+.setting-actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; grid-column: 1 / -1; }
+.save-button { min-height: 32px; padding: 0 12px; flex: none; font-size: 12px; border-radius: 6px; }
+.mode-description, .draft-state, .loading { margin: 7px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
 .loading { margin-top: 5px; }
-.draft-state { color: var(--accent); }
+.draft-state { margin: 0; color: var(--accent); }
 .feedback { display: flex; align-items: center; gap: 8px; margin: 8px 0 0; font-size: 12px; line-height: 1.7; }
 .feedback span { flex: 1; overflow-wrap: anywhere; }
 .feedback.error { color: var(--err); }
 .feedback.success { color: var(--ok); }
-.scope-notes { padding: 16px 0 0; border-top: 1px solid var(--border); }
-.scope-notes p { display: flex; align-items: baseline; gap: 12px; margin: 0 0 10px; font-size: 12px; line-height: 1.7; color: var(--muted); }
-.scope-notes strong { flex: 0 0 86px; font-size: 12px; color: var(--text-2); font-weight: 500; }
+.scope-notes { padding: 20px 0 0; border-top: 1px solid var(--border); }
+.scope-notes h4 { margin: 0 0 14px; color: var(--text); font-size: 13px; font-weight: 600; }
+.scope-notes p { display: grid; grid-template-columns: 112px minmax(0, 1fr); align-items: baseline; gap: 14px; margin: 0 0 12px; font-size: 12px; line-height: 1.7; color: var(--muted); }
+.scope-notes strong { font-size: 12px; color: var(--text-2); font-weight: 500; }
 .scope-notes p.admin-note { margin-top: 16px; }
-@media (max-width: 680px) {
+@container execution-settings (max-width: 540px) {
   .group-header { gap: 12px; }
   .setting-row { grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 18px 0; }
   .scope-notes p { display: block; }
   .scope-notes strong { display: block; margin-bottom: 3px; }
+  .scope-label { display: none; }
 }
 </style>

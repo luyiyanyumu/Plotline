@@ -14,6 +14,11 @@ import { conf as htmlConfiguration, language as htmlLanguage } from 'monaco-edit
 import { editorTheme, currentEditorTheme, followEditorTheme } from './editorTheme.js'
 import { vueLanguage } from './vueLanguage.js'
 import { installTokenHoverProvider } from './tokenHover.js'
+import { installBuiltinHoverSources } from './builtinHover.js'
+import { typescriptDefaults, javascriptDefaults, getTypeScriptWorker, getJavaScriptWorker } from 'monaco-editor/languages/features/typescript/register'
+import { cssDefaults, scssDefaults, lessDefaults } from 'monaco-editor/languages/features/css/register'
+import { htmlDefaults, handlebarDefaults, razorDefaults } from 'monaco-editor/languages/features/html/register'
+import { jsonDefaults, getWorker as getJsonWorker } from 'monaco-editor/languages/features/json/register'
 import { installCompletionLocale } from './completionLocale.js'
 import EditorWorker from 'monaco-editor/editor/editor.worker?worker'
 import JsonWorker from 'monaco-editor/language/json/json.worker?worker'
@@ -53,6 +58,13 @@ export function ensureMonaco() {
   monaco.languages.register({ id: 'vue', extensions: ['.vue'], aliases: ['Vue'] })
   monaco.languages.setLanguageConfiguration('vue', htmlConfiguration)
   monaco.languages.setMonarchTokensProvider('vue', vueLanguage(htmlLanguage))
+  installBuiltinHoverSources(monaco, [
+    { language: 'typescript', kind: 'typescript', defaults: typescriptDefaults, getWorker: getTypeScriptWorker },
+    { language: 'javascript', kind: 'typescript', defaults: javascriptDefaults, getWorker: getJavaScriptWorker },
+    { language: 'json', defaults: jsonDefaults, getWorker: getJsonWorker },
+    ...[cssDefaults, scssDefaults, lessDefaults].map(defaults => ({ language: defaults.languageId, kind: 'css', defaults })),
+    ...[htmlDefaults, handlebarDefaults, razorDefaults].map(defaults => ({ language: defaults.languageId, kind: 'html', defaults })),
+  ])
   installTokenHoverProvider(monaco)
   return monaco
 }

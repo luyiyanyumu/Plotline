@@ -58,12 +58,12 @@ try {
     server: { host: '127.0.0.1', port: 5197, strictPort: true, proxy: { '/api': { target: 'http://127.0.0.1:9', ws: true }, '/healthz': 'http://127.0.0.1:9' } },
     optimizeDeps: { include: ['vue', 'marked'] }, logLevel: 'warn' })
   await vite.listen()
-  const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+  const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
   const { chromium } = loaded.default || loaded
   const source = await (await fetch(`${base}/src/components/code/AiPanel.vue`)).text()
   const vuePath = source.match(/from ["']([^"']*vue\.js[^"']*)["']/)?.[1]
   assert.ok(vuePath, 'The private Vite fixture must be running')
-  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
   const context = await browser.newContext({ viewport: { width: 1100, height: 1000 }, serviceWorkers: 'block' })
   await context.addInitScript(() => {
     const sockets = new Set(), opened = {}, sent = [], handlers = new Map()

@@ -3,11 +3,45 @@ import assert from 'node:assert/strict'
 import { buildFullSymbolDocumentation } from '../src/lib/fullSymbolDocumentation.js'
 import { getTokenHover } from '../src/lib/tokenHover.js'
 import { appendBusinessMeaning } from '../src/lib/businessMeaning.js'
+import { describeSymbolHover } from '../src/lib/symbolHoverDocumentation.js'
+import { compactSymbolHover } from '../src/lib/compactSymbolHover.js'
 
 const typed = (value, language = 'java') => ({ kind: 'code', language, value })
 const markdown = value => ({ kind: 'markdown', value })
 const model = text => ({ getValue: () => text, getLanguageId: () => 'java', getVersionId: () => 1 })
 const joined = result => result.sections.map(section => section.value).join('\n')
+
+test('the first BigDecimal translation supplies the hover introduction and leaves the full reader and original complete', () => {
+  const source = 'class Limits { BigDecimal approvalLimit() {} }'
+  const signature = { language: 'java', value: 'java.math.BigDecimal' }
+  const intro = 'Immutable, arbitrary-precision signed decimal numbers.'
+  const later = 'An arithmetic operation may require a rounding policy.'
+  const original = [signature, markdown(`${intro}\n\n${later}`)]
+  const position = { lineNumber: 1, column: source.indexOf('BigDecimal') + 2 }
+  for (const status of ['pending', 'failed']) {
+    const document = getTokenHover(model(source), position, { contents: [signature, markdown(`不可变的任意精度有符号十进制数。\n\n${later}`)],
+      _code_agent_original: { contents: original }, documentation_translation: { language: 'zh-CN', source: 'configured-model',
+        status, progressive: true, translated_parts: 1, total_parts: 2 } })
+    assert.equal(document.symbol.purpose, '不可变的任意精度有符号十进制数。')
+    const preview = compactSymbolHover(document).contents.map(item => item.value).join('\n')
+    assert.match(preview, /不可变的任意精度/)
+    assert.match(preview, /已译 1\/2 段/)
+    assert.doesNotMatch(preview, /An arithmetic operation/)
+    const reader = buildFullSymbolDocumentation(document)
+    assert.match(joined(reader), /An arithmetic operation/)
+    assert.match(reader.translationNotice, /已翻译 1\/2 段/)
+    assert.equal(reader.translationState.canRetry, status === 'failed')
+    const sourceReader = buildFullSymbolDocumentation(document, { original: true })
+    assert.equal(sourceReader.sections[1].value, original[1].value)
+    assert.equal(sourceReader.translationNotice, '')
+  }
+})
+
+function languageHover(language, name, contents) {
+  return describeSymbolHover({ model: { getLanguageId: () => language, getValue: () => name,
+    getWordAtPosition: () => ({ word: name, startColumn: 1, endColumn: name.length + 1 }) },
+  position: { lineNumber: 1, column: 1 }, serverResult: { contents } })
+}
 
 test('complete Java reading shows facts once, moves provenance, and keeps complete parameter and example content', () => {
   const source = 'class Service { /** 返回当前用户的会话。 */ public String load(String token) { return token; } }'
@@ -235,5 +269,46 @@ test('a truncated generic purpose defers to its complete first prose paragraph w
   assert.equal(buildFullSymbolDocumentation({ ...document, symbol: { ...document.symbol, purpose: different } }).purpose, different)
   for (const section of [markdown('- ' + visible), markdown('| 说明 |\n|---|\n| ' + visible + ' |'), typed(visible, 'text')]) {
     assert.equal(buildFullSymbolDocumentation({ ...document, sections: [signature, section] }).purpose, preview, 'list/table/code content cannot suppress the overview')
+  }
+})
+
+test('complete multi-language documentation shows every explicit parameter while retaining original server signatures', () => {
+  const signature = 'fun read(' + Array.from({ length: 8 }, (_, index) => `value${index}: String`).join(', ') + '): String'
+  const hover = languageHover('kotlin', 'read', { language: 'kotlin', value: signature })
+  const before = JSON.stringify(hover), details = buildFullSymbolDocumentation(hover)
+  assert.equal(details.metadata.find(item => item.label === '返回类型').value, 'String')
+  const parameters = details.metadata.find(item => item.label === '参数')
+  assert.match(parameters.value, /value0: String/)
+  assert.match(parameters.value, /value7: String/)
+  assert.equal(details.declaration, signature)
+  assert.equal(details.sections.filter(section => section.value === signature).length, 1)
+  assert.equal(JSON.stringify(hover), before)
+})
+
+test('known leading variable signature metadata supports typed and fenced declarations without duplication', () => {
+  for (const contents of [
+    { language: 'python', value: '(variable) count: int' },
+    { kind: 'markdown', value: '```python\r\n(variable) count: int\r\n```\r\n\r\n计数器的原始说明。' },
+    { kind: 'markdown', value: '(variable) count: int\n\n计数器的原始说明。' },
+  ]) {
+    const hover = languageHover('python', 'count', contents)
+    const details = buildFullSymbolDocumentation(hover)
+    assert.equal(details.metadata.find(item => item.label === '类型').value, 'int')
+    assert.equal(details.declaration, '(variable) count: int')
+    assert.equal(details.sections.filter(section => section.value.includes('(variable) count: int')).length, 1)
+    if (contents.value.includes('原始说明')) assert.match(details.purpose + joined(details), /计数器的原始说明/)
+  }
+})
+
+test('signature metadata cannot promote plaintext or a later example into the copied declaration', () => {
+  const signature = { value: 'int read()', language: 'c' }
+  for (const sections of [
+    [{ kind: 'plaintext', value: signature.value }],
+    [markdown('先说明行为。\n\n```c\nint read()\n```')],
+    [markdown('先说明行为。'), typed(signature.value, 'c')],
+  ]) {
+    const details = buildFullSymbolDocumentation({ symbol: { name: 'read' }, signature, sections })
+    assert.equal(details.declaration, '')
+    assert.ok(details.sections.some(section => section.value.includes('int read()')))
   }
 })

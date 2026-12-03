@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 // Actual CodeView, Monaco, FileTree and ChangesPanel. Every API and WebSocket
 // is an in-memory fixture; no real backend/project/model can be reached.
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const origin = new URL(process.argv[2] || 'http://127.0.0.1:5175').origin
 const output = path.resolve(process.argv[3] || fileURLToPath(new URL('../.tmp/workspace-refactor-browser', import.meta.url)))
 fs.mkdirSync(output, { recursive: true })
@@ -40,7 +40,7 @@ createApp({setup(){return()=>h(CodeView,{user:{id:'refactor-fixture-user'},visib
 Object.defineProperty(state,'editor',{get(){return state.monaco.editor.getEditors()[0]}});
 state.emitEdit=payload=>{const pane=document.querySelector('.pane')?.__vueParentComponent;if(!pane)throw new Error('EditorPane is unavailable');pane.emit('language-edit',payload)};
 </script></body></html>`
-const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 let page, failure
 try {
   const context = await browser.newContext({ viewport: { width: 1460, height: 960 }, serviceWorkers: 'block' })

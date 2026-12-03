@@ -30,6 +30,8 @@ export const SETTINGS_GROUPS = [
 
 // Search metadata contains labels only: never index connection values or credentials.
 export const SETTINGS_ITEMS = [
+  ['general', 'general-project-location', '项目存储位置', '新建项目 默认项目目录 复制路径 文件夹'],
+  ['general', 'general-animations', '界面动画', '工作台 过渡 动效'],
   ['general', 'default-view', '起始页面', '启动 代码 工作区 首页 设置 资源 管理'],
   ['general', 'send-key', '发送消息的按键', '代码助手 Enter Ctrl Command 回车 换行 输入'],
   ['appearance', 'theme', '主题', '浅色 深色 跟随系统 light dark system'],
@@ -40,6 +42,7 @@ export const SETTINGS_ITEMS = [
   ['editor', 'editor-minimap', '代码缩略图', '小地图 minimap'],
   ['editor', 'editor-line-numbers', '行号', '相对 显示 隐藏'],
   ['editor', 'editor-whitespace', '空白字符', '空格 制表符 whitespace'],
+  ['editor', 'editor-ai-completion', 'AI 行内补全', '人工智能 代码补全 灰色建议 Tab 接受 Esc 取消 自动补全'],
   ['models', 'model-provider', '模型服务提供方', 'DeepSeek OpenAI 兼容 离线'],
   ['models', 'provider-base-url', '服务地址', 'Base URL API 连接 本地 Ollama LM Studio vLLM'],
   ['models', 'provider-api-key', 'API 密钥', 'Key token 凭据'],
@@ -69,7 +72,7 @@ export const SETTINGS_ITEMS = [
   ['automations', 'automations-settings', '创建自动化任务', '名称 提示词 定时 RRULE 重复 计划 时间'],
   ['audit', 'audit-settings', '执行审计日志', '工具 操作 参数 结果 成功 失败 用户 搜索 管理'],
   ['audit', 'audit-settings', '审计完整性校验', '哈希链 hash chain 记录 管理员 校验'],
-  ['shortcuts', 'shortcut-list', '键盘快捷键', 'Ctrl 保存 搜索 运行 调试 快速打开'],
+  ['shortcuts', 'shortcut-list', '键盘快捷键', 'Ctrl 保存 搜索 运行 调试 快速打开 Esc 关闭 窗口'],
   ['system', 'service-status', '服务状态', '版本 连接 健康 检查 诊断'],
   ['system', 'settings-storage', '设置存储与生效范围', '本地 浏览器 服务端 隐私 API Key'],
 ].map(([section, anchor, label, keywords]) => ({ section, anchor, label, keywords }))
@@ -87,11 +90,15 @@ export function searchSettings(query) {
 
 export const WORKSPACE_SHORTCUTS = [
   { label: '打开设置', keys: 'Ctrl + ,', scope: '全局' },
+  { label: '搜索设置', keys: 'Ctrl / ⌘ + F', scope: '设置窗口' },
+  { label: '关闭当前设置窗口', keys: 'Esc', scope: '设置窗口 · 有搜索时先清除搜索' },
   { label: '快速打开文件', keys: 'Ctrl + P', scope: '代码工作区' },
   { label: '搜索项目内容', keys: 'Ctrl + Shift + F', scope: '代码工作区' },
   { label: '打开项目文件夹', keys: 'Ctrl + Shift + O', scope: '代码工作区' },
   { label: '显示 / 隐藏文件侧栏', keys: 'Ctrl + B', scope: '代码工作区' },
   { label: '保存当前文件', keys: 'Ctrl + S', scope: '编辑器' },
+  { label: '触发 AI 行内补全', keys: 'Alt + \\', scope: '编辑器 · AI 补全开启时' },
+  { label: '接受 / 取消 AI 建议', keys: 'Tab / Esc', scope: '编辑器 · 建议显示时' },
   { label: '导航后退 / 前进', keys: 'Alt + ← / →', scope: '代码工作区' },
   { label: '运行当前文件', keys: 'Ctrl + F5', scope: '代码工作区' },
   { label: '开始 / 继续调试', keys: 'F5', scope: '代码工作区' },

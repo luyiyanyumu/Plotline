@@ -9,7 +9,7 @@ const props = defineProps({
   pinned: { type: Boolean, default: false },
 })
 const emit = defineEmits(['close', 'toggle-pin', 'retry-translation'])
-const ready = computed(() => !props.document?.loading && !props.document?.error)
+const ready = computed(() => !props.document?.loading && !props.document?.error && !props.document?.revisionNotice)
 const showOriginal = ref(false), bodyRef = ref(null)
 const details = computed(() => buildFullSymbolDocumentation(ready.value ? props.document : null, { original: showOriginal.value }))
 const title = computed(() => ready.value ? details.value.title || props.document?.title || '完整说明' : props.document?.title || '完整说明')
@@ -81,6 +81,7 @@ function sectionHtml(section) {
     <div ref="bodyRef" class="documentation-body" :aria-busy="!!document?.loading">
       <div v-if="document?.loading" class="documentation-state" role="status">读取说明…</div>
       <div v-else-if="document?.error" class="documentation-state documentation-error" role="alert">{{ document.error }}</div>
+      <div v-else-if="document?.revisionNotice" class="documentation-state" role="status">{{ document.revisionNotice }}</div>
       <template v-else>
         <div v-if="details.translationNotice" class="documentation-notice" :class="{ 'is-failed': details.translationState?.status === 'failed' }" role="status" aria-live="polite" :aria-busy="details.translationState?.status === 'pending'">
           <div class="documentation-translation-message"><strong>{{ details.translationState?.label }}</strong><span>{{ details.translationNotice }}</span></div>

@@ -369,8 +369,7 @@ def test_lsp_session_diagnostics_and_requests(env, repo):
 def _language_without_server(lsp, row) -> str | None:
     """找一个**本机确实没装**服务器的语言。
 
-    环境会变（用户装了 gopls 之后，写死 "go 一定没装" 的断言就不再成立——
-    真机踩到：gopls 装在 C:\\Users\\dyh\\go\\bin 后这个用例失败）。所以按当时环境挑语言。
+    用户安装 gopls 并把 Go 工具目录加入 PATH 后，断言“未安装 Go 语言服务”就会失败，因此按运行时环境选择语言。
     """
     from code_agent.codeintel import lsp_catalog
 
@@ -1216,6 +1215,41 @@ def _receive_until(ws, predicate):
         if predicate(message):
             return message
     raise AssertionError("expected frame not received")
+
+
+def test_lsp_ws_capacity_allows_reconnect_after_active_subscriber_releases_slot(fast_lsp_api, monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+    from code_agent.codeintel import lsp, lsp_localization
+
+    client, manager, row = fast_lsp_api
+    monkeypatch.setattr(lsp, "MAX_SESSIONS", 1)
+
+    async def unexpected_translation(*args, **kwargs):
+        raise AssertionError("Capacity response already has a local message")
+
+    monkeypatch.setattr(lsp_localization, "localize_notification", unexpected_translation)
+    endpoint = f"/api/v1/code/projects/{row['id']}/lsp/stream?lang=python"
+    with client.websocket_connect(endpoint + "&server=fake") as active:
+        assert active.receive_json()["method"] == "code-agent/ready"
+        active.send_json({"id": 1, "method": "test/ping"})
+        assert active.receive_json()["id"] == 1
+        primary = next(iter(manager._sessions.values()))
+        with client.websocket_connect(endpoint + "&server=ruff") as waiting:
+            failure = waiting.receive_json()
+            assert failure["method"] == "code-agent/error"
+            assert failure["params"]["code"] == "capacity"
+            assert failure["params"]["reconnect"] is True
+            assert "并发上限 1 已满" in failure["params"]["message"]
+            with pytest.raises(WebSocketDisconnect) as closed:
+                waiting.receive_json()
+            assert closed.value.code == 1013
+        assert primary.alive and primary.listeners
+
+    with client.websocket_connect(endpoint + "&server=ruff") as retried:
+        ready = retried.receive_json()
+        assert ready["method"] == "code-agent/ready"
+        assert ready["params"]["server"] == "ruff"
+    assert not primary.alive
 
 
 def test_ide_lsp_ws_concurrent_change_cancel_and_subscriber_isolation(fast_lsp_api, repo):

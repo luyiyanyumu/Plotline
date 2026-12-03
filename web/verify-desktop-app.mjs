@@ -4,7 +4,7 @@ import path from 'node:path'
 
 // Real production Vue component; native bridge responses are isolated fixtures.
 // No user service, model, native action, file or update is changed by this run.
-const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const { chromium } = loaded.default || loaded
 const base = process.argv[2] || 'http://127.0.0.1:5175', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || '.tmp/desktop-panel-browser')
@@ -12,7 +12,7 @@ await fs.mkdir(output, { recursive: true })
 const appSource = await (await fetch(`${base}/src/App.vue`)).text()
 const vuePath = appSource.match(/from ["']([^"']*vue\.js[^"']*)["']/)?.[1]
 assert.ok(vuePath, 'A Vite development server is required')
-const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 const checks = [], errors = [], network = []
 try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block' })

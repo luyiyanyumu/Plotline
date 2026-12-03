@@ -64,7 +64,7 @@ def test_est_tokens_scales_with_bytes() -> None:
     "model,expected",
     [
         ("deepseek-chat", 131_072),
-        ("deepseek-v4-pro", 1_000_000),
+        ("deepseek-v4-pro", 1_048_576),
         ("qwen3:8b", 32_768),
         ("kimi-k2-turbo-preview", 131_072),
         ("unknown-model", 131_072),  # 兜底

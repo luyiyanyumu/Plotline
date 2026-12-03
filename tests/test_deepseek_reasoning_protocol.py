@@ -20,7 +20,10 @@ from code_agent.tools.registry import ToolRegistry
 
 PRIVATE = "PRIVATE-PROVIDER-PROTOCOL-ONLY"
 TOOLS = [{"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]
-CALL = {"id": "read-1", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"source.py"}'}}
+CALL = {"id": "read-1", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({
+    "path": "source.py", "_approval": {"purpose": "读取 source.py 以解释当前返回值。",
+                                       "effects": ["取得测试工作区 source.py 的源码回执。"]},
+})}}
 
 
 def sse(*deltas, finish="tool_calls"):
@@ -277,7 +280,9 @@ def test_actual_agent_loop_repeated_pressure_compaction_keeps_all_assistants_pro
             saw_trimmed.append(number)
         if number <= 14:
             call = {"id": f"pressure-{number}", "type": "function", "function": {
-                "name": "read_file", "arguments": json.dumps({"path": "source.py", "offset": number, "limit": 1}),
+                "name": "read_file", "arguments": json.dumps({"path": "source.py", "offset": number, "limit": 1,
+                    "_approval": {"purpose": f"读取 source.py 第 {number} 个源码窗口以检查协议保留。",
+                                  "effects": [f"取得 source.py 从 {number} 开始的一行源码回执。"]}}),
             }}
             return sse({"reasoning_content": PRIVATE}, {"tool_calls": [{"index": 0, **call}]})
         return sse({"reasoning_content": PRIVATE}, {"content": "Checked fourteen source windows."}, finish="stop")

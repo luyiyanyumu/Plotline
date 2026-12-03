@@ -78,6 +78,29 @@ def test_search_page_and_long_line_preview(repo):
     assert row["text_truncated"] is True and row["text_start_column"] > 1
 
 
+def test_match_limit_stops_opening_files(tmp_path, monkeypatch):
+    (tmp_path / "z_remaining.py").write_bytes(b"needle\n")
+    (tmp_path / "b_remaining.py").write_bytes(b"needle\n")
+    (tmp_path / "A_first.py").write_bytes(b"needle needle\n")
+    (tmp_path / "01_binary.py").write_bytes(b"\x00needle\n")
+    opened = []
+    open_file = Path.open
+
+    def track_open(path, *args, **kwargs):
+        if path.parent == tmp_path:
+            opened.append(path.name)
+        return open_file(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track_open)
+    result = file_search.search_text(tmp_path, query="needle", limit=1)
+
+    assert [match["path"] for match in result["matches"]] == ["A_first.py"]
+    assert result["truncation_reason"] == "matches"
+    assert result["files_scanned"] == 1
+    assert result["bytes_scanned"] == len(b"needle needle\n")
+    assert opened == ["01_binary.py", "A_first.py"]
+
+
 def test_search_read_budget_and_file_budget_are_reported(repo, monkeypatch):
     monkeypatch.setattr(file_search, "MAX_SEARCH_FILES", 1)
     bounded = file_search.search_text(repo, query="not-found")
@@ -108,6 +131,9 @@ def api_client(agent_home, repo):
 
 def test_api_project_isolation_auth_and_no_index_or_parser(api_client, agent_home, monkeypatch):
     client, pid, headers, other_headers = api_client
+    code_dir = agent_home / "code"
+    # Mounting the API may already have created the idea map storage directory.
+    setup_paths = set(code_dir.rglob("*"))
 
     def forbidden(*args, **kwargs):
         raise AssertionError("文件目录/搜索不能创建索引、扫描或解析代码")
@@ -122,7 +148,7 @@ def test_api_project_isolation_auth_and_no_index_or_parser(api_client, agent_hom
         assert client.get(url, params=params, headers=other_headers).status_code == 404
         assert client.get(url, params=params).status_code == 401
         assert client.get(url.replace(pid, "missing"), params=params, headers=headers).status_code == 404
-    assert not (agent_home / "code").exists()
+    assert set(code_dir.rglob("*")) == setup_paths
 
 
 @pytest.mark.parametrize("suffix,params", [

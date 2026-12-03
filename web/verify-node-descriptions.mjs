@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // Mount the production components; every API and external request is intercepted.
-const module = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const module = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const playwright = module.default || module
 const base = process.argv[2] || 'http://127.0.0.1:5175', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || fileURLToPath(new URL('../.tmp/node-descriptions', import.meta.url)))
@@ -38,7 +38,7 @@ import '/src/style.css';
 window.sourceEvents=[];
 createApp({render(){return h(MindMap,{projectId:'fixture-node-descriptions',onOpenFile:event=>window.sourceEvents.push(event)})}}).mount('#fixture');
 </script><style>html,body,#fixture{margin:0;width:100%;height:100%;}#fixture{display:flex;overflow:hidden;}</style></html>`
-const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 try {
   for (const width of [1440, 390]) {
     const context = await browser.newContext({ viewport: { width, height: width === 1440 ? 920 : 844 }, serviceWorkers: 'block' })

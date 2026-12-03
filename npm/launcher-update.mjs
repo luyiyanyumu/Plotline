@@ -7,9 +7,9 @@ import { bundledRuntimeManifest } from './bundled-runtime.mjs'
 
 const registryUrl = 'https://registry.npmjs.org/@luyiyanyumu%2fcode-agent/latest'
 const versionPattern = /^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/
-const officialRemote = /^(?:https:\/\/github\.com\/luyiyanyumu\/Code-agent(?:\.git)?\/?|git@github\.com:luyiyanyumu\/Code-agent(?:\.git)?|ssh:\/\/git@github\.com\/luyiyanyumu\/Code-agent(?:\.git)?)$/i
-export const installerReleasePage = 'https://github.com/luyiyanyumu/Code-agent/releases/latest'
-const installerReleaseApi = 'https://api.github.com/repos/luyiyanyumu/Code-agent/releases/latest'
+const officialRemote = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)luyiyanyumu\/(?:Plotline|Code-agent)(?:\.git)?\/?$/i
+export const installerReleasePage = 'https://github.com/luyiyanyumu/Plotline/releases/latest'
+const installerReleaseApi = 'https://api.github.com/repos/luyiyanyumu/Plotline/releases/latest'
 
 /** A worktree's .git is a file. Installed packages also contain pyproject.toml. */
 export async function detectMode(root) {
@@ -108,7 +108,7 @@ async function registryVersion(fetchImpl) {
   return metadata.version
 }
 
-async function installerVersion(fetchImpl, report) {
+async function installerVersion(fetchImpl, report, rustEdition) {
   const response = await fetchImpl(installerReleaseApi, {
     signal: AbortSignal.timeout(12000), redirect: 'error',
     headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'Code-agent-Desktop-Updater' },
@@ -122,19 +122,25 @@ async function installerVersion(fetchImpl, report) {
   const release = await response.json()
   const version = String(release.tag_name || '').replace(/^v/, '')
   if (!versionPattern.test(version) || release.draft || release.prerelease) throw new Error('官方发布信息不完整，未接受此安装包版本。')
-  const asset = (Array.isArray(release.assets) ? release.assets : []).find(asset => {
-    if (!asset || !/(?:setup|install).*\.exe$|\.msi$/i.test(asset.name || '')) return false
+  const installers = (Array.isArray(release.assets) ? release.assets : []).filter(asset => {
+    if (!asset || !/(?:setup|install).*\.exe(?:\.part01)?$|\.msi$/i.test(asset.name || '')) return false
+    if (/(?:^|[ ._-])rust(?:[ ._-]|$)/i.test(asset.name) !== rustEdition) return false
     try {
       const url = new URL(asset.browser_download_url)
-      return url.protocol === 'https:' && url.hostname === 'github.com' && !url.username && !url.password
-        && !url.hash && url.pathname.startsWith('/luyiyanyumu/Code-agent/releases/download/')
+      return url.origin === 'https://github.com' && !url.username && !url.password && !url.hash && !url.search
+        && /^\/luyiyanyumu\/(?:Plotline|Code-agent)\/releases\/download\/[^/]+\/[^/]+$/i.test(url.pathname)
+        && decodeURIComponent(url.pathname.split('/').at(-1)) === asset.name
     } catch { return false }
   })
+  const asset = installers.find(item => !/\.part01$/i.test(item.name)) || installers[0]
+  const split = asset && /\.part01$/i.test(asset.name)
   report.latest = version
   report.available = Boolean(asset) && isNewer(version, report.current)
-  if (asset) report.downloadUrl = asset.browser_download_url
+  if (asset) report.downloadUrl = split ? installerReleasePage : asset.browser_download_url
   report.message = !asset ? '官方最新发布暂未提供 Windows 安装包。'
-    : report.available ? `发现新版 ${version}，请下载并运行新版安装包，原有会话和配置会保留。` : '当前已是最新安装包版本。'
+    : !report.available ? '当前已是最新安装包版本。'
+    : split ? `发现新版 ${version}。请在发布页下载 Restore-Plotline-Installers.cmd，选择${rustEdition ? ' Rust 版' : '原版'}并还原安装包。`
+    : `发现新版 ${version}，请下载并运行新版安装包，原有会话和配置会保留。`
 }
 
 /** Explicit checks may fetch refs; they never touch working files or start builds. */
@@ -143,7 +149,8 @@ export async function checkUpdate(options) {
   const report = { current: context.current, latest: null, available: false, checkedAt: new Date().toISOString(), error: null, mode: context.mode }
   try {
     if (context.mode === 'bundled') {
-      await installerVersion(options.fetchImpl || fetch, report)
+      const manifest = JSON.parse(await readFile(join(context.root, bundledRuntimeManifest), 'utf8'))
+      await installerVersion(options.fetchImpl || fetch, report, Boolean(manifest.rustHarness))
     } else if (context.mode === 'source') {
       const identity = await sourceIdentity(context)
       await command(context, 'git', ['fetch', '--no-tags', identity.remote], '获取官方远端版本')

@@ -587,7 +587,10 @@ export function useAgentSession() {
     const info = webInfo.value
     if (!info) return '联网能力检测中…'
     if (!info.available) return info.reason || '当前不可用'
-    return `检索模型 ${info.model || '—'} · 单次最多 ${info.max_results || 8} 条来源`
+    const limit = `单次最多 ${info.max_results || 8} 条来源`
+    if (info.search_mode === 'builtin') return `内置搜索使用 Bing · 支持网页抓取 · ${limit}`
+    if (info.search_mode === 'native_first') return `优先使用 DeepSeek 搜索 · 不支持时用内置 Bing 搜索 · ${limit}`
+    return info.model ? `检索模型 ${info.model} · ${limit}` : `网页搜索与抓取 · ${limit}`
   })
 
   /** 发送一轮 prompt。codeContext（P2 起）随消息带给后端做上下文注入。 */

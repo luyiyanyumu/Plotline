@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS approvals (
   reason     TEXT NOT NULL DEFAULT '',
   purpose    TEXT NOT NULL DEFAULT '',
   effects    TEXT NOT NULL DEFAULT '[]',
+  purpose_source TEXT NOT NULL DEFAULT '',
   status     TEXT NOT NULL DEFAULT 'pending',
   decided_by TEXT,
   created_at TEXT NOT NULL,
@@ -204,6 +205,7 @@ class Database:
             "ALTER TABLE usage ADD COLUMN cached_tokens INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE approvals ADD COLUMN purpose TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE approvals ADD COLUMN effects TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE approvals ADD COLUMN purpose_source TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE sessions ADD COLUMN folder TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE sessions ADD COLUMN permission_mode TEXT NOT NULL DEFAULT 'workspace-write'",
             "ALTER TABLE sessions ADD COLUMN model TEXT NOT NULL DEFAULT ''",
@@ -328,11 +330,13 @@ class SessionRepo:
         row.pop("loop_mode", None)
         return row
 
-    def list_for_user(self, user_id: str, limit: int = 50) -> list[dict]:
-        return [self._metadata(row) for row in self.db.query_all(
-            "SELECT * FROM sessions WHERE user_id=? ORDER BY updated_at DESC LIMIT ?",
-            (user_id, limit),
-        )]
+    def list_for_user(self, user_id: str, limit: int | None = 50) -> list[dict]:
+        query = "SELECT * FROM sessions WHERE user_id=? ORDER BY updated_at DESC"
+        parameters: tuple = (user_id,)
+        if limit is not None:
+            query += " LIMIT ?"
+            parameters += (limit,)
+        return [self._metadata(row) for row in self.db.query_all(query, parameters)]
 
     def touch(self, session_id: str, title: str | None = None) -> None:
         if title:
@@ -372,6 +376,13 @@ class SessionRepo:
         self.db.execute(
             "UPDATE sessions SET permission_mode=?, updated_at=? WHERE id=?",
             (mode, now_iso(), session_id),
+        )
+
+    def set_permission_mode_for_user(self, user_id: str, mode: str) -> None:
+        """Apply a bulk grant without making historical conversations recent."""
+        self.db.execute(
+            "UPDATE sessions SET permission_mode=? WHERE user_id=?",
+            (mode, user_id),
         )
 
     def set_web_enabled(self, session_id: str, enabled: bool) -> None:
@@ -819,16 +830,17 @@ class ApprovalRepo:
         self.db = db
 
     def create(self, session_id: str, user_id: str, tool_name: str, command: str, reason: str,
-               *, purpose: str = "", effects: list[str] | None = None) -> str:
+               *, purpose: str = "", effects: list[str] | None = None, purpose_source: str | None = None) -> str:
         from code_agent.models.approval import approval_details
 
         explanation = approval_details({"purpose": purpose, "effects": effects})
+        source = purpose_source if isinstance(purpose_source, str) and purpose_source in {"agent", "system", "mixed", "missing"} else explanation["purpose_source"]
         aid = f"ap_{secrets.token_hex(8)}"
         self.db.execute(
-            "INSERT INTO approvals (id, session_id, user_id, tool_name, command, reason, purpose, effects, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO approvals (id, session_id, user_id, tool_name, command, reason, purpose, effects, purpose_source, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
             (aid, session_id, user_id, tool_name, command, reason, explanation["purpose"],
-             json.dumps(explanation["effects"], ensure_ascii=False), now_iso()),
+             json.dumps(explanation["effects"], ensure_ascii=False), source, now_iso()),
         )
         return aid
 
@@ -842,7 +854,12 @@ class ApprovalRepo:
             effects = json.loads(row.get("effects") or "[]")
         except (TypeError, ValueError):
             effects = []
-        return {**row, **approval_details({"purpose": row.get("purpose"), "effects": effects})}
+        explanation = approval_details({"purpose": row.get("purpose"), "effects": effects})
+        source = row.get("purpose_source")
+        # Empty columns are migrated legacy rows; infer their previous explicit
+        # provenance instead of reclassifying newly generated descriptions.
+        source = source if isinstance(source, str) and source in {"agent", "system", "mixed", "missing"} else explanation["purpose_source"]
+        return {**row, **explanation, "purpose_source": source}
 
     def get(self, approval_id: str) -> dict | None:
         return self._explanation(self.db.query_one("SELECT * FROM approvals WHERE id=?", (approval_id,)))

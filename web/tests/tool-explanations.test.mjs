@@ -63,3 +63,24 @@ test('invalid explanation fields never invent intent and explicit empty new meta
   assert.equal(normalizeToolExplanation([]).source, 'missing')
   assert.deepEqual(toolArguments({ name: 'fixture', _approval: publicExplanation }), { name: 'fixture' })
 })
+
+test('server-generated and supplemented explanations retain their provenance without inventing a basis', () => {
+  for (const source of ['system', 'mixed']) {
+    const declared = { purpose: '读取指定文件。', basis: '', effects: ['返回工具的实际结果。'], source }
+    assert.deepEqual(normalizeToolExplanation({ ...declared, thinking: 'PRIVATE_SOURCE_TRACE' }), declared)
+    const card = buildToolCards([use(source, declared), result(source, '[tool error] actual fixture failure')])[0]
+    assert.deepEqual(card.explanation, declared)
+    assert.equal(card.state, 'error', 'Explanation provenance must never turn an execution error into success')
+  }
+  assert.equal(normalizeToolExplanation({ purpose: 'explicit explanation', source: 'untrusted-source' }).source, 'agent')
+  assert.deepEqual(normalizeToolExplanation({ source: 'system', basis: ' ', effects: [] }), {
+    purpose: '', basis: '', effects: [], source: 'missing',
+  })
+})
+
+test('a legacy model argument cannot label itself as a server-generated explanation', () => {
+  for (const source of ['system', 'mixed']) {
+    const explanation = explanationForTool({ call: { arguments: { _approval: { ...publicExplanation, source } } } })
+    assert.deepEqual(explanation, publicExplanation)
+  }
+})

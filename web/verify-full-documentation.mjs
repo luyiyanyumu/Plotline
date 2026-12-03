@@ -7,7 +7,7 @@ import path from 'node:path'
 const origin = new URL(process.argv[2] || 'http://127.0.0.1:5201').origin
 const output = path.resolve(process.argv[3] || '../.tmp/full-documentation-20261031/browser')
 fs.mkdirSync(output, { recursive: true })
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const vueModule = (await (await fetch(`${origin}/src/components/code/EditorPane.vue`)).text()).match(/from ["']([^"']*\/vue\.js[^"']*)["']/)?.[1]
 assert.ok(vueModule, 'Vite must serve the actual component')
 const report = { passed: false, checks: [], errors: [], unexpected: [], screenshots: [], observations: {}, measurements: {}, baseline: { available: false, note: 'No earlier SymbolDocumentation source was preserved; snapshot-start.vue is the current in-progress source, not an old-product baseline.' } }
@@ -50,7 +50,7 @@ const lang=ref('java'),pane=ref(null),files={java:{path:'src/demo/SessionService
 createApp({setup(){return()=>h('div',{id:'app'},[h('header',{class:'fixture-head'},[h('b','Code-agent · 完整说明验收'),h('button',{id:'java',onClick:()=>lang.value='java'},'Java'),h('button',{id:'python',onClick:()=>lang.value='python'},'Python')]),h('div',{class:'fixture-workspace'},[h('main',{class:'fixture-main'},[h(EditorPane,{ref:pane,file:file.value,documents:Object.values(files).map(item=>({key:'full-documentation-fixture/main/'+item.path,file:item,uri:item.uri,path:item.path,lang:item.lang,text:item.text})),documentKey:'full-documentation-fixture/main/'+file.value.path,projectId:'full-documentation-fixture',sessionId:'full-documentation-session',readonly:false,languageServers:servers,lspServer:servers.find(s=>s.languages.includes(lang.value)),onChange:event=>state.changes.push(event),onSave:event=>state.saves.push(event)})]),h('aside',{class:'fixture-ai'},[h('h2','AI 代码助手'),h('p','此区域用于验证完整说明的边界。')])])])}}).mount('#app');
 Object.assign(state,{pane,lang,nextTick,monaco:ensureMonaco(),files,release(){state.hold=false;for(const deliver of state.pending.splice(0))deliver()}});Object.defineProperty(state,'editor',{get(){return state.monaco.editor.getEditors().find(e=>e.getModel())}});
 </script></body></html>`
-const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 let page
 try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block' })

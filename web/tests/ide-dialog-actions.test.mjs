@@ -4,6 +4,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import { computed, effectScope, nextTick, reactive, ref, watch } from 'vue'
 import { createDialogService } from '../src/composables/useDialog.js'
+import { gitFailure, gitSnapshot } from '../src/lib/gitFeedback.js'
 
 const task = (id = 'task-a') => ({ id, title: `Task ${id}`, status: 'review', review: { changed_files: 1, gate: { violations: [] } } })
 const batch = (id = 'batch-a') => ({ id, title: `Batch ${id}`, status: 'review', lanes: [{ id: 'lane-1' }] })
@@ -19,14 +20,14 @@ async function setup(t, name, overrides = {}) {
     git: async () => ({ ...git }), gitBranches: async () => ({ branches: [{ name: 'main' }, { name: 'feature' }] }),
     ...overrides,
   }
-  for (const name of ['mergeTask', 'discardTask', 'mergeBatch', 'discardBatch', 'gitAction', 'gitCheckout']) {
+  for (const name of ['mergeTask', 'discardTask', 'mergeBatch', 'discardBatch', 'gitAction', 'gitCheckout', 'gitCommit']) {
     const original = apiCode[name]
     apiCode[name] = async (...args) => { calls.push([name, ...args]); return original ? original(...args) : { ok: true, files: ['main.py'], merged: ['lane-1'], ...git } }
   }
   const raw = await readFile(new URL(`../src/components/code/${name}.vue`, import.meta.url), 'utf8')
   const source = raw.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*\r?\n/gm, '')
-  const names = name === 'TaskPanel' ? 'selected,busy,note,mergeAll,applyFile,discard' : name === 'ParallelPanel' ? 'selected,busy,note,mergeQueue,discard' : 'selected,status,busy,note,run,checkout'
-  const context = vm.createContext({ computed, ref, watch: (...args) => scope.run(() => watch(...args)), onBeforeUnmount: fn => unmount.push(fn), defineProps: () => props, defineEmits: () => (...args) => events.push(args), defineExpose() {}, api: { code: apiCode }, useDialog: () => ({ open: options => service.open(options, owner) }), window: { confirm() { throw new Error('native confirm forbidden') }, prompt() { throw new Error('native prompt forbidden') } } })
+  const names = name === 'TaskPanel' ? 'selected,busy,note,mergeAll,applyFile,discard' : name === 'ParallelPanel' ? 'selected,busy,note,mergeQueue,discard' : 'selected,status,busy,note,run,checkout,commit,message'
+  const context = vm.createContext({ computed, ref, gitFailure, gitSnapshot, watch: (...args) => scope.run(() => watch(...args)), onBeforeUnmount: fn => unmount.push(fn), defineProps: () => props, defineEmits: () => (...args) => events.push(args), defineExpose() {}, api: { code: apiCode }, useDialog: () => ({ open: options => service.open(options, owner) }), window: { confirm() { throw new Error('native confirm forbidden') }, prompt() { throw new Error('native prompt forbidden') } } })
   scope.run(() => vm.runInContext(`${source}\nglobalThis.subject = {${names}}`, context))
   await nextTick(); await nextTick()
   const s = context.subject
@@ -36,6 +37,18 @@ async function setup(t, name, overrides = {}) {
   t.after(dispose)
   return { s, props, service, calls, events, dispose }
 }
+
+test('Git commit captures its branch and selected paths before an asynchronous editor guard', async t => {
+  const pending = deferred()
+  const { s, props, calls } = await setup(t, 'SourceControl')
+  props.beforeWorktreeChange = () => pending.promise
+  s.status.value = { ...git, head_sha: '123456789abcdef' }
+  s.message.value = 'save edits'; s.selected.value = ['one.py']
+  const saving = s.commit()
+  s.selected.value.push('two.py'); s.status.value.branch = 'elsewhere'
+  pending.resolve(true); await saving
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), ['gitCommit', 'project-a', 'save edits', ['one.py'], { expected_branch: 'main', expected_head: '123456789abcdef' }])
+})
 
 test('task merge and deletion cancel without mutation; errors stay in the same dialog for retry', async t => {
   let attempts = 0
@@ -142,7 +155,7 @@ test('branch checkout waits for confirmation and rejects new working tree change
   assert.equal(await service.submit(), false); assert.equal(calls.length, 0)
   assert.match(service.active.value.error, /新改动/)
   s.status.value.dirty = false; await service.submit(); await pending
-  assert.deepEqual(calls[0], ['gitCheckout', 'project-a', 'feature'])
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), ['gitCheckout', 'project-a', 'feature', { expected_branch: 'main' }])
 })
 
 test('IDE mutations no longer call browser-native prompt or confirm', async () => {

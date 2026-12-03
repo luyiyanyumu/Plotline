@@ -110,7 +110,10 @@ class OfflineProvider(Provider):
             return ModelTurn(
                 text=None,
                 tool_calls=[
-                    ToolCall(name="ask_user_question", arguments={"questions": DEMO_QUESTIONS})
+                    ToolCall(name="ask_user_question", arguments={"questions": DEMO_QUESTIONS, "_approval": {
+                        "purpose": "演示如何在执行前收集任务选项。",
+                        "effects": ["展示演示问题，等待用户选择；不修改项目文件。"],
+                    }})
                 ],
                 stop_reason="tool_use",
                 usage=_FAKE_USAGE,
@@ -118,7 +121,10 @@ class OfflineProvider(Provider):
         # 未调过工具 -> 触发一次 bash 工具调用
         return ModelTurn(
             text=None,
-            tool_calls=[ToolCall(name="bash", arguments={"command": "echo hello-from-code-agent"})],
+            tool_calls=[ToolCall(name="bash", arguments={"command": "echo hello-from-code-agent", "_approval": {
+                "purpose": "验证本地演示的命令执行链路。",
+                "effects": ["输出演示问候文本，不修改项目文件。"],
+            }})],
             stop_reason="tool_use",
             usage=_FAKE_USAGE,
         )

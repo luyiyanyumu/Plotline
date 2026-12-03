@@ -1,6 +1,6 @@
 """Browser-test server for temporary design projects; no database or models.
 
-Only fixture-a and fixture-b beneath a caller-created temporary directory are
+Only the named frontend fixtures beneath a caller-created temporary directory are
 accessible. This entrypoint never constructs the application's SessionManager.
 """
 from __future__ import annotations
@@ -36,7 +36,7 @@ def main() -> None:
 
     class FixtureProjects:
         def get_owned(self, user_id: str, project_id: str) -> dict:
-            if user_id != "frontend-design-fixture" or project_id not in {"fixture-a", "fixture-b"}:
+            if user_id != "frontend-design-fixture" or project_id not in {"fixture-a", "fixture-b", "fixture-service"}:
                 raise KeyError(project_id)
             root = fixture_root / "projects" / project_id
             if not root.is_dir():
@@ -51,6 +51,22 @@ def main() -> None:
     async def fixture_transport(request: httpx.Request) -> httpx.Response:
         """Virtual API only; the sole real network target is our private Vite."""
         target = request.url
+        if target.scheme == "http" and target.host == "127.0.0.1" and target.port == 18070:
+            if request.method != "HEAD":
+                raise AssertionError("The availability check should read only response headers")
+            mode = (fixture_root / "service-mode.txt").read_text(encoding="utf-8")
+            if mode == "offline":
+                raise httpx.ConnectError("Connection refused", request=request)
+            if mode == "unknown":
+                return httpx.Response(503)
+            if target.path == "/":
+                return httpx.Response(303, headers={"Location": "/web/login?redirect=/"})
+            if target.path == "/web/login":
+                headers = {"Content-Type": "text/html; charset=utf-8"}
+                if mode == "restricted":
+                    headers["X-Frame-Options"] = "SAMEORIGIN"
+                return httpx.Response(200, headers=headers)
+            raise AssertionError("Unexpected private service path")
         if target.scheme == "http" and target.host == "127.0.0.1" and target.port == 5337 and target.path.startswith("/api/"):
             if request.method not in {"GET", "HEAD"}:
                 raise AssertionError("A write method reached the virtual read-only API")

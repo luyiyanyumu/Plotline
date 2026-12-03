@@ -14,7 +14,7 @@ async function setup({ role = 'admin', failLoad = false, failSave = false, defer
   const context = vm.createContext({
     defineAsyncComponent: loader => ({ loader }),
     computed, nextTick, ref, watch, usePreferences, SETTINGS_GROUPS, SETTINGS_SECTIONS, WORKSPACE_SHORTCUTS, searchSettings, defineEmits: () => () => {}, defineProps: () => ({ user: { role } }), onMounted() {},
-    useDialog: () => ({}),
+    useDialog: () => ({}), onBeforeUnmount() {},
     api: { settings: {
       agentTeam: async () => {
         calls.push({ method: 'GET' })

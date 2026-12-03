@@ -74,7 +74,7 @@ def build_registry(deferred: bool = False) -> ToolRegistry:
 
     for tool in build_job_tools():
         reg.register(tool)
-    # M51 读图：CLI 同样注册（是否真的发给模型由 CODE_AGENT_VISION 决定）
+    # M51 读图：CLI 同样注册（依据当前模型能力，CODE_AGENT_VISION 可覆盖）
     from code_agent.tools.builtin.image_tools import build_image_tools
 
     for tool in build_image_tools():

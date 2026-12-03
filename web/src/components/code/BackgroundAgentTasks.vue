@@ -89,9 +89,9 @@ onBeforeUnmount(() => { disposed = true; generation++; clearInterval(clock) })
 </script>
 
 <template>
-  <section v-if="matchingTeam || loading || error" ref="taskRoot" class="background-agent-tasks" aria-label="后台子任务">
-    <div class="background-visualization"><AgentTeamMonitor :team="team" :selected-id="selectedId" :loading="loading" :error="error" :acting="acting" :visible="visible" @refresh="emit('refresh')" @stop="emit('stop', $event)" @attention="focusAttention" /></div>
-    <details :open="open" @toggle="open = $event.target.open">
+  <section v-if="matchingTeam || loading || error || $slots.tools" ref="taskRoot" class="background-agent-tasks" aria-label="后台子任务">
+    <div class="background-visualization"><AgentTeamMonitor :team="team" :selected-id="selectedId" :loading="loading" :error="error" :acting="acting" :visible="visible" @refresh="emit('refresh')" @stop="emit('stop', $event)" @attention="focusAttention" /><slot name="tools" /></div>
+    <details v-if="matchingTeam || loading || error" :open="open" @toggle="open = $event.target.open">
       <summary><UiIcon name="git-branch" :size="12" /><strong>后台子任务</strong><span>{{ loading ? '读取中…' : `${workers.length} 项${running ? ` · ${running} 项执行中` : ''}` }}</span></summary>
       <div class="background-task-list">
         <article v-for="agent in workers" :key="agent.session_id" :data-agent-session="agent.session_id">
@@ -125,6 +125,6 @@ onBeforeUnmount(() => { disposed = true; generation++; clearInterval(clock) })
 </template>
 
 <style scoped>
-.background-visualization{float:right;margin-top:-2px;margin-left:8px}.background-agent-tasks>details>summary{min-height:26px;display:flex;align-items:center}.background-agent-tasks>details>summary::before{content:'›';display:inline-block;margin-right:3px;font-size:16px}.background-agent-tasks>details[open]>summary::before{transform:rotate(90deg)}
+.background-visualization{float:right;display:flex;align-items:center;gap:6px;margin-left:8px}.background-agent-tasks::after{content:'';display:block;clear:both}.background-agent-tasks>details>summary{min-height:26px;display:flex;align-items:center}.background-agent-tasks>details>summary::before{content:'›';display:inline-block;margin-right:3px;font-size:16px}.background-agent-tasks>details[open]>summary::before{transform:rotate(90deg)}
 .background-agent-tasks { padding: 6px 12px; border-bottom: 1px solid var(--border); color: var(--muted); font-size: var(--fs-2xs); min-width: 0; }summary { cursor: pointer; }summary > strong,summary > span { margin-left: 6px; }summary > strong { color: var(--text); font-weight: var(--fw-medium); }.background-task-list { max-height: 230px; overflow: auto; padding-top: 7px; }.background-task-list article { padding: 8px; margin-bottom: 5px; border: 1px solid var(--border); border-radius: 5px; }header { display: flex; gap: 6px; align-items: center; }header strong { color: var(--text); flex: 1; min-width: 0; overflow-wrap: anywhere; }.background-agent-tasks button { color: var(--accent); background: var(--panel); border: 1px solid var(--border); border-radius: 4px; padding: 3px 6px; font-size: var(--fs-2xs); cursor: pointer; }button:disabled { opacity: .5; cursor: default; }p { margin: 5px 0; overflow-wrap: anywhere; }.task-records { margin-top: 6px; }.task-records ol { padding-left: 17px; }.task-records pre { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); font-size: var(--fs-2xs); }.background-task-actions { max-height: 43vh; overflow-y: auto; overscroll-behavior: contain; padding-top: 6px; }.background-task-actions > section { margin-bottom: 8px; }.background-task-actions :deep(.approval-request) { max-height: 35vh; }h4 { margin: 5px 0; color: var(--text); font-weight: var(--fw-medium); overflow-wrap: anywhere; }h4 small { display: block; color: var(--muted); font-size: 9px; font-weight: normal; }.task-error { color: var(--err); }
 </style>

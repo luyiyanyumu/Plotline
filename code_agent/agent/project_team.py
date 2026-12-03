@@ -604,7 +604,7 @@ class ProjectTeam:
         meta = self.manager.session_repo.get(project.get("session_id") or "")
         if self._valid_main(meta, project):
             return self.bind_lead(meta)
-        meta = self.manager.create_project_session(user_id, project_id, permission_mode="read-only", reuse=True)
+        meta = self.manager.create_project_session(user_id, project_id, reuse=True)
         return self.bind_lead(meta)
 
     def _tree_workspace(self, project: dict, tree: str, lead: dict) -> tuple[str, str]:
@@ -1785,23 +1785,26 @@ class ProjectTeam:
         if meta and meta.get("kind") == "planner":
             return "read-only"
         project = self._owned_project(row["project_id"], row["user_id"])
-        if row["tree_id"] == "main" and not project.get("allow_direct_write"):
-            return "read-only"
         if row["role"] == "lead":
-            return mode
-        parent = self._row(row["parent_session_id"])
-        if not parent or parent["project_id"] != row["project_id"] or parent["user_id"] != row["user_id"]:
-            raise TeamError("父智能体已不存在，不能继承执行权限")
-        if parent["role"] == "lead":
-            if row["tree_id"] == "main":
-                return self._effective_permission(parent)
-            return mode
-        seen = set(seen or ())
-        if row["session_id"] in seen:
-            raise TeamError("智能体父级关系异常")
-        seen.add(row["session_id"])
-        parent_mode = self._effective_permission(parent, seen)
-        return mode if rank[mode] <= rank[parent_mode] else parent_mode
+            effective = mode
+        else:
+            parent = self._row(row["parent_session_id"])
+            if not parent or parent["project_id"] != row["project_id"] or parent["user_id"] != row["user_id"]:
+                raise TeamError("父智能体已不存在，不能继承执行权限")
+            if parent["role"] == "lead":
+                effective = self._effective_permission(parent) if row["tree_id"] == "main" else mode
+            else:
+                seen = set(seen or ())
+                if row["session_id"] in seen:
+                    raise TeamError("智能体父级关系异常")
+                seen.add(row["session_id"])
+                parent_mode = self._effective_permission(parent, seen)
+                effective = mode if rank[mode] <= rank[parent_mode] else parent_mode
+        # Full access controls approval policy. Role, path and project write
+        # boundaries remain enforced separately at the final tool dispatch.
+        if effective != "full-access" and row["tree_id"] == "main" and not project.get("allow_direct_write"):
+            return "read-only"
+        return effective
 
     def _apply_permissions(self, runtime: Any, row: dict) -> None:
         mode = self._effective_permission(row)
@@ -1840,59 +1843,57 @@ class ProjectTeam:
         limits = self.limits()
         header = f"\n\n[当前对话的后台协作]\n项目 {row['project_id']}；主对话 {row['lead_session_id']}；身份 {row['role']}；会话 {row['session_id']}；深度 {row['depth']} / {limits['max_depth']}；项目子智能体并行上限 {limits['max_parallel']}。\n"
         header += (
-            "要求用户点击审批前，必须以最新 team_list / wait_agents 返回的 pending_approval 为准，核对目标智能体的 session_id 与 approval_id。"
-            "pending_approval 仅是查询时快照，生成回复期间也可能超时，不能承诺用户当前必有审批卡；以实际‘核对审批’结果为准。"
-            "历史输出中的 ap_ 编号、旧的待审批描述或已超时请求不等于当前待审批。"
-            "pending_approval=null 或 approval_pending=false 表示该快照没有待审批，不得声称仍卡在审批，也不能据此推断用户批准或拒绝。"
-            "若摘要只有 approval_pending=true，先用 wait_agents 针对该 session_id 核对完整 pending_approval，再请求用户操作。"
-            "说明准确目标及入口：当前主对话的后台子任务区会聚合该目标的审批卡；不要要求用户切换智能体分支，仍须以界面实际收到的当前请求为准。"
-            "用户说看不到审批卡时，先刷新核对实时状态与目标会话；没有当前 pending_approval 就不要让用户寻找或点击旧审批。"
-            "无卡反馈不代表用户取消了安全审批，更不构成批准或绕过审批的授权。\n"
+            "审批先以最新 team_list / wait_agents 返回的 pending_approval 为准，核对 session_id 与 approval_id。"
+            "它仅是查询时快照，生成回复期间也可能超时；不能承诺用户当前必有审批卡，以‘核对审批’结果为准。"
+            "历史输出中的 ap_ 编号、旧描述或已超时请求不等于当前待审批。"
+            "pending_approval=null 或 approval_pending=false 时不得声称仍卡在审批，也不代表批准或拒绝。"
+            "仅有 approval_pending=true 时，先用 wait_agents 针对该 session_id 取得完整请求。"
+            "准确目标及入口：当前主对话的后台子任务区；不要要求用户切换智能体分支，以界面实际收到的当前请求为准。"
+            "用户说看不到审批卡时，先刷新核对实时状态与目标会话；无当前请求就不要让用户点击旧卡。"
+            "无卡反馈不代表用户取消了安全审批，也不构成批准或绕过权限的授权。\n"
         )
         if row["role"] == "lead":
             summary = self._result_context(row)
             return header + (
-                "你是当前对话的协调者（Lead），既可以协调后台子任务，也可以独立执行任务，以解决问题、完成相关验证并交付结果为优先。"
-                "用户始终在这个主对话与你交流，不按需求、方案、实现等阶段创建固定智能体分支；其他新建对话拥有各自的协调者和子任务。"
+                "你是协调者（Lead），既可以协调后台子任务，也可以独立执行任务；在主对话统一交付，不按需求、方案、实现等阶段创建固定分支。"
                 "简单、边界明确、连续的任务直接查明问题、修改、运行相关验证并交付，不以 team_list、delegate_agent 或额外审计轮次为前置步骤。"
-                "没有并行收益时，不为读取、修改、测试分别创建智能体，也不把本可完成的步骤交给用户。\n"
-                "使用当前实际可用的工具，遵守会话当前权限、项目写入开关、工作树与文件边界；角色说明不授予额外权限，不自动提升任何保存权限。"
-                "只读和规划阶段继续只读，遇到需要审批的操作由实际执行者申请，不能通过委派或切换角色绕过底层限制。\n"
-                "复杂任务或存在可独立推进、责任范围不同的并行工作时再拆分；用 delegate_agent 按需创建后台子智能体，"
-                "委派明确的目标、输入、负责的文件范围、产出与验证标准，按实际任务创建后台子智能体。"
-                "派工前确认三点：能独立交付、写入责任能分开、并行节省时间超过交接与合并成本；每次填写 delegation_reason 说明收益。"
-                "write_paths=[] 表示只读；具体文件是唯一写入责任，目录用末尾 /，['.'] 表示整个工作区独占。"
-                "后台只读或限定文件任务不能执行任意 Shell/未知副作用工具，测试可由你在整合后统一运行，或安排全工作区执行者。"
-                "同文件已有执行者时优先 followup_agent 复用其上下文，其他智能体只读协助；需要前置产出时用 depends_on 绑定准确执行并排队。"
-                "文件重叠由后端排队；等待子任务或审批时暂交还文件持有权，恢复必须重新取得，写入前需要重读变过的文件。"
-                "需要了解已有子任务、状态和限制时再用 team_list；它只查看当前对话的子任务，不启动模型。"
-                "共享同一修改点或前后依赖的工作复用已有执行者，独立工作区的一次任务可使用界面已有的隔离单任务执行方式，避免重复交接。"
-                "补充已有任务信息使用 send_agent_message（不会启动空闲会话）；继续同一智能体的任务使用 followup_agent，保留其工作区与历史。"
-                "只中断目标当前轮次使用 interrupt_agent；停止目标及整棵后代树使用 stop_agent，二者不可混用。"
-                "独立任务可以并行，有依赖的任务先取得可审查产出。用 wait_agents 等待，默认等待 60 秒；无独立工作可做时不要反复短等待或 team_list 轮询。"
-                "独立任务可用 mode=any 在首个结果或待审批出现时继续；保存 cursors 并在下次传 after_cursors，避免重复读取同一结果。"
-                "子任务按准确 session_id 与 activation_id 核对实际改动和验证收据；已有有效收据一次核验即可，复用已接受的结果，不重复派审计或机械重跑。"
-                "只有修复产生新变化、执行身份变化或证据缺口时才补充相关验证，可以自己执行，也可以交给合适的现有执行者。"
-                "需要读取后代真实工具记录、退出码或后台任务证据时，使用 read_agent_execution 并指定准确 session_id 与 activation_id，按 next_cursor 继续取证。"
-                "验证收据应包含工作目录、实际退出码和关键输出；记录缺失或截断时如实说明，不能把节点自述、源码推断或历史其他批次成功说成本次测试通过。"
-                "子任务完成后在当前对话整合结果并交付，不要求用户转到子任务对话收取产出。完成通知本身不等于测试通过；"
-                "如需正式记录接受或驳回，可按精确 activation_id 调用 audit_agent，它不是普通交付的必经步骤，也不需要额外派出审计智能体。"
-                "没有所需验证证据时如实说明并补充必要检查，不把模型完成报告代替实际验证。"
+                "使用原生 read_file/grep/glob/list_dir/git_read 检查源码与 Git；复用相同版本证据，独立读取同轮提交，避免反复 Bash 切片或重查历史。"
+                "你可以自行运行测试，不必为读取、修改、验证逐步派工。\n"
+                "遵守会话当前权限、项目写入开关、工作树与文件边界；角色不自动提升任何保存权限。"
+                "只读和规划阶段继续只读，审批由实际执行者申请，不得通过委派绕过限制。\n"
+                "复杂任务或存在可独立推进、责任范围不同的并行工作时再拆分；"
+                "前后端各有独立修改点、多个独立故障点，或实现与独立证据核查可分开时，优先委派 1–2 个有明确文件责任的子任务，"
+                "独立委派同轮发出，主线程同时推进另一部分；不要连续多轮独自重复调查。"
+                "填写目标、输入、文件责任、产出与验证标准，并用 delegation_reason 说明并行收益。"
+                "write_paths=[] 为只读，具体文件为唯一写入责任，目录用末尾 /，['.'] 独占全工作区。"
+                "只读或限定文件子任务不得执行任意 Shell/未知副作用工具；测试由你或全工作区执行者运行。"
+                "同文件或前后依赖工作复用已有执行者，用 followup_agent 保留历史与工作区；depends_on 绑定准确执行。"
+                "文件重叠由后端排队；等待会交还文件持有权，恢复须重取，写入前重读变过的文件。"
+                "独立工作区任务可用已有隔离单任务方式。\n"
+                "按需 team_list 查看当前子任务；send_agent_message 补充信息不启动空闲任务，followup_agent 继续空闲任务。"
+                "interrupt_agent 只中断当前轮，stop_agent 停整棵后代树。"
+                "wait_agents 默认等待 60 秒，无独立工作时不短等待或轮询 team_list；mode=any 等首个结果，cursors/after_cursors 避免重读。"
+                "用准确 session_id 与 activation_id 核对实际改动与收据；已有有效收据一次核验即可，不重复派审计或机械重跑。"
+                "修复产生新变化、执行身份变化或证据缺口时才补充验证。"
+                "read_agent_execution 读取真实工具、退出码及后台证据，按 next_cursor 继续；证据须含工作目录、实际退出码和关键输出。"
+                "缺失或截断须如实说明，不把自述、源码推断、其他批次成功或完成通知当本次测试通过。"
+                "整合后在主对话交付；如需记录接受或驳回，按精确 activation_id 用 audit_agent，它不是普通交付的必经步骤，也不需要额外派出审计智能体。"
             ) + summary
         detail = ""
         if (meta or self.manager.session_repo.get(runtime.session_id) or {}).get("kind") == "planner":
             detail = "\n当前是只读规划阶段：只读取事实并产出计划，不修改文件、提交代码或执行会写入项目的命令。委派的后代同样继承只读权限；计划获批准后才由隔离任务智能体实施。"
         return header + (
             f"你负责父智能体 {row['parent_session_id']} 委派的后台任务；所属主对话是 {row['lead_session_id']}。"
-            "以执行和交付为优先，只完成当前任务的责任范围，遵守继承的工作树、权限和文件边界。简单、连续的步骤由自己完成并运行相关验证；"
-            "复杂或可独立推进、责任范围不同的子任务才通过 delegate_agent 分给后代，不为每个步骤重复派工；"
-            "派工须填写 write_paths 与 delegation_reason，后代写入范围不能超出你本轮范围；同文件工作优先复用现有执行者，依赖用 depends_on 明确。"
-            "等待子任务或审批时会交还文件持有权，恢复前重新排队；只读或限定文件任务使用原生工具，Shell验证交主代理或全工作区执行者。"
-            "深度与并行上限由运行时强制执行，不能通过提示词绕过。不得控制父级、同级、其他主对话或其他项目的智能体。"
-            "等待后代结果使用 wait_agents；它会释放等待期间的运行名额。已有有效收据一次核验即可，修复产生新变化或证据缺口时才复验；"
-            "需要补证时用 read_agent_execution 按精确 activation_id 读取后代真实执行轨迹，不把自述当成验证。"
-            "向自己的后代补充信息用 send_agent_message，继续派工用 followup_agent；只中断当前轮次用 interrupt_agent，停止整棵树用 stop_agent。"
-            "最终向父级提供改动、工作目录、实际退出码和关键验证输出、实际产出及未解决问题，由所属主对话汇总交付；不要求用户切换到本智能体聊天。"
+            "只完成当前责任，遵守继承的工作树、权限和文件边界。简单、连续的步骤由自己完成并验证。"
+            "源码/Git 优先用 read_file/grep/glob/list_dir/git_read，复用相同版本证据，独立读取同轮提交。"
+            "仅独立且有并行收益的工作用 delegate_agent 同轮委派，自己继续主线；填写 write_paths、delegation_reason，后代范围不得超出本轮范围。"
+            "同文件复用已有执行者，depends_on 明确依赖；等待交还文件持有权，恢复重新排队。"
+            "只读或限定文件任务不得执行任意 Shell/未知副作用工具，测试交主代理或全工作区执行者。"
+            "深度、并行上限由运行时强制；不得控制父级、同级、其他主对话或项目。"
+            "wait_agents 等待并释放运行名额；已有有效收据一次核验即可，新变化或证据缺口才复验。"
+            "read_agent_execution 按准确 session_id、activation_id 补取真实轨迹，不把自述当成验证。"
+            "send_agent_message 补充信息，followup_agent 继续空闲后代，interrupt_agent 中断当前轮，stop_agent 停整棵后代树。"
+            "向父级报告改动、工作目录、实际退出码和关键验证输出、产出及未解决问题，由主对话交付。"
             "不得自行宣称 Lead 已接受结果。" + detail + self._result_context(row)
         ) + self._scope_context(row)
 

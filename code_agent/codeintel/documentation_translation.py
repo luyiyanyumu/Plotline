@@ -19,6 +19,13 @@ from code_agent.codeintel.documentation_translation_store import DocumentationTr
 
 
 _MAX_INPUT = 32_000
+_MAX_PARTS = 128
+_MAX_HOVER_INPUT = 512_000
+_MAX_HOVER_PARTS = 2048
+_HOVER_PART_CHARS = 1200
+_HOVER_BATCH_CHARS = 8000
+_HOVER_BATCH_PARTS = 24
+_HOVER_INTRO_PARTS = 3
 _MAX_INFLIGHT = 32
 _FAILURE_COOLDOWN = 20.0
 _STATE_ERRORS = {
@@ -187,13 +194,20 @@ def _document_plan(text: str, identifiers: set[str], *, single_words: bool = Fal
     """
     pieces = []
     fence = ""
-    for line in text.splitlines(keepends=True):
+    list_indents = []
+    lines = text.splitlines(keepends=True)
+    for number, line in enumerate(lines):
         body = line.rstrip("\r\n")
         newline = line[len(body):]
         # Markdown containers are syntax only for fence recognition. Never
         # strip them from stored/output code: JDT emits examples as > ``` and
         # nested quote/list containers use the same fenced-code semantics.
-        probe = body
+        spaces = len(body) - len(body.lstrip(" "))
+        if not fence and body.strip():
+            while list_indents and spaces < list_indents[-1]:
+                list_indents.pop()
+        list_indent = list_indents[-1] if list_indents and spaces >= list_indents[-1] else 0
+        probe = body[list_indent:]
         while container := re.match(r"^[ \t]*(?:>[ \t]?|(?:[-+*]|\d+[.)])[ \t]+)", probe):
             probe = probe[container.end():]
         indent = r"^[ \t]*" if fence or probe != body else r"^[ \t]{0,3}"
@@ -207,10 +221,27 @@ def _document_plan(text: str, identifiers: set[str], *, single_words: bool = Fal
             else:
                 fence = marker[1]
             continue
-        if (re.match(r"^(?: {4}|\t)", body) or _code_signature_line(body)
+        if (re.match(r"^(?: {4}|\t)", body[list_indent:]) or _code_signature_line(body)
                 or re.match(r"^[ \t]{0,3}\[[^\]]+\]:", body)):
             pieces.append(line)
             continue
+        # Javadoc emits API notes as nested lists. Four spaces at the list
+        # content column are prose, while four more spaces still denote code.
+        item = re.match(r"^ {0,3}(?:[-+*]|\d+[.)]) {1,4}(?=\S)", body[list_indent:])
+        if item:
+            list_indents.append(list_indent + item.end())
+        # Rustdoc and many other servers use one-word headings without a
+        # colon ("# Panics", "Examples\n--------"). Their explicit Markdown
+        # structure proves these are prose labels; an ordinary bare type or
+        # identifier must still stay out of the model call.
+        atx_heading = bool(re.match(r"^[ \t]{0,3}#{1,6}(?:[ \t]+|$)", probe))
+        heading = atx_heading
+        if not heading and number + 1 < len(lines):
+            container_prefix = body[:len(body) - len(probe)]
+            following = lines[number + 1].rstrip("\r\n")
+            if following.startswith(container_prefix):
+                following = following[len(container_prefix):]
+                heading = bool(probe.strip() and re.fullmatch(r"[ ]{0,3}(?:=+|-+)[ \t]*", following))
         prefix_match = re.match(r"^[ \t]*(?:(?:#{1,6}|[-+*]|\d+[.)]|>)[ \t]+)?", body)
         prefix = prefix_match[0]
         body = body[len(prefix):]
@@ -218,6 +249,11 @@ def _document_plan(text: str, identifiers: set[str], *, single_words: bool = Fal
         if trailing:
             body = body[:-len(trailing)]
         suffix = trailing + newline
+        if atx_heading:
+            closing = re.search(r"[ \t]+#+$", body)
+            if closing:
+                suffix = closing[0] + suffix
+                body = body[:closing.start()]
         for wrapper in ("**", "__", "~~", "*", "_"):
             if len(body) > 2 * len(wrapper) and body.startswith(wrapper) and body.endswith(wrapper):
                 prefix += wrapper
@@ -234,11 +270,112 @@ def _document_plan(text: str, identifiers: set[str], *, single_words: bool = Fal
         if _code_signature_line(body):
             pieces.append(prefix + body + suffix)
             continue
-        if not _needs_translation(masked) and not (single_words and _WORDS.search(_prose(masked))):
+        if not _needs_translation(masked) and not ((single_words or heading) and _WORDS.search(_prose(masked))):
             pieces.append(prefix + body + suffix)
             continue
         pieces.extend([prefix, (masked, fragments), suffix])
     return pieces
+
+
+def _split_hover_part(masked: str, fragments: list[tuple[str, str]]):
+    """Split exceptional long prose lines at whitespace, keeping tokens whole."""
+    if len(masked) <= _HOVER_PART_CHARS:
+        yield masked, fragments
+        return
+    originals = dict(fragments)
+    start = 0
+    while start < len(masked):
+        end = min(start + _HOVER_PART_CHARS, len(masked))
+        if end < len(masked):
+            boundaries = list(re.finditer(r"\s+", masked[start:end + 1]))
+            if boundaries:
+                end = start + boundaries[-1].end()
+            else:
+                # One oversized indivisible word can be a generated name or
+                # opaque source value. Keep it verbatim rather than cutting it.
+                following = re.search(r"\s+", masked[end:])
+                end = end + following.end() if following else len(masked)
+        piece = masked[start:end]
+        start = end
+        body = piece.strip()
+        if not body or len(body) > _HOVER_PART_CHARS or not _needs_translation(body):
+            yield _TOKEN.sub(lambda match: originals[match[0]], piece)
+            continue
+        lead = len(piece) - len(piece.lstrip())
+        tokens = []
+
+        def renumber(match):
+            token = f"⟦{len(tokens)}⟧"
+            tokens.append((token, originals[match[0]]))
+            return token
+
+        yield piece[:lead]
+        yield _TOKEN.sub(renumber, body), tokens
+        yield piece[lead + len(body):]
+
+
+def _translation_plan(contents, identifiers, *, single_words=False, split_long=False):
+    names = _code_identifiers(contents)
+    names.update(value for value in list(identifiers)[:256]
+                 if isinstance(value, str) and len(value) <= 128 and re.fullmatch(_IDENTIFIER, value))
+    prepared, documents = {}, []
+    for position, kind, text in _parts(contents):
+        layout = []
+        for piece in _document_plan(text, names, single_words=single_words):
+            parts = _split_hover_part(*piece) if split_long and isinstance(piece, tuple) else (piece,)
+            for part in parts:
+                if isinstance(part, tuple):
+                    masked, fragments = part
+                    originals = dict(fragments)
+                    source = _TOKEN.sub(lambda match: originals[match[0]], masked)
+                    key = translation_key(source)
+                    layout.append((key,))
+                    prepared.setdefault(key, (masked, fragments, source))
+                else:
+                    layout.append(part)
+        documents.append((position, kind, layout))
+    return prepared, documents
+
+
+def _rewrite_contents(contents, documents, translated, prepared=None):
+    rewritten = copy.deepcopy(contents)
+    for position, kind, layout in documents:
+        if prepared is None and any(isinstance(piece, tuple) and piece[0] not in translated for piece in layout):
+            continue
+        value = "".join(piece if isinstance(piece, str) else translated[piece[0]]
+                        if piece[0] in translated else prepared[piece[0]][2] for piece in layout)
+        if position is None:
+            if kind == "string":
+                rewritten = value
+            else:
+                rewritten["value"] = value
+        elif kind == "string":
+            rewritten[position] = value
+        else:
+            rewritten[position]["value"] = value
+    return rewritten
+
+
+def _translation_message(parts):
+    return json.dumps({"language": "zh-CN", "texts": [part[0] for part in parts]},
+                      ensure_ascii=False, separators=(",", ":"))
+
+
+def _hover_batches(parts):
+    batch = {}
+    part_limit = _HOVER_INTRO_PARTS
+    size = len(_translation_message([]))
+    for key, part in parts.items():
+        item_size = len(json.dumps(part[0], ensure_ascii=False)) + 1
+        if batch and (len(batch) >= part_limit or size + item_size > _HOVER_BATCH_CHARS):
+            yield batch
+            batch = {}
+            size = len(_translation_message([]))
+            part_limit = _HOVER_BATCH_PARTS
+        batch[key] = part
+        size += item_size
+    if batch:
+        yield batch
 
 
 def needs_translation(contents: Any, *, identifiers=(), single_words: bool = False) -> bool:
@@ -390,9 +527,10 @@ class DocumentationTranslator:
         return await self._translate_hover(result, identifiers=identifiers,
             stateful=True, background=True, retry=retry)
 
-    async def translate_hover_state(self, result, *, scope='', identifiers=()):
+    async def translate_hover_state(self, result, *, scope='', identifiers=(), on_progress=None, retry=False):
         """Wait on a projected hover's shared jobs, reporting a terminal state."""
-        return await self._translate_hover(result, identifiers=identifiers, stateful=True)
+        return await self._translate_hover(result, identifiers=identifiers, stateful=True,
+                                           on_progress=on_progress, retry=retry)
 
     def stats(self) -> dict:
         try:
@@ -402,117 +540,183 @@ class DocumentationTranslator:
         return {**self._counts, "cache_entries": len(self._cache), "inflight": len(self._inflight),
                 "pending_fragments": len(self._fragment_futures), "stored": stored}
 
+    def _cached_fragments(self, prepared):
+        translated = {}
+        for key, part in prepared.items():
+            if key not in self._cache:
+                continue
+            if _cached_translation_fits(self._cache[key], part[1]):
+                self._cache.move_to_end(key)
+                translated[key] = self._cache[key]
+                self._counts["cache_hits"] += 1
+            else:
+                self._cache.pop(key, None)
+        missing = {key: part for key, part in prepared.items() if key not in translated}
+        if missing:
+            try:
+                stored = self.store.get_many(part[2] for part in missing.values())
+                for key, part in missing.items():
+                    value = stored.get(part[2])
+                    if _cached_translation_fits(value, part[1]):
+                        translated[key] = value
+                        self._remember(self._cache, key, value)
+                        self._counts["persistent_hits"] += 1
+            except Exception:
+                self._counts["storage_errors"] += 1
+        return translated
+
+    def _translation_provider(self):
+        try:
+            provider = self.provider_factory() if callable(self.provider_factory) else None
+        except Exception:
+            return None, ""
+        if provider is None or str(getattr(provider, "name", "")).lower() == "offline":
+            return None, ""
+        identity = [str(getattr(provider, name, "") or "") for name in ("name", "base_url", "model")]
+        return provider, hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+
+    def _fragment_failure(self, key, provider_key, *, stateful, retry):
+        identity = key + provider_key
+        if stateful:
+            self._remember(self._foreground_sources, identity, True)
+        if retry:
+            self._failures.pop(identity, None)
+            self._failure_reasons.pop(identity, None)
+            return None
+        expiry = self._failures.get(identity)
+        if key not in self._fragment_futures and expiry is not None and (
+                stateful or identity in self._foreground_sources or expiry > self.clock()):
+            return self._failure_reasons.get(identity, "provider_error")
+        return None
+
+    def _schedule_fragments(self, missing, provider, provider_key):
+        owned = {key: part for key, part in missing.items() if key not in self._fragment_futures}
+        if owned:
+            if len(self._inflight) >= _MAX_INFLIGHT:
+                return None
+            loop = asyncio.get_running_loop()
+            owner_futures = {key: loop.create_future() for key in owned}
+            self._fragment_futures.update(owner_futures)
+            batch_key = hashlib.sha256("".join(sorted(owned)).encode("ascii")).hexdigest()
+            self._owners[batch_key] = owner_futures
+            self._inflight[batch_key] = asyncio.create_task(self._run(batch_key, provider, owned, provider_key))
+        return {key: self._fragment_futures[key] for key in missing}
+
+    async def _translate_long_hover(self, result, prepared, documents, *, background, on_progress, retry):
+        translated = self._cached_fragments(prepared)
+        contents = result["contents"]
+
+        def snapshot(status, reason=None):
+            output = {**result, "contents": _rewrite_contents(contents, documents, translated, prepared)}
+            output = _hover_state(output, status, reason)
+            output["documentation_translation"].update(progressive=True, translated_parts=len(translated),
+                                                        total_parts=len(prepared))
+            return output
+
+        if len(translated) == len(prepared):
+            return snapshot("ready")
+        if background:
+            # The LSP context owns the sequential wait below. Project current
+            # cache hits immediately so even the first hover has useful text.
+            return snapshot("pending")
+        provider, provider_key = self._translation_provider()
+        if provider is None:
+            return snapshot("failed", "provider_unavailable")
+        missing = {key: part for key, part in prepared.items() if key not in translated}
+        batches = list(_hover_batches(missing))
+        reason = None
+        for index, batch in enumerate(batches):
+            if self._closing:
+                raise asyncio.CancelledError
+            before = len(translated)
+            # Other hovers and prewarming can finish the same fragments while
+            # this document is translating an earlier batch.
+            translated.update(self._cached_fragments(batch))
+            wanted = {}
+            for key, part in batch.items():
+                if key in translated:
+                    continue
+                failure = self._fragment_failure(key, provider_key, stateful=True, retry=retry)
+                if failure:
+                    reason = reason or failure
+                    if failure in {"timeout", "provider_error"}:
+                        return snapshot("failed", failure)
+                else:
+                    wanted[key] = part
+            pending = self._schedule_fragments(wanted, provider, provider_key)
+            if pending is None:
+                return snapshot("failed", "queue_full")
+            if pending:
+                # Cancellation only detaches this document. Other views can
+                # still consume a shared request that has already started.
+                values = await asyncio.gather(*(asyncio.shield(future) for future in pending.values()))
+                failures = []
+                for key, value in zip(pending, values):
+                    if value is None:
+                        failures.append(self._failure_reasons.get(key + provider_key, "invalid_response"))
+                    else:
+                        translated[key] = value
+                if failures:
+                    reason = reason or failures[0]
+                    if terminal := next((code for code in failures if code in {"timeout", "provider_error"}), None):
+                        return snapshot("failed", terminal)
+            if on_progress and len(translated) > before and index + 1 < len(batches):
+                on_progress(snapshot("pending"))
+        return snapshot("ready") if len(translated) == len(prepared) else snapshot("failed", reason or "invalid_response")
+
     async def _translate_hover(self, result, *, identifiers=(), single_words=False, cache_only=False,
-                               stateful=False, background=False, retry=False):
+                               stateful=False, background=False, retry=False, on_progress=None):
         if self._closing or not isinstance(result, dict) or "contents" not in result:
             return result
         if not stateful and (result.get("documentation_translation") or {}).get("language") == "zh-CN":
             return result
         contents = result["contents"]
         try:
-            serialized = json.dumps(contents, ensure_ascii=False, sort_keys=True)
-            if len(serialized) > _MAX_INPUT:
+            size = len(json.dumps(contents, ensure_ascii=False, sort_keys=True))
+            if size > (_MAX_HOVER_INPUT if stateful else _MAX_INPUT):
                 return _hover_state(result, "failed", "input_too_large") if stateful else result
-            prepared, documents = {}, []
-            names = _code_identifiers(contents)
-            names.update(value for value in list(identifiers)[:256]
-                         if isinstance(value, str) and len(value) <= 128 and re.fullmatch(r"[A-Za-z_$][\w$]*", value))
-            for position, kind, text in _parts(contents):
-                layout = []
-                for piece in _document_plan(text, names, single_words=single_words):
-                    if isinstance(piece, tuple):
-                        masked, fragments = piece
-                        originals = dict(fragments)
-                        source = _TOKEN.sub(lambda match: originals[match[0]], masked)
-                        key = translation_key(source)
-                        layout.append((key,))
-                        prepared.setdefault(key, (masked, fragments, source))
-                    else:
-                        layout.append(piece)
-                documents.append((position, kind, layout))
+            progressive = size > _MAX_INPUT
+            prepared, documents = _translation_plan(contents, identifiers, single_words=single_words,
+                                                    split_long=progressive)
+            if len(prepared) > _MAX_PARTS and not progressive:
+                if not stateful:
+                    return result
+                progressive = True
+                if any(len(part[0]) > _HOVER_PART_CHARS for part in prepared.values()):
+                    prepared, documents = _translation_plan(contents, identifiers, single_words=single_words,
+                                                            split_long=True)
             if not prepared:
                 return _hover_state(result, "untranslated", required=False) if stateful else result
-            if len(prepared) > 128:
-                return _hover_state(result, "failed", "input_too_large") if stateful else result
-            translated = {}
-            for key in prepared:
-                if key in self._cache:
-                    if _cached_translation_fits(self._cache[key], prepared[key][1]):
-                        self._cache.move_to_end(key)
-                        translated[key] = self._cache[key]
-                        self._counts["cache_hits"] += 1
-                    else:
-                        self._cache.pop(key, None)
+            if progressive:
+                if len(prepared) > _MAX_HOVER_PARTS:
+                    return _hover_state(result, "failed", "input_too_large")
+                return await self._translate_long_hover(result, prepared, documents, background=background,
+                                                        on_progress=on_progress, retry=retry)
+            translated = self._cached_fragments(prepared)
             missing = {key: part for key, part in prepared.items() if key not in translated}
-            if missing:
-                try:
-                    stored = self.store.get_many(part[2] for part in missing.values())
-                    for key, part in missing.items():
-                        value = stored.get(part[2])
-                        if _cached_translation_fits(value, part[1]):
-                            translated[key] = value
-                            self._remember(self._cache, key, value)
-                            self._counts["persistent_hits"] += 1
-                except Exception:
-                    self._counts["storage_errors"] += 1
-            missing = {key: part for key, part in missing.items() if key not in translated}
             if missing and not cache_only:
-                try:
-                    provider = self.provider_factory() if callable(self.provider_factory) else None
-                except Exception:
+                provider, provider_key = self._translation_provider()
+                if provider is None:
                     return _hover_state(result, "failed", "provider_unavailable") if stateful else result
-                if provider is None or str(getattr(provider, "name", "")).lower() == "offline":
-                    return _hover_state(result, "failed", "provider_unavailable") if stateful else result
-                identity = [str(getattr(provider, name, "") or "") for name in ("name", "base_url", "model")]
-                provider_key = hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
                 for key in missing:
-                    if stateful:
-                        self._remember(self._foreground_sources, key + provider_key, True)
-                    expiry = self._failures.get(key + provider_key)
-                    if retry:
-                        # Retry only these source paragraphs' failures. Valid
-                        # successes in memory/SQLite remain permanently reusable.
-                        self._failures.pop(key + provider_key, None)
-                        self._failure_reasons.pop(key + provider_key, None)
-                    elif key not in self._fragment_futures and expiry is not None and (
-                            stateful or key + provider_key in self._foreground_sources or expiry > self.clock()):
-                        return (_hover_state(result, "failed", self._failure_reasons.get(key + provider_key, "provider_error"))
-                                if stateful else result)
-                owned = {key: part for key, part in missing.items() if key not in self._fragment_futures}
-                if owned:
-                    if len(self._inflight) >= _MAX_INFLIGHT:
-                        return _hover_state(result, "failed", "queue_full") if stateful else result
-                    loop = asyncio.get_running_loop()
-                    owner_futures = {key: loop.create_future() for key in owned}
-                    self._fragment_futures.update(owner_futures)
-                    batch_key = hashlib.sha256("".join(sorted(owned)).encode("ascii")).hexdigest()
-                    self._owners[batch_key] = owner_futures
-                    self._inflight[batch_key] = asyncio.create_task(self._run(batch_key, provider, owned, provider_key))
+                    failure = self._fragment_failure(key, provider_key, stateful=stateful, retry=retry)
+                    if failure:
+                        return _hover_state(result, "failed", failure) if stateful else result
+                pending = self._schedule_fragments(missing, provider, provider_key)
+                if pending is None:
+                    return _hover_state(result, "failed", "queue_full") if stateful else result
                 if background:
                     return _hover_state(result, "pending")
                 # Each waiter is cancellation-isolated; a request for another
                 # document can reuse the same pending paragraph's translation.
-                values = await asyncio.gather(*(asyncio.shield(self._fragment_futures[key]) for key in missing))
+                values = await asyncio.gather(*(asyncio.shield(future) for future in pending.values()))
                 if any(value is None for value in values):
                     reason = next((self._failure_reasons[key + provider_key] for key in missing
                                    if key + provider_key in self._failure_reasons), "provider_error")
                     return _hover_state(result, "failed", reason) if stateful else result
                 translated.update(zip(missing, values))
             output = copy.deepcopy(result)
-            rewritten = copy.deepcopy(contents)
-            for position, kind, layout in documents:
-                if any(isinstance(piece, tuple) and piece[0] not in translated for piece in layout):
-                    continue
-                value = "".join(translated[piece[0]] if isinstance(piece, tuple) else piece for piece in layout)
-                if position is None:
-                    if kind == "string":
-                        rewritten = value
-                    else:
-                        rewritten["value"] = value
-                elif kind == "string":
-                    rewritten[position] = value
-                else:
-                    rewritten[position]["value"] = value
+            rewritten = _rewrite_contents(contents, documents, translated)
             if rewritten == contents:
                 return _hover_state(result, "ready") if stateful else result
             output["contents"] = rewritten
@@ -564,7 +768,7 @@ class DocumentationTranslator:
     async def _translate(self, provider: Any, prepared: dict) -> dict:
         async with self._semaphore:
             messages = [{"role": "system", "content": _SYSTEM},
-                        {"role": "user", "content": json.dumps({"language": "zh-CN", "texts": [part[0] for part in prepared.values()]}, ensure_ascii=False, separators=(",", ":"))}]
+                        {"role": "user", "content": _translation_message(prepared.values())}]
             self._counts["model_calls"] += 1
             turn = await provider.chat(messages, [])
             if getattr(turn, "tool_calls", None):

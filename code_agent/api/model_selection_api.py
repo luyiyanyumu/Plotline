@@ -1,10 +1,13 @@
 """Owned-session model catalogs and selection, independent of global activation."""
 from __future__ import annotations
 
-from fastapi import Depends, HTTPException
+import asyncio
+
+from fastapi import Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from code_agent.api.deps import CurrentUser, get_current_user
+from code_agent.providers.deepseek_balance import DeepSeekBalance
 
 
 class ModelSelection(BaseModel):
@@ -25,6 +28,8 @@ class ModelSelection(BaseModel):
 
 
 def mount_model_selection_api(app, manager):
+    balance = DeepSeekBalance()
+
     def call(method, session_id, user, *args):
         try:
             return method(session_id, user.user_id, *args)
@@ -40,3 +45,22 @@ def mount_model_selection_api(app, manager):
     @app.put("/api/v1/sessions/{session_id}/model")
     def select_session_model(session_id: str, body: ModelSelection, user: CurrentUser = Depends(get_current_user)):
         return call(manager.select_model, session_id, user, body.provider, body.model, body.reasoningEffort)
+
+    def selected_provider(session_id, user):
+        call(manager.get_meta, session_id, user)
+        # Model profiles are shared across the installation. Selecting a profile
+        # grants model use, while billing remains part of its admin settings.
+        if user.role != "admin":
+            return None
+        try:
+            return manager.model_directory.router_for(session_id).resolve_default()
+        except ValueError:
+            # A deleted, unconfigured or invalid route must not use a fallback account.
+            return None
+
+    @app.get("/api/v1/sessions/{session_id}/model-balance")
+    async def session_model_balance(session_id: str, response: Response, refresh: bool = False,
+                                    user: CurrentUser = Depends(get_current_user)):
+        response.headers["Cache-Control"] = "no-store"
+        provider = await asyncio.to_thread(selected_provider, session_id, user)
+        return await balance.get(provider, refresh=refresh)

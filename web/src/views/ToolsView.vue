@@ -1,10 +1,11 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { api, readFileBase64 } from '../api.js'
 import { useDialog } from '../composables/useDialog.js'
 import PageHeader from '../components/ui/PageHeader.vue'
 import EmptyState from '../components/ui/EmptyState.vue'
 import UiIcon from '../components/ui/UiIcon.vue'
+import SettingsSubdialog from '../components/ui/SettingsSubdialog.vue'
 
 // ============================================================ 目录数据
 const catalog = ref(null)
@@ -14,6 +15,7 @@ const busy = ref('')
 const props = defineProps({
   initialTab: { type: String, default: 'builtin' },
   embedded: { type: Boolean, default: false },
+  visible: { type: Boolean, default: true },
 })
 const categories = ['builtin', 'mcp', 'plugin', 'off', 'skill', 'expert']
 const filter = ref(categories.includes(props.initialTab) ? props.initialTab : 'builtin')
@@ -354,12 +356,29 @@ async function setPolicy(t, mode) {
 // 用 fixed 定位（列表容器有滚动/裁剪，absolute 会被切掉）。
 const policyMenu = ref(null) // 当前展开的工具对象（null=关闭）
 const policyMenuStyle = ref({})
+let policyTrigger = null
+
+function closePolicyMenu(restoreFocus = false) {
+  policyMenu.value = null
+  if (restoreFocus && policyTrigger?.isConnected) policyTrigger.focus({ preventScroll: true })
+  policyTrigger = null
+}
+
+function onPolicyEscape(event) {
+  if (!policyMenu.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  closePolicyMenu(true)
+}
+
+watch(() => props.visible, visible => { if (!visible) closePolicyMenu() })
 
 function togglePolicyMenu(t, ev) {
   if (policyMenu.value?.name === t.name) {
-    policyMenu.value = null
+    closePolicyMenu()
     return
   }
+  policyTrigger = ev.currentTarget
   const r = ev.currentTarget.getBoundingClientRect()
   const width = 132
   const left = Math.round(Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8)))
@@ -376,7 +395,7 @@ function togglePolicyMenu(t, ev) {
 }
 
 function pickPolicy(t, mode) {
-  policyMenu.value = null
+  closePolicyMenu(true)
   if (!t || mode === t.policy) return
   setPolicy(t, mode)
 }
@@ -706,7 +725,7 @@ onMounted(load)
 </script>
 
 <template>
-  <div class="page tools-page" :class="{ 'tools-embedded': embedded }">
+  <div class="page tools-page" :class="{ 'tools-embedded': embedded }" @keydown.esc="onPolicyEscape">
     <div class="tools-header">
       <PageHeader v-if="!embedded" title="工具与扩展" description="管理助手的能力、连接与权限，让工具各尽其用。" eyebrow="资源" icon="tools" />
       <div class="tools-header-actions" role="group" aria-label="工具与扩展操作">
@@ -1000,8 +1019,8 @@ onMounted(load)
     </div>
 
     <!-- ============ 弹窗：上传插件 ============ -->
-    <div v-if="pluginModal" class="modal-mask" @click.self="pluginModal = false">
-      <div class="card modal" role="dialog" aria-modal="true" aria-label="上传插件包">
+    <SettingsSubdialog :open="pluginModal" :visible="visible" :busy="pluginUploading" aria-label="上传插件包" @close="pluginModal = false">
+      <div class="modal">
         <h3>上传插件包</h3>
         <p class="muted" style="font-size:var(--fs-sm)">
           选择插件 zip（清单 plugin.json 必须在根目录，或所有文件在同一个顶层文件夹下）。
@@ -1019,11 +1038,11 @@ onMounted(load)
           </button>
         </div>
       </div>
-    </div>
+    </SettingsSubdialog>
 
     <!-- ============ 弹窗：新建技能 ============ -->
-    <div v-if="skillModal" class="modal-mask" @click.self="skillModal = false">
-      <div class="card modal wide" role="dialog" aria-modal="true" aria-label="新建或覆盖技能">
+    <SettingsSubdialog :open="skillModal" :visible="visible" :busy="skillUploading || skillZipUploading" :width="800" aria-label="新建或覆盖技能" @close="skillModal = false">
+      <div class="modal">
         <h3>新建 / 覆盖技能</h3>
         <p class="muted" style="font-size:var(--fs-sm)">
           frontmatter 会按下面两个字段自动生成；也可以直接导入一个 .md 文件。
@@ -1082,11 +1101,11 @@ onMounted(load)
           </button>
         </div>
       </div>
-    </div>
+    </SettingsSubdialog>
 
     <!-- ============ 弹窗：编辑 MCP ============ -->
-    <div v-if="mcpModal" class="modal-mask" @click.self="mcpModal = false">
-      <div class="card modal wide" role="dialog" aria-modal="true" aria-label="编辑 MCP 连接器">
+    <SettingsSubdialog :open="mcpModal" :visible="visible" :busy="mcpSaving" :width="800" aria-label="编辑 MCP 连接器" @close="mcpModal = false">
+      <div class="modal">
         <h3>编辑 MCP 连接器</h3>
         <p class="muted" style="font-size:var(--fs-sm)">
           写入 <code class="mono">~/.code-agent/mcp.json</code>。多个参数用空格分隔；
@@ -1114,10 +1133,10 @@ onMounted(load)
           </button>
         </div>
       </div>
-    </div>
+    </SettingsSubdialog>
 
     <!-- 审批策略下拉菜单（fixed 定位，避免被列表容器裁剪/滚动带走） -->
-    <div v-if="policyMenu" class="policy-mask" @click="policyMenu = null"></div>
+    <div v-if="policyMenu" class="policy-mask" @click="closePolicyMenu(true)"></div>
     <div v-if="policyMenu" class="policy-menu" :style="policyMenuStyle">
       <button
         v-for="(label, mode) in POLICY_LABELS"
@@ -1230,9 +1249,7 @@ button.small { font-size: 11px; padding: 5px 9px; }
 .tag { font-size: 10px; padding: 3px 7px; border-radius: 5px; background: var(--panel-soft); color: var(--muted); }
 .tag.warn { background: var(--warn-soft); color: var(--warn); }
 .code-tools { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
-.modal-mask { position: fixed; inset: 0; background: var(--overlay); display: grid; place-items: center; z-index: 50; padding: 16px; max-width: none; }
-.modal { width: min(100%, 500px); padding: 26px; max-height: 90vh; overflow-y: auto; }
-.modal.wide { width: min(100%, 800px); }
+.modal { padding: 26px; }
 .modal h3 { margin: 0 0 16px; font-size: 19px; }
 .modal p { line-height: 1.7; }
 .modal input, .modal textarea { max-width: 100%; min-width: 0; }

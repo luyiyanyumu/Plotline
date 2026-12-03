@@ -7,7 +7,7 @@ import {join,resolve} from 'node:path'
 import net from 'node:net'
 const root=resolve(process.argv[2]), out=resolve(process.argv[3])
 await mkdir(out,{recursive:true})
-const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'playwright-core')
 const {chromium}=pw.default||pw
 const sleep=ms=>new Promise(done=>setTimeout(done,ms))
 async function port(){return new Promise((done,reject)=>{const server=net.createServer();server.on('error',reject);server.listen(0,'127.0.0.1',()=>{const value=server.address().port;server.close(()=>done(value))})})}

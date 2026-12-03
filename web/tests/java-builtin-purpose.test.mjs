@@ -107,6 +107,31 @@ test('Java standard types and annotations show their specific purpose', () => {
   for (const name of ['Target', 'Retention', 'Documented', 'Inherited', 'Repeatable']) assert.equal(help(`@java.lang.annotation.${name} class Demo {}`, name).category, '注解')
 })
 
+test('Apache HttpComponents imports expose the documented purpose without a language server', () => {
+  const source = 'import org.apache.http.entity.StringEntity; class Demo { StringEntity body = new StringEntity("text"); }'
+  for (const occurrence of [0, 1, 2]) {
+    const result = help(source, 'StringEntity', { occurrence })
+    assert.equal(result.category, '类')
+    assert.match(result.text, /字符串封装为可重复读取的 HTTP 消息体/)
+    assert.match(result.text, /媒体类型和字符集/)
+    assert.match(result.url, /httpcore\/apidocs\/org\/apache\/http\/entity\/StringEntity\.html$/)
+  }
+  assert.match(help('import org.apache.http.impl.client.HttpClients;', 'HttpClients').text, /创建 CloseableHttpClient/)
+  assert.match(help('import org.apache.http.util.EntityUtils;', 'EntityUtils').text, /字节数组/)
+  assert.equal(help('import org.apache.http.NameValuePair;', 'NameValuePair').category, '接口')
+})
+
+test('an Apache type name alone or in another import position never selects Apache documentation', () => {
+  for (const source of [
+    'class Demo { StringEntity body; }',
+    'import example.StringEntity; class Demo { StringEntity body; }',
+    'import org.apache.http.entity.StringEntity.Nested;',
+    'import static org.apache.http.entity.StringEntity;',
+    'import org.apache.http.entity.StringEntity.*;',
+    'import org.apache.http.entity.StringEntity',
+  ]) assert.equal(help(source, 'StringEntity'), null, source)
+})
+
 test('variables, methods, comments, static imports and unknown symbols do not inherit API purpose', () => {
   assert.equal(help('class Demo { int String; }', 'String'), null)
   assert.equal(help(`import ${WEB}.GetMapping; class Demo { void GetMapping() {} }`, 'GetMapping'), null)

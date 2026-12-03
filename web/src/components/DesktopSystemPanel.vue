@@ -76,7 +76,7 @@ onBeforeUnmount(() => { disposed = true; logSequence++; clearInterval(poll); mod
     <dialog ref="modal" class="desktop-system" aria-labelledby="desktop-system-title" @cancel.prevent="closePanel">
       <header class="desktop-system-header">
         <AgentLogo :wordmark="false" :size="30" />
-        <div><h2 id="desktop-system-title">应用状态</h2><p>Code-agent <span v-if="state?.version">{{ state.version }}</span> · 桌面工作台</p></div>
+        <div><h2 id="desktop-system-title">应用状态</h2><p>Plotline <span v-if="state?.version">{{ state.version }}</span></p></div>
         <button ref="closeButton" type="button" class="ghost close-system" aria-label="关闭应用状态" @click="closePanel"><UiIcon name="close" :size="18" /></button>
       </header>
       <div class="desktop-system-body">

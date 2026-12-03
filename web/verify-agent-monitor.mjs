@@ -37,9 +37,9 @@ try {
     optimizeDeps: { include: ['vue', 'marked'], noDiscovery: true, entries: [] }, logLevel: 'warn' })
   await vite.listen()
   console.log('Isolated agent monitor browser checks started')
-  const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+  const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
   const { chromium } = loaded.default || loaded
-  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
   const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block' })
   await context.addInitScript(() => {
     window.fixtureSent = []

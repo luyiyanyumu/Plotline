@@ -259,7 +259,7 @@ export function layoutStructure(
       skippedCount: showSkipped ? 0 : countSkipped(node),
       // 同上：类型过滤生效时目录默认展开，让命中文件直接可见
       open: (autoExpand ? expanded?.[node.id] !== false : isExpanded(node.id)) || !!q,
-      hasKids: kids.length > 0,
+      hasKids: kids.length > 0 || !!node.childrenUnknown,
     })
     if (!row.open) return row
     const visible = kids.filter((child) => {
@@ -268,7 +268,7 @@ export function layoutStructure(
       return !q || visibleByQuery(child)
     })
     // 全是被跳过的文件时不要留一个"点了没反应"的箭头
-    row.hasKids = visible.length > 0
+    row.hasKids = visible.length > 0 || !!node.childrenUnknown
     for (const child of visible) {
       row.children.push(
         child.kind === 'dir' ? addDir(child, depth + 1, row.id) : addFile(child, depth + 1, row.id),

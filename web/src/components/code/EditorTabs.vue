@@ -61,6 +61,7 @@ watch(() => props.activeKey, async (key) => {
         :ref="(element) => setButton(document.key, element)"
         type="button" class="tab-select" role="tab"
         :aria-selected="document.key === activeKey"
+        :aria-label="tabTitle(document)"
         :tabindex="document.key === activeKey ? 0 : -1"
         :title="tabTitle(document)" @click="emit('select', document.key)"
         @keydown="onKeydown($event, document)"
@@ -81,27 +82,41 @@ watch(() => props.activeKey, async (key) => {
 <style scoped>
 .editor-tabs {
   display: flex; flex: none; min-width: 0; overflow-x: auto; overflow-y: hidden;
-  background: var(--panel-soft); border-bottom: 1px solid var(--border); scrollbar-width: thin;
+  min-height: 36px; gap: 2px; padding: 4px 6px 0;
+  background: var(--ide-chrome, var(--panel-soft));
+  box-shadow: inset 0 -1px var(--ide-divider, var(--border));
+  scrollbar-width: thin;
 }
 .editor-tab {
-  display: flex; align-items: center; flex: none; position: relative; min-height: 36px;
-  padding-right: 5px; border-right: 1px solid var(--border); color: var(--muted); background: var(--panel-soft);
+  display: flex; align-items: center; flex: none; position: relative; min-height: 32px;
+  padding-right: 4px; border: 1px solid transparent; border-radius: 5px 5px 0 0;
+  color: var(--muted);
 }
-.editor-tab.active { color: var(--text); background: var(--panel); }
-.editor-tab.active::before {
-  content: ''; position: absolute; inset: 0 0 auto; height: 2px; background: var(--accent);
+.editor-tab:hover { background: var(--hover); }
+.editor-tab.active {
+  color: var(--text); background: var(--panel);
+  border-color: var(--ide-divider, var(--border));
+  border-bottom-color: var(--panel);
+}
+.editor-tab.active::after {
+  content: ''; position: absolute; inset: auto 7px -1px; height: 2px;
+  background: var(--accent); pointer-events: none;
 }
 .tab-select, .tab-close { border: 0; border-radius: 0; box-shadow: none; background: transparent; color: inherit; }
 .tab-select {
-  display: flex; align-items: center; gap: 7px; min-width: 0; max-width: 300px; min-height: 36px;
-  padding: 6px 9px 6px 12px; font-size: var(--fs-sm); text-align: left;
+  display: flex; align-items: center; gap: 6px; min-width: 0; max-width: min(280px, 68vw); min-height: 30px;
+  padding: 3px 6px 3px 9px; font-size: var(--fs-xs); text-align: left;
 }
+.tab-select:hover:not(:disabled) { background: transparent; }
 .tab-label, .tab-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.tab-label { min-width: 0; }.tab-icon { color: var(--faint); flex: none; }.editor-tab.active .tab-icon { color: var(--accent); }
-.tab-path { max-width: 120px; font-size: var(--fs-2xs); color: var(--muted); }
-.dirty-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+.tab-label { min-width: 0; }
+.tab-icon { color: var(--muted); flex: none; }
+.editor-tab.active .tab-label { font-weight: var(--fw-semibold); }
+.editor-tab.active .tab-icon { color: var(--ide-selection-text, var(--accent)); }
+.tab-path { min-width: 0; max-width: 100px; font-size: var(--fs-2xs); color: var(--muted); }
+.dirty-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
 .conflict-mark { color: var(--warn); font-size: var(--fs-xs); font-weight: var(--fw-semibold); }
-.tab-close { flex: none; padding: 0; width: 24px; height: 24px; border-radius: var(--r-sm); font-size: var(--fs-lg); }
-.tab-select:hover, .tab-close:hover { background: var(--hover); }
+.tab-close { flex: none; padding: 0; width: 24px; min-height: 24px; height: 24px; border-radius: 4px; color: var(--muted); font-size: var(--fs-lg); }
+.tab-close:hover:not(:disabled) { color: var(--text); background: var(--ide-selection, var(--hover)); }
 .tab-select:focus-visible, .tab-close:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 </style>

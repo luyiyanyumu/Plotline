@@ -27,9 +27,9 @@ const server = createServer(async (request, response) => {
 })
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
 const origin = `http://127.0.0.1:${server.address().port}`
-const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const { chromium } = loaded.default || loaded
-const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 const user = { id: 'lazy-editor-fixture-user', username: 'offline-fixture', role: 'admin' }
 const project = { id: 'lazy-editor-fixture', name: '编辑器按需加载验收', root_path: 'E:/offline-fixture/lazy-editor', available: true, allow_direct_write: false, git: { is_repo: false } }
 const session = { id: 'lazy-editor-session', code_project_id: project.id, model: 'fixture-model', permission_mode: 'read-only', status: 'open', busy: false, web_enabled: false }
@@ -124,6 +124,7 @@ try {
       const suffix = pathname.slice(sessionPrefix.length)
       if (!suffix) return reply(session)
       if (suffix === '/events') return reply([])
+      if (suffix === '/models') return reply({ providers: [], current: { provider: 'offline', model: session.model } })
       if (suffix === '/checkpoints') return reply({ items: [], busy: false })
       if (suffix === '/approvals/pending' || suffix === '/questions/pending') return reply({})
     }
@@ -142,6 +143,8 @@ try {
   const started = Date.now()
   await page.goto(origin, { waitUntil: 'networkidle' })
   await page.getByRole('menubar', { name: 'IDE 菜单' }).waitFor()
+  assert.equal(await page.title(), 'Plotline')
+  assert.equal(await page.locator('.ide-brand .agent-logo__wordmark').textContent(), 'Plotline')
   timings.emptyWorkspaceReadyMs = Date.now() - started
   assert.deepEqual(editorResources(), [], 'An empty workbench must not request Monaco, its CSS or workers')
   assert.equal(calls.some(call => call.path.startsWith(`/api/v1/code/projects/${project.id}/`)), false)

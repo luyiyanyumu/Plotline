@@ -2,10 +2,10 @@
 
 参考 deepseek harness 的做法（`dsh-web-search-deepseek` + `dsh-tool-web`）：
 
-1. **不用"抓搜索结果页"**：走 DeepSeek 的 Anthropic 兼容 Messages 接口
+1. **原生检索**：走 DeepSeek 的 Anthropic 兼容 Messages 接口
    （默认 `https://api.deepseek.com/anthropic/v1/messages`）+ 原生服务端工具
    `web_search_20250305`。它直接返回结构化的 `web_search_tool_result` 块，
-   不是让我们去解析 HTML——**拿不到结果块就是错误**，不做"抓正文凑一段"的兜底。
+   只有这种结构化结果才视为原生检索成功。工具路由可切换到独立的公开检索后端。
 2. **两段式**：`web_search` 找候选（标题/URL/摘要），`web_fetch` 再取某一条的正文。
    摘要是 `text` 块 citations 里的 `cited_text`，按 URL 关联（首次出现者优先）。
 3. **端点是独立配置**：检索说的是 Anthropic 兼容协议，和聊天用的
@@ -29,7 +29,10 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from hashlib import sha256
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -45,6 +48,11 @@ DEFAULT_MAX_USES = 5
 DEFAULT_MAX_RESULTS = 8
 DEFAULT_MAX_TOKENS = 4096
 DEFAULT_TIMEOUT = 60.0
+UNSUPPORTED_TTL = 300.0
+NATIVE_UNSUPPORTED = "WEB_PROVIDER_UNSUPPORTED"
+
+# 检索配置全局共享。只保留最新的能力判断，配置或密钥变化后立即重新判断。
+_unsupported_native: tuple[tuple[str, str, str, bytes], float] | None = None
 
 
 class WebError(Exception):
@@ -79,6 +87,7 @@ class SearchResult:
     content: str = ""
     truncated: bool = False
     queries: list[str] = field(default_factory=list)
+    backends: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -138,12 +147,12 @@ def _official_deepseek(url: str, *, empty=False) -> bool:
         return False
 
 
-def _valid_endpoint(url: str) -> bool:
+def _valid_endpoint(url: str, *, allow_parameters: bool = False) -> bool:
     try:
         parsed = urlsplit(url)
         return (parsed.scheme in ("http", "https") and bool(parsed.hostname)
                 and parsed.port != 0 and not parsed.username and not parsed.password
-                and not parsed.query and not parsed.fragment)
+                and (allow_parameters or (not parsed.query and not parsed.fragment)))
     except (TypeError, ValueError):
         return False
 
@@ -197,8 +206,97 @@ def _configuration() -> tuple[dict[str, Any], str, dict[str, Any]]:
 
 
 def availability() -> dict[str, Any]:
-    """联网能力是否可用 + 为什么不可用（界面据此禁用开关并给出提示）。"""
-    return _configuration()[2]
+    """报告已配置的检索路径，不发起探测请求，也不返回密钥。"""
+    cfg, key, info = _configuration()
+    if info["available"] and not native_unsupported(cfg, key):
+        return {**info, "search_mode": "native_first", "search_backend": "deepseek"}
+    reason = (
+        "检索接口不支持原生联网"
+        if info["available"]
+        else "未配置可用的原生检索连接"
+    )
+    return {
+        **info,
+        "available": True,
+        "search_mode": "builtin",
+        "search_backend": "bing",
+        "reason": f"{reason}，将使用内置 Bing 搜索。搜索词会发送给 Bing，无需配置密钥。",
+        "reason_code": NATIVE_UNSUPPORTED if info["available"] else info["reason_code"],
+    }
+
+
+def _native_config_key(cfg: dict[str, Any], key: str) -> tuple[str, str, str, bytes]:
+    return cfg["base_url"].rstrip("/"), cfg["model"], cfg["api_version"], sha256(key.encode()).digest()
+
+
+def native_unsupported(cfg: dict[str, Any], key: str) -> bool:
+    return bool(
+        _unsupported_native
+        and _unsupported_native[0] == _native_config_key(cfg, key)
+        and monotonic() < _unsupported_native[1]
+    )
+
+
+def remember_native_unsupported(cfg: dict[str, Any], key: str) -> None:
+    global _unsupported_native
+    _unsupported_native = (_native_config_key(cfg, key), monotonic() + UNSUPPORTED_TTL)
+
+
+def clean_queries(queries: list[str]) -> list[str]:
+    clean = list(dict.fromkeys(q.strip() for q in queries if q.strip()))[:4]
+    if not clean:
+        raise WebError("没有有效的检索词", "WEB_BAD_REQUEST")
+    return clean
+
+
+async def collect_search(
+    queries: list[str], limit: int, lookup: Callable[[str], Awaitable[SearchResult]]
+) -> SearchResult:
+    merged: dict[str, Source] = {}
+    answer = ""
+    backends: dict[str, None] = {}
+    errors: list[tuple[str, WebError]] = []
+    for query in queries:
+        try:
+            part = await lookup(query)
+        except WebError as exc:
+            errors.append((query, exc))
+            continue
+        if not answer:
+            answer = part.content
+        for source in part.sources:
+            merged.setdefault(source.url, source)
+        backends.update(dict.fromkeys(part.backends))
+
+    if not merged and errors:
+        codes = {exc.code for _, exc in errors}
+        raise WebError("；".join(f"{q}: {exc}" for q, exc in errors),
+                       codes.pop() if len(codes) == 1 else "WEB_PROVIDER_ERROR")
+    return SearchResult(
+        sources=list(merged.values())[:limit],
+        content=answer,
+        truncated=len(merged) > limit,
+        queries=queries,
+        backends=tuple(backends),
+    )
+
+
+def _rejects_native_search(status: int, detail: str) -> bool:
+    message = detail.lower()
+    if status in (404, 405, 415, 501):
+        return not any(term in message for term in (
+            "api key", "authentication", "unauthorized", "insufficient balance", "rate limit",
+        ))
+    if status not in (400, 422):
+        return False
+    tool_mentioned = any(term in message for term in (
+        "web_search", "web search", "server tool", "server-side tool", "tool type",
+    ))
+    unsupported = any(term in message for term in (
+        "not supported", "unsupported", "unknown", "not available", "unrecognized",
+        "not allowed", "invalid tool", "not permitted",
+    ))
+    return tool_mentioned and unsupported
 
 
 class DeepSeekSearchProvider:
@@ -208,47 +306,19 @@ class DeepSeekSearchProvider:
         self._client = client
 
     async def search(self, queries: list[str], *, max_results: int = 0) -> SearchResult:
-        clean = [q.strip() for q in queries if str(q).strip()][:4]
-        if not clean:
-            raise WebError("没有有效的检索词", "WEB_BAD_REQUEST")
+        clean = clean_queries(queries)
         cfg, key, info = _configuration()
         if not info["available"]:
             raise WebError(info["reason"], info["reason_code"])
 
-        endpoint = f"{cfg['base_url'].rstrip('/')}/messages"
-        # 多条 query 一次请求：DSH 的做法是每条 query 一次调用再合并；
-        # 这里同样分开调用，原因是原生 web_search 只认"这一次对话要查什么"，
-        # 把多条塞进一句话会让服务端只搜到一部分（而且拿不到按 query 的归属）。
-        merged: list[Source] = []
-        seen: set[str] = set()
-        answer = ""
-        truncated = False
-        errors: list[str] = []
-        for query in clean:
-            try:
-                part = await self._search_one(endpoint, key, cfg, query)
-            except WebError as exc:
-                errors.append(f"{query}: {exc}")
-                continue
-            if part.content and not answer:
-                answer = part.content
-            for src in part.sources:
-                if src.url in seen:
-                    continue
-                seen.add(src.url)
-                merged.append(src)
+        return await collect_search(
+            clean, max_results or cfg["max_results"], lambda query: self.search_one(query, cfg, key),
+        )
 
-        if not merged and errors:
-            raise WebError("；".join(errors), "WEB_PROVIDER_ERROR")
-        limit = max_results or cfg["max_results"]
-        if len(merged) > limit:
-            merged = merged[:limit]
-            truncated = True
-        return SearchResult(sources=merged, content=answer, truncated=truncated, queries=clean)
-
-    async def _search_one(
-        self, endpoint: str, key: str, cfg: dict[str, Any], query: str
+    async def search_one(
+        self, query: str, cfg: dict[str, Any], key: str
     ) -> SearchResult:
+        endpoint = f"{cfg['base_url'].rstrip('/')}/messages"
         body = {
             "model": cfg["model"],
             "max_tokens": DEFAULT_MAX_TOKENS,
@@ -291,14 +361,18 @@ class DeepSeekSearchProvider:
             try:
                 payload = response.json()
                 err = payload.get("error")
-                detail = err if isinstance(err, str) else (err or {}).get("message", "") or payload.get("message", "")
+                detail = err if isinstance(err, str) else (err or {}).get("message", "")
+                detail = detail or payload.get("message") or payload.get("detail") or ""
             except Exception:  # noqa: BLE001
                 detail = response.text[:200]
+            detail = str(detail or "")
+            unsupported = _rejects_native_search(response.status_code, detail)
+            detail = detail.replace(key, "[redacted]")[:300]
             raise WebError(
                 f"检索接口返回 HTTP {response.status_code}"
                 + (f"：{detail}" if detail else "")
                 + f"（端点 {endpoint}，模型 {cfg['model']}）",
-                "WEB_PROVIDER_ERROR",
+                NATIVE_UNSUPPORTED if unsupported else "WEB_PROVIDER_ERROR",
             )
         try:
             return self._map(response.json())
@@ -309,13 +383,18 @@ class DeepSeekSearchProvider:
 
     @staticmethod
     def _map(payload: dict[str, Any]) -> SearchResult:
-        blocks = payload.get("content") or []
+        blocks = payload.get("content")
+        if not isinstance(blocks, list) or not all(isinstance(block, dict) for block in blocks):
+            raise WebError("检索接口返回了无法识别的消息格式。", "WEB_PROVIDER_ERROR")
         result_blocks = [b for b in blocks if b.get("type") == "web_search_tool_result"]
         if not result_blocks:
+            if payload.get("stop_reason") not in (None, "end_turn", "tool_use", "stop_sequence") or any(
+                block.get("type") == "server_tool_use" for block in blocks
+            ):
+                raise WebError("检索接口未完成原生检索。", "WEB_PROVIDER_ERROR")
             raise WebError(
-                "服务端没有返回 web_search_tool_result（可能这个模型/端点不支持原生联网工具）。"
-                "按 DSH 的取舍：不做「抓正文凑一段」的兜底，以免把模型自述当成检索结果。",
-                "WEB_PROVIDER_ERROR",
+                "服务端没有返回 web_search_tool_result（可能这个模型或端点不支持原生联网工具）。",
+                NATIVE_UNSUPPORTED,
             )
         # 摘要来自 text 块的 citations：按 url 取首次出现的 cited_text
         snippets: dict[str, str] = {}
@@ -334,7 +413,17 @@ class DeepSeekSearchProvider:
         sources: list[Source] = []
         seen: set[str] = set()
         for block in result_blocks:
-            for item in block.get("content") or []:
+            items = block.get("content")
+            if isinstance(items, dict):
+                code = str(items.get("error_code") or "unknown")
+                code = code if len(code) <= 60 and code.replace("_", "").isalnum() else "unknown"
+                raise WebError(
+                    f"原生检索工具返回错误（{code}）。",
+                    NATIVE_UNSUPPORTED if code in {"unsupported", "not_supported"} else "WEB_PROVIDER_ERROR",
+                )
+            if not isinstance(items, list):
+                raise WebError("检索接口返回了无法识别的结果格式。", "WEB_PROVIDER_ERROR")
+            for item in items:
                 url = str(item.get("url") or "")
                 if item.get("type") != "web_search_result" or not url or url in seen:
                     continue
@@ -347,4 +436,4 @@ class DeepSeekSearchProvider:
                         published_at=str(item.get("page_age") or ""),
                     )
                 )
-        return SearchResult(sources=sources, content=answer)
+        return SearchResult(sources=sources, content=answer, backends=("deepseek",))

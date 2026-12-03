@@ -195,6 +195,9 @@ print('Bundled application source origins, backend and office imports passed')
 # Pick up application changes made while the dependency wheels were assembling.
 & $hostNode $copyScript $workspace $output $includeGit.ToString().ToLowerInvariant()
 if ($LASTEXITCODE -ne 0) { throw 'Final application whitelist synchronization failed.' }
+# Generate the same relocatable, source-validated bytecode used by the Rust desktop build.
+& (Join-Path $pythonPayload 'python.exe') -I -S -B -m compileall -q --invalidation-mode checked-hash -s $output (Join-Path $output 'code_agent') $sitePackages
+if ($LASTEXITCODE -ne 0) { throw 'Bundled Python bytecode compilation failed.' }
 # This runs after copy-assets rewrites desktop-runtime.json. Resume reuses the
 # group fragments already staged, while a fresh payload prepares pinned tools.
 & (Join-Path $PSScriptRoot 'prepare-windows-languages.ps1') -PayloadDirectory $output -CacheDirectory (Join-Path $cache 'languages') -PythonExecutable $hostPython -NodeExecutable $hostNode -RubyBuildTools $RubyBuildTools -Resume:$Resume -DownloadMissing $DownloadMissing

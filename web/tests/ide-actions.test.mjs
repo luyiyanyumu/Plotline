@@ -14,6 +14,14 @@ test('built-in languages retain real capabilities without advertising unsupporte
   assert.equal(ideActionState(action('symbols'), { language: 'python', capabilities: { workspaceSymbolProvider: true } }).disabled, false)
   assert.equal(ideActionState(action('implementation'), { language: 'javascript' }).disabled, true)
 })
+
+test('offline syntax languages expose Ctrl+Q without claiming unavailable language-server features', () => {
+  for (const language of ['python', 'go', 'rust', 'c', 'cpp', 'csharp', 'php', 'ruby', 'kotlin', 'swift', 'dart', 'lua', 'shell', 'powershell', 'sql']) {
+    assert.equal(ideActionState(action('documentation'), { language, readonly: true }).disabled, false, language)
+    assert.equal(ideActionState(action('definition'), { language }).disabled, true, language)
+  }
+  assert.equal(ideActionState(action('documentation'), { language: 'plaintext' }).disabled, true)
+})
 test('editor shortcuts leave Ctrl+P and Ctrl+B for the workspace', () => {
   const monaco = { KeyMod: { CtrlCmd: 2048, Alt: 512, Shift: 1024 }, KeyCode: { KeyB: 32, KeyP: 46, KeyQ: 48, F12: 70, Space: 10 } }
   assert.equal(ideKeybinding(action('definition'), monaco), 70)

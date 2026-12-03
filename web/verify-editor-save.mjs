@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 // Real Chrome/Vue/Monaco; every API HTTP/WS request is intercepted before navigation.
 // No actual project files, indexing, terminal processes, prompts or model requests.
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const playwright = pw.default || pw
 const base = process.argv[2] || 'http://127.0.0.1:5175', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || fileURLToPath(new URL('../.tmp/editor-save-ui', import.meta.url)))
@@ -51,7 +51,7 @@ function completeRefresh() {
   indexSeq += 1
   indexGate.resolve()
 }
-const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 const watchdog = setTimeout(() => {
   failure ||= `Fixture exceeded 90 seconds during ${stage}`
   console.error(failure)

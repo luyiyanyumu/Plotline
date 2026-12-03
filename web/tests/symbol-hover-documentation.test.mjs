@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { describeSymbolHover, chineseDocumentationProjection } from '../src/lib/symbolHoverDocumentation.js'
+import { compactSymbolHover } from '../src/lib/compactSymbolHover.js'
+import { buildFullSymbolDocumentation } from '../src/lib/fullSymbolDocumentation.js'
 
 function model(language, name = 'read') {
   return { getLanguageId: () => language, getValue: () => name,
@@ -120,6 +122,32 @@ test('Chinese projection retains code examples and mixed technical Chinese while
   assert.equal(JSON.stringify(contents), before)
 })
 
+test('realistic package import receipts keep translated introductions, complete details, and exact originals', () => {
+  const introduction = '转换收到的请求。', detail = '此对象可以重复使用。'
+  for (const [language, prefix, quote] of [
+    ['python', '```python\nclass Converter()\n```\n---\n', ''],
+    ['typescript', '\n```typescript\n(alias) class Converter\nimport Converter\n```\n', '> '],
+    ['javascript', '\n```typescript\n(alias) class Converter\nimport Converter\n```\n', '> '],
+  ]) {
+    const contents = { kind: 'markdown', value: `${prefix}${quote}${introduction}\r\n\r\n${detail}` }
+    const original = { kind: 'markdown', value: `${prefix}${quote}Converts the incoming request.\r\n\r\nThe object can be reused.` }
+    const serverResult = { contents, _code_agent_original: { contents: original },
+      documentation_translation: { language: 'zh-CN', source: 'configured-model', status: 'ready' } }
+    const document = describeSymbolHover({ model: model(language, 'Converter'), position: { lineNumber: 1, column: 2 }, serverResult })
+    assert.equal(document.symbol.purpose, introduction, language)
+    assert.ok(compactSymbolHover(document).contents[0].value.includes(introduction), language)
+    const full = buildFullSymbolDocumentation(document)
+    assert.ok(full.sections.some(section => section.value.includes(detail)), language)
+    assert.equal(full.originalAvailable, true)
+    assert.deepEqual(buildFullSymbolDocumentation(document, { original: true }).sections.map(section => section.value), [original.value])
+  }
+
+  const example = '> ```typescript\n> const unsafe = "示例仅供参考。"\n> ```'
+  const document = describeSymbolHover({ model: model('typescript', 'Converter'), position: { lineNumber: 1, column: 2 },
+    serverResult: { contents: example } })
+  assert.equal(document.symbol.purpose, undefined, 'quoted code is still code')
+})
+
 test('unavailable translated prose never fabricates Chinese purpose or successful translation status', () => {
   const hover = describeSymbolHover({ model: model('python'), position: { lineNumber: 1, column: 2 },
     serverResult: { contents: [{ language: 'python', value: 'def read() -> str' }, 'Returns a readable value.'] } })
@@ -128,6 +156,45 @@ test('unavailable translated prose never fabricates Chinese purpose or successfu
   assert.equal(hover.documentation_translation, undefined)
   assert.ok(hover.sections.some(section => section.value.includes('尚未翻译')))
   assert.ok(hover.originalSections.some(section => section.value === 'Returns a readable value.'))
+})
+
+test('local API help appears in hover and full documentation, with a separate language server translation state', () => {
+  const position = { lineNumber: 1, column: 2 }
+  const signature = 'class ArgumentParser(\n    prog: str | None = None,\n    usage: str | None = None\n)'
+  const declaration = '```python\n' + signature + '\n```\n---\n'
+  const original = { kind: 'markdown', value: declaration + 'Object for parsing command line strings into Python objects.' }
+  const hoverInput = { model: model('python', 'ArgumentParser'), position }
+  const raw = buildFullSymbolDocumentation(describeSymbolHover({ ...hoverInput, serverResult: { contents: original } }))
+  assert.equal(raw.translationState.status, 'untranslated')
+  assert.equal(raw.translationNotice, '语言服务文档尚未翻译。')
+
+  const pending = { language: 'zh-CN', source: 'configured-model', status: 'pending', progressive: true, translated_parts: 0, total_parts: 1 }
+  const hover = describeSymbolHover({ ...hoverInput,
+    serverResult: { contents: original, documentation_translation: pending } })
+  assert.match(hover.symbol.purpose, /命令行/)
+  assert.equal(hover.symbol.purposeSource, '本地 API 摘要')
+  assert.equal(hover.signature.value, signature)
+  assert.deepEqual(hover.documentation_translation, pending)
+  assert.match(compactSymbolHover(hover).contents[0].value, /\*\*作用\*\*[^\n]*命令行/)
+  const full = buildFullSymbolDocumentation(hover)
+  assert.equal(full.purpose, hover.symbol.purpose)
+  assert.equal(full.translationState.status, 'pending')
+  assert.deepEqual(full.translationState.progress, { translated: 0, total: 1 })
+  assert.ok(full.provenance.some(entry => entry.label === '作用依据' && entry.value.includes('本地 API 摘要')))
+  const url = 'https://docs.python.org/3.13/library/argparse.html#argparse.ArgumentParser'
+  assert.ok(full.links.some(link => link.href === url && link.label === '官方 API 文档'))
+  assert.deepEqual(buildFullSymbolDocumentation(hover, { original: true }).sections.map(section => section.value), [original.value])
+
+  const translated = { kind: 'markdown', value: declaration + '将命令行字符串解析成 Python 对象。\n\n可以定义需要的参数。' }
+  const ready = { language: 'zh-CN', source: 'configured-model', status: 'ready' }
+  const updated = describeSymbolHover({ ...hoverInput,
+    serverResult: { contents: translated, documentation_translation: ready, _code_agent_original: { contents: original } } })
+  assert.equal(updated.symbol.purpose, '将命令行字符串解析成 Python 对象。')
+  assert.deepEqual(updated.originalSections, [original])
+  const localized = buildFullSymbolDocumentation(updated)
+  assert.equal(localized.translationState.status, 'ready')
+  assert.ok(localized.sections.some(section => section.value.includes('可以定义需要的参数。')))
+  assert.ok(localized.links.some(link => link.href === url))
 })
 
 test('explicit server labels provide categories when semantic tokens are unavailable', () => {
@@ -186,4 +253,101 @@ test('prose, later examples, incomplete signatures and ambiguous annotations do 
     assert.equal(hover.symbol.returnType, undefined, contents.value)
     assert.doesNotMatch(hover.sections[0].value, /返回类型/)
   }
+})
+
+test('explicit leading declarations expose variable and parameter types across languages', () => {
+  for (const [language, signature, type, category = '变量'] of [
+    ['python', '(variable) read: list[str]', 'list[str]'],
+    ['python', '(parameter) read: str | None', 'str | None', '参数'],
+    ['typescript', '(const) read: Promise<string>', 'Promise<string>'],
+    ['javascript', '(property) read: number', 'number', '属性'],
+    ['rust', "let read: &'a str", "&'a str"], ['go', 'var read []string', '[]string'],
+    ['c', 'const char *read', 'const char *'], ['cpp', 'std::vector<int> read', 'std::vector<int>'],
+    ['csharp', 'public readonly string read', 'string'], ['php', 'string $read', 'string'],
+    ['kotlin', 'val read: String', 'String'], ['swift', 'var read: String?', 'String?'],
+  ]) {
+    const contents = { language, value: signature }
+    const document = describeSymbolHover({ model: model(language), position: { lineNumber: 1, column: 2 }, serverResult: { contents } })
+    assert.equal(document.symbol.type, type, signature)
+    assert.equal(document.symbol.category, category, signature)
+    assert.equal(document.symbol.purpose, undefined)
+    assert.equal(document.signature.value, signature)
+    assert.deepEqual(document.sections.at(-1), { ...contents, kind: 'code' })
+  }
+})
+
+test('parameter facts and returns come from the same complete leading function declaration', () => {
+  for (const [language, signature, returnType, parameters] of [
+    ['python', 'def read(value: str, limit: int = 3) -> tuple[str, int]:', 'tuple[str, int]', [{ name: 'value', type: 'str' }, { name: 'limit', type: 'int' }]],
+    ['typescript', 'function read(value: string, callback: (value: string) => number): Promise<string>', 'Promise<string>', [{ name: 'value', type: 'string' }, { name: 'callback', type: '(value: string) => number' }]],
+    ['javascript', 'function read(value, ...rest)', undefined, [{ name: 'value' }, { name: '...rest' }]],
+    ['go', 'func read(value string, limit int) (string, error)', '(string, error)', [{ name: 'value', type: 'string' }, { name: 'limit', type: 'int' }]],
+    ['rust', 'pub fn read(value: &str, limit: usize) -> Result<String, Error>', 'Result<String, Error>', [{ name: 'value', type: '&str' }, { name: 'limit', type: 'usize' }]],
+    ['c', 'const char *read(const char *value, int limit)', 'const char *', [{ name: 'value', type: 'const char *' }, { name: 'limit', type: 'int' }]],
+    ['cpp', 'std::string read(const std::string &value, int limit)', 'std::string', [{ name: 'value', type: 'const std::string &' }, { name: 'limit', type: 'int' }]],
+    ['csharp', 'public string Read(string value, int limit)', 'string', [{ name: 'value', type: 'string' }, { name: 'limit', type: 'int' }]],
+    ['php', 'function read(string $value, int $limit): string', 'string', [{ name: '$value', type: 'string' }, { name: '$limit', type: 'int' }]],
+    ['kotlin', 'fun read(value: String, limit: Int): String', 'String', [{ name: 'value', type: 'String' }, { name: 'limit', type: 'Int' }]],
+    ['swift', 'func read(_ value: String, limit: Int) -> String', 'String', [{ name: 'value', type: 'String' }, { name: 'limit', type: 'Int' }]],
+    ['lua', 'function read(value, limit)', undefined, [{ name: 'value' }, { name: 'limit' }]],
+  ]) {
+    const document = describeSymbolHover({ model: model(language), position: { lineNumber: 1, column: 2 }, serverResult: { contents: { language, value: signature } } })
+    assert.equal(document.symbol.category, '函数', signature)
+    assert.equal(document.symbol.returnType, returnType, signature)
+    assert.deepEqual(document.symbol.parameters, parameters, signature)
+    assert.equal(document.symbol.purpose, undefined)
+  }
+})
+
+test('semantic-only symbols retain verified classifications without inventing type, documentation or translations', () => {
+  for (const contents of [undefined, null, [], '']) {
+    const result = describeSymbolHover({ model: model('rust'), position: { lineNumber: 1, column: 2 },
+      serverResult: { contents }, semanticToken: { type: 'variable', modifiers: ['readonly'] } })
+    assert.equal(result.symbol.name, 'read')
+    assert.equal(result.symbol.category, '只读变量')
+    assert.equal(result.symbol.type, undefined)
+    assert.equal(result.symbol.purpose, undefined)
+    assert.equal(result.documentation_translation, undefined)
+    assert.equal(result.source, '语言服务语义信息')
+  }
+  assert.equal(describeSymbolHover({ model: model('rust'), position: { lineNumber: 1, column: 2 }, semanticToken: { type: 'vendor-binding' } }), null)
+  const staleWord = { ...model('rust'), getValue: () => 'other' }
+  assert.equal(describeSymbolHover({ model: staleWord, position: { lineNumber: 1, column: 2 }, semanticToken: { type: 'function' } }), null)
+})
+
+test('natural-language paragraphs and later code examples cannot masquerade as newly supported signatures', () => {
+  for (const language of ['c', 'cpp', 'csharp', 'php', 'kotlin', 'swift']) {
+    const response = { contents: { kind: 'markdown', value: 'Reads result\n\n```' + language + '\nint read()\n```' } }
+    const document = describeSymbolHover({ model: model(language), position: { lineNumber: 1, column: 2 }, serverResult: response })
+    assert.equal(document.symbol.type, undefined)
+    assert.equal(document.symbol.returnType, undefined)
+    assert.equal(document.symbol.category, undefined)
+    assert.equal(document.symbol.parameters, undefined)
+    assert.equal(document.signature, undefined)
+    assert.equal(document.symbol.purpose, undefined)
+    assert.ok(document.originalSections.some(section => section.value.includes('Reads result')))
+  }
+  for (const [language, signature] of [['c', 'int read(int)'], ['go', 'func read(string) string'], ['csharp', 'int Read(int)'], ['rust', 'fn read(value)']]) {
+    const document = describeSymbolHover({ model: model(language), position: { lineNumber: 1, column: 2 }, serverResult: { contents: { language, value: signature } } })
+    assert.equal(document.symbol.parameters, undefined, 'a type-only or incomplete parameter cannot become a parameter name: ' + signature)
+  }
+})
+
+test('qualified C# declarations identify type members as methods while preserving their explicit types', () => {
+  const document = describeSymbolHover({ model: model('csharp', 'InspectSession'), position: { lineNumber: 1, column: 2 },
+    serverResult: { contents: { language: 'csharp', value: 'public Task<string> SessionService.InspectSession(string userId, int limit)' } } })
+  assert.equal(document.symbol.category, '方法')
+  assert.equal(document.symbol.returnType, 'Task<string>')
+  assert.deepEqual(document.symbol.parameters, [{ name: 'userId', type: 'string' }, { name: 'limit', type: 'int' }])
+})
+
+test('real Pyright uppercase bindings use constant labels and retain dictionary unknown types', () => {
+  const receipt = { kind: 'markdown', value: '```python\n(constant) SCHEDULES: dict[str, Unknown]\n```' }
+  const result = describeSymbolHover({ model: model('python', 'SCHEDULES'), position: { lineNumber: 1, column: 2 },
+    serverResult: { contents: receipt } })
+  assert.equal(result.symbol.category, '变量')
+  assert.equal(result.symbol.type, 'dict[str, Unknown]')
+  assert.equal(result.signature.value, '(constant) SCHEDULES: dict[str, Unknown]')
+  assert.equal(result.symbol.purpose, undefined)
+  assert.deepEqual(result.sections.at(-1), receipt)
 })

@@ -6,9 +6,9 @@ defineProps({
 </script>
 
 <template>
-  <span class="agent-logo" role="img" aria-label="Code-agent 编码智能体" title="Code-agent · 编码智能体">
+  <span class="agent-logo" role="img" aria-label="Plotline" title="Plotline">
     <img class="agent-logo__mark" src="/brand/code-agent-mark.svg" alt="" :width="size" :height="size" draggable="false" />
-    <span v-if="wordmark" class="agent-logo__wordmark" aria-hidden="true">Code-agent</span>
+    <span v-if="wordmark" class="agent-logo__wordmark" aria-hidden="true">Plotline</span>
   </span>
 </template>
 

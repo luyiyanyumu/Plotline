@@ -3,14 +3,19 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from code_agent.codeintel.documentation_prewarm import (
     DocumentationPrewarmer, apply_changes, candidate_positions, dependency_fingerprint,
 )
+from code_agent.codeintel.documentation_translation import DocumentationTranslator
+from code_agent.codeintel.documentation_translation_store import DocumentationTranslationStore
+from code_agent.codeintel.documentation_workspace import source_digest
 
 
 HOVER = {"contents": {"kind": "markdown", "value": "Returns the current value."}}
@@ -74,6 +79,8 @@ class FakeManager:
             await self.request_gate.wait()
         if isinstance(self.response, Exception):
             raise self.response
+        if callable(self.response):
+            return self.response(params["position"])
         return copy.deepcopy(self.response)
 
     def _publish(self, session, message):
@@ -189,15 +196,30 @@ def test_completed_sqlite_checkpoint_survives_instances_but_changed_source_is_re
         session = FakeSession(tmp_path, uri, text, lang="python")
         second = DocumentationPrewarmer(manager, path, debounce=0)
         try:
+            unopened = FakeSession(tmp_path, uri, text, lang="python")
+            unopened.documents.clear()
+            unopened.document_texts.clear()
+            assert second.file_is_ready(unopened, uri, source_digest(text))
+            assert not second.file_is_ready(unopened, uri, source_digest("other"))
+            unopened.command = "different-server"
+            assert not second.file_is_ready(unopened, uri, source_digest(text))
+            assert second.lookup(session, uri, {"line": 0, "character": 2}) == HOVER
             second.schedule(session, uri, text)
             assert second.status()["ready"] == 1 and not manager.requests
+            assert not manager.documentation_translator.calls
             changed = "read(other)"
             session.documents[uri] = 2
             session.document_texts[uri] = changed
+            assert second.lookup(session, uri, {"line": 0, "character": 2}) is None
             second.schedule(session, uri, changed)
             await asyncio.wait_for(second.task, 2)
             assert len(manager.requests) == 2
-            assert second.db.execute("SELECT COUNT(*) FROM lsp_documentation_warmup WHERE completed=1").fetchone()[0] == 2
+            assert second.db.execute("SELECT COUNT(*) FROM lsp_documentation_warmup_v2 WHERE completed=1").fetchone()[0] == 1
+            session.documents[uri] = 3
+            session.document_texts[uri] = text
+            second.schedule(session, uri, text)
+            await asyncio.wait_for(second.task, 2)
+            assert len(manager.requests) == 4  # Undo reharvests the replaced receipt version.
         finally:
             await close(second)
     asyncio.run(flow())
@@ -226,6 +248,154 @@ def test_partial_sqlite_checkpoint_resumes_at_first_unprocessed_position(tmp_pat
     asyncio.run(flow())
 
 
+def test_long_hover_raw_and_translated_fragments_survive_reopen(tmp_path):
+    async def flow():
+        path = tmp_path / "warmup.sqlite3"
+        uri, text = (tmp_path / "a.py").as_uri(), "value"
+        point = {"line": 0, "character": 0}
+        source = "\n\n".join(f"Returns the current value number {number}." for number in range(141))
+        result = {"contents": {"kind": "markdown", "value": source}}
+        provider_calls = []
+
+        async def chat(messages, tools):
+            texts = json.loads(messages[-1]["content"])["texts"]
+            provider_calls.append(texts)
+            output = [line.replace("Returns the current value number", "返回当前编号的值") for line in texts]
+            return SimpleNamespace(text=json.dumps({"translations": output}, ensure_ascii=False), tool_calls=[])
+
+        provider = SimpleNamespace(name="fixture", model="fixture", base_url="offline", chat=chat)
+        first_translator = DocumentationTranslator(lambda: provider, store=DocumentationTranslationStore(path))
+        first = DocumentationPrewarmer(FakeManager(translator=first_translator, response=result), path, debounce=0)
+        try:
+            first.schedule(FakeSession(tmp_path, uri, text), uri, text)
+            await asyncio.wait_for(first.task, 2)
+            assert first.status()["ready"] == 1 and len(provider_calls) > 1
+        finally:
+            await close(first)
+            await first_translator.close()
+            first_translator.store.close()
+
+        second_translator = DocumentationTranslator(lambda: None, store=DocumentationTranslationStore(path))
+        manager = FakeManager(translator=second_translator)
+        second = DocumentationPrewarmer(manager, path, debounce=0)
+        try:
+            session = FakeSession(tmp_path, uri, text)
+            raw = second.lookup(session, uri, point)
+            assert raw == result
+            translated = await second_translator.project_hover(raw)
+            assert translated["documentation_translation"]["status"] == "ready"
+            assert "返回当前编号的值 140" in translated["contents"]["value"]
+            assert not manager.requests and second_translator.stats()["model_calls"] == 0
+        finally:
+            await close(second)
+            await second_translator.close()
+            second_translator.store.close()
+    asyncio.run(flow())
+
+
+def test_cache_lookup_matches_utf16_occurrence_and_normalizes_crlf(tmp_path):
+    async def flow():
+        path = tmp_path / "warmup.sqlite3"
+        uri = (tmp_path / "a.py").as_uri()
+        text = "😀 same\r\nsame\r\n"
+        manager = FakeManager(response=lambda point: {"contents": {"kind": "markdown", "value": f"声明在第 {point['line']} 行"}})
+        first = DocumentationPrewarmer(manager, path, debounce=0)
+        try:
+            first.schedule(FakeSession(tmp_path, uri, text), uri, text)
+            await asyncio.wait_for(first.task, 2)
+        finally:
+            await close(first)
+
+        manager = FakeManager()
+        second = DocumentationPrewarmer(manager, path, debounce=0)
+        try:
+            session = FakeSession(tmp_path, uri, text.replace("\r\n", "\n"))
+            second.schedule(session, uri, session.document_texts[uri])
+            assert not manager.requests and second.status()["ready"] == 1
+            assert second.lookup(session, uri, {"line": 0, "character": 5})["contents"]["value"] == "声明在第 0 行"
+            assert second.lookup(session, uri, {"line": 1, "character": 2})["contents"]["value"] == "声明在第 1 行"
+            assert second.lookup(session, uri, {"line": 0, "character": 1}) is None  # Half of the emoji's surrogate pair.
+            assert second.lookup(session, uri, {"line": 1, "character": 4}) is None  # Beyond the token.
+        finally:
+            await close(second)
+    asyncio.run(flow())
+
+
+def test_foreground_revision_guard_preserves_saved_cache_while_editing(tmp_path):
+    async def flow():
+        uri, text = (tmp_path / "a.py").as_uri(), "value"
+        point = {"line": 0, "character": 0}
+        manager = FakeManager()
+        eligible, revision = True, "saved"
+        manager.documentation_cacheable = lambda *_: eligible
+        manager.documentation_revision = lambda _: revision
+        session = FakeSession(tmp_path, uri, text)
+        warmer = DocumentationPrewarmer(manager, debounce=0)
+        try:
+            first = warmer.snapshot(session, uri)
+            assert warmer.remember(session, uri, point, HOVER, snapshot=first)
+            eligible = False
+            session.documents[uri] = 2
+            session.document_texts[uri] = "draft"
+            warmer.schedule(session, uri, "draft")
+            assert warmer.task is None and warmer.lookup(session, uri, point) is None
+            assert not warmer.remember(session, uri, point, HOVER)
+            eligible = True
+            session.documents[uri] = 3
+            session.document_texts[uri] = text
+            assert warmer.lookup(session, uri, point) == HOVER
+            first = warmer.snapshot(session, uri)
+            revision = "changed elsewhere"
+            assert warmer.lookup(session, uri, point) is None
+            assert not warmer.remember(session, uri, point, HOVER, snapshot=first)
+        finally:
+            await close(warmer)
+    asyncio.run(flow())
+
+
+def test_temporary_dirty_guard_does_not_leave_the_saved_scan_cancelled(tmp_path):
+    async def flow():
+        uri, text = (tmp_path / "a.py").as_uri(), "value"
+        manager = FakeManager(pause_after=0)
+        eligible = True
+        manager.documentation_cacheable = lambda *_: eligible
+        session = FakeSession(tmp_path, uri, text)
+        warmer = DocumentationPrewarmer(manager, debounce=0)
+        try:
+            warmer.schedule(session, uri, text)
+            await asyncio.wait_for(manager.request_started.wait(), 1)
+            eligible = False
+            manager.request_gate.set()
+            await asyncio.wait_for(warmer.task, 2)
+            assert not manager.notifications and not manager.documentation_translator.calls
+            eligible = True
+            warmer.schedule(session, uri, text)
+            await asyncio.wait_for(warmer.task, 2)
+            assert warmer.status()["ready"] == 1 and len(manager.requests) == 2
+        finally:
+            await close(warmer)
+    asyncio.run(flow())
+
+
+def test_secret_or_outside_file_never_enters_the_documentation_cache(tmp_path):
+    async def flow():
+        root = tmp_path / "project"
+        root.mkdir()
+        manager = FakeManager()
+        warmer = DocumentationPrewarmer(manager, debounce=0)
+        try:
+            for path in (root / ".env", tmp_path / "other.py"):
+                uri, text = path.as_uri(), "PRIVATE = 1"
+                session = FakeSession(root, uri, text)
+                warmer.schedule(session, uri, text)
+                assert warmer.snapshot(session, uri) is None
+                assert not warmer.remember(session, uri, {"line": 0, "character": 0}, HOVER)
+            assert warmer.task is None and not manager.requests
+        finally:
+            await close(warmer)
+    asyncio.run(flow())
+
+
 @pytest.mark.parametrize("failure", ["translation", "request"])
 def test_failed_prose_is_not_permanently_marked_complete_and_next_instance_retries(tmp_path, failure):
     async def flow():
@@ -235,7 +405,7 @@ def test_failed_prose_is_not_permanently_marked_complete_and_next_instance_retri
         first = DocumentationPrewarmer(manager, path, debounce=0)
         first.schedule(FakeSession(tmp_path, uri, text), uri, text)
         await until(lambda: any(item["params"]["status"] == "partial" for item in manager.notifications))
-        row = first.db.execute("SELECT cursor, completed FROM lsp_documentation_warmup").fetchone()
+        row = first.db.execute("SELECT cursor, completed FROM lsp_documentation_warmup_v2").fetchone()
         assert tuple(row) == (0, 0)
         await close(first)
 
@@ -244,20 +414,23 @@ def test_failed_prose_is_not_permanently_marked_complete_and_next_instance_retri
         try:
             second.schedule(FakeSession(tmp_path, uri, text), uri, text)
             await asyncio.wait_for(second.task, 2)
-            assert len(recovered_manager.requests) == 1 and second.status()["ready"] == 1
+            assert len(recovered_manager.requests) == int(failure == "request")
+            assert second.status()["ready"] == 1 and len(recovered_manager.documentation_translator.calls) == 1
         finally:
             await close(second)
     asyncio.run(flow())
 
 
 @pytest.mark.parametrize("stage", ["request", "translation"])
-@pytest.mark.parametrize("invalidate", ["cancel", "version", "close-document", "dead-session", "generation", "changed-text"])
+@pytest.mark.parametrize("invalidate", ["cancel", "version", "close-document", "dead-session", "generation", "changed-text", "workspace"])
 def test_invalidated_background_work_never_notifies_or_completes_late(tmp_path, stage, invalidate):
     async def flow():
         uri, text = (tmp_path / "a.py").as_uri(), "value"
         gate = asyncio.Event()
         translator = FakeTranslator(gate=gate if stage == "translation" else None)
         manager = FakeManager(translator=translator, pause_after=0 if stage == "request" else None)
+        revision = "original"
+        manager.documentation_revision = lambda _: revision
         session = FakeSession(tmp_path, uri, text)
         warmer = DocumentationPrewarmer(manager, debounce=0)
         try:
@@ -276,11 +449,14 @@ def test_invalidated_background_work_never_notifies_or_completes_late(tmp_path, 
                 manager._generation += 1
             elif invalidate == "changed-text":
                 session.document_texts[uri] = "other"
+            elif invalidate == "workspace":
+                revision = "changed elsewhere"
             manager.request_gate.set()
             gate.set()
             await asyncio.wait_for(warmer.task, 2)
             assert not manager.notifications
-            assert warmer.db.execute("SELECT COUNT(*) FROM lsp_documentation_warmup WHERE completed=1").fetchone()[0] == 0
+            assert warmer.db.execute("SELECT COUNT(*) FROM lsp_documentation_warmup_v2 WHERE completed=1").fetchone()[0] == 0
+            assert warmer.db.execute("SELECT COUNT(*) FROM lsp_hover_positions").fetchone()[0] == int(stage == "translation")
         finally:
             await close(warmer)
     asyncio.run(flow())
@@ -336,6 +512,16 @@ def test_dependency_fingerprint_tracks_lockfiles_nested_manifests_and_new_projec
     (tmp_path / "Example.csproj").write_text("<Project />", encoding="utf-8")
     assert dependency_fingerprint(tmp_path) != third
 
+    nested = Path("travel-reimbursement/backend/pom.xml")
+    (tmp_path / nested).parent.mkdir(parents=True)
+    (tmp_path / nested).write_text("<version>1</version>", encoding="utf-8")
+    fourth = dependency_fingerprint(tmp_path, paths=[nested])
+    assert fourth != dependency_fingerprint(tmp_path)
+    preferences = (tmp_path / nested).parent / ".settings" / "org.eclipse.jdt.core.prefs"
+    preferences.parent.mkdir()
+    preferences.write_text("org.eclipse.jdt.core.compiler.source=21", encoding="utf-8")
+    assert dependency_fingerprint(tmp_path, paths=[nested]) != fourth
+
 
 def test_dependency_changes_in_a_new_server_session_invalidate_completed_checkpoint(tmp_path):
     async def flow():
@@ -350,7 +536,7 @@ def test_dependency_changes_in_a_new_server_session_invalidate_completed_checkpo
             warmer.schedule(FakeSession(tmp_path, uri, text), uri, text)
             await asyncio.wait_for(warmer.task, 2)
             assert len(manager.requests) == 2
-            assert warmer.db.execute("SELECT COUNT(*) FROM lsp_documentation_warmup WHERE completed=1").fetchone()[0] == 2
+            assert warmer.db.execute("SELECT COUNT(*) FROM lsp_documentation_warmup_v2 WHERE completed=1").fetchone()[0] == 1
         finally:
             await close(warmer)
     asyncio.run(flow())
@@ -375,8 +561,7 @@ def test_dependency_changes_in_the_live_session_invalidate_completed_checkpoint(
     asyncio.run(flow())
 
 
-@pytest.mark.parametrize("resume", ["same-session-force", "new-instance"])
-def test_empty_indexing_reply_is_not_a_permanent_no_documentation_checkpoint(tmp_path, resume):
+def test_empty_reply_completes_scan_without_persisting_a_negative_hover(tmp_path):
     async def flow():
         path, uri, text = tmp_path / "warmup.sqlite3", (tmp_path / "a.py").as_uri(), "value"
         manager = FakeManager(response=None)
@@ -385,20 +570,18 @@ def test_empty_indexing_reply_is_not_a_permanent_no_documentation_checkpoint(tmp
         try:
             warmer.schedule(session, uri, text)
             await asyncio.wait_for(warmer.task, 2)
-            assert tuple(warmer.db.execute("SELECT cursor, completed FROM lsp_documentation_warmup").fetchone()) == (0, 0)
+            assert tuple(warmer.db.execute("SELECT cursor, completed FROM lsp_documentation_warmup_v2").fetchone()) == (1, 1)
             assert not manager.documentation_translator.calls
-            if resume == "new-instance":
-                await close(warmer)
-                manager = FakeManager()
-                session = FakeSession(tmp_path, uri, text)
-                warmer = DocumentationPrewarmer(manager, path, debounce=0)
-            else:
-                manager.response = HOVER
-            previous = len(manager.requests)
+            await close(warmer)
+            manager = FakeManager()
+            session = FakeSession(tmp_path, uri, text)
+            warmer = DocumentationPrewarmer(manager, path, debounce=0)
             warmer.schedule(session, uri, text, force=True)
-            await asyncio.wait_for(warmer.task, 2)
-            assert len(manager.requests) == previous + 1
-            assert tuple(warmer.db.execute("SELECT cursor, completed FROM lsp_documentation_warmup").fetchone()) == (1, 1)
+            assert not manager.requests and warmer.status()["ready"] == 1
+            point = {"line": 0, "character": 0}
+            assert warmer.lookup(session, uri, point) is None
+            assert warmer.remember(session, uri, point, HOVER)
+            assert warmer.lookup(session, uri, point) == HOVER
         finally:
             await close(warmer)
     asyncio.run(flow())
@@ -422,7 +605,7 @@ def test_new_editor_revision_replaces_pending_source_without_late_old_notificati
             assert [item["text"] for item in manager.requests] == [original, changed]
             assert len(manager.documentation_translator.calls) == 1
             assert manager.notifications and all(item["params"]["version"] == 2 for item in manager.notifications)
-            assert warmer.db.execute("SELECT COUNT(*) FROM lsp_documentation_warmup WHERE completed=1").fetchone()[0] == 1
+            assert warmer.db.execute("SELECT COUNT(*) FROM lsp_documentation_warmup_v2 WHERE completed=1").fetchone()[0] == 1
         finally:
             await close(warmer)
     asyncio.run(flow())

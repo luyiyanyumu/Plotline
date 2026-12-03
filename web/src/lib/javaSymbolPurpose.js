@@ -9,7 +9,8 @@ const MAX_PURPOSE_LENGTH = 360
 const MAX_COMMENT_DISTANCE = 16000
 const declarationCategories = new Set(['类', '接口', '枚举', '记录类', '注解类型', '方法', '构造器', '注解属性', '字段', '变量', '局部变量'])
 const variableCategories = new Set(['参数', '局部变量', '字段', '记录组件', '变量'])
-const symbolCategories = new Set([...declarationCategories, '参数', '记录组件', '类型引用', '类型', '方法调用', '构造器调用', '枚举常量', '类型参数', '注解', '标识符（语义尚未解析）'])
+const symbolCategories = new Set([...declarationCategories, '参数', '记录组件', '类型引用', '类型',
+  '类型导入', '静态成员导入', '导入限定名称', '方法调用', '构造器调用', '枚举常量', '类型参数', '注解', '标识符（语义尚未解析）'])
 const caches = new WeakMap()
 
 function decodeEntities(value) {
@@ -176,7 +177,7 @@ function localPurpose(index, token, role) {
 function metadataOrSignature(line) {
   const value = plainText(line)
   if (!value) return true
-  if (/^(?:source|来源|出处|since|自|author|作者|version|版本|see also|see|specified by|overrides)\s*[:：]/i.test(value)) return true
+  if (/^(?:source|来源|出处|defined in|定义位置|since|自|起始版本|author|作者|version|版本|see also|see|specified by|overrides)\s*[:：]/i.test(value)) return true
   if (/^(?:import|package)\s+|^@(?:[\p{L}\p{N}\p{Sc}\p{Pc}.]+)(?:\s|\(|$)/u.test(value)) return true
   if (/^(?:(?:public|protected|private|static|abstract|final|native|synchronized|strictfp|default|sealed|non-sealed)\s+)+/.test(value)) return true
   if (/^(?:class|interface|enum|record|@interface)\s+/.test(value)) return true
@@ -193,18 +194,21 @@ export function isChineseDocumentationTranslation(value) {
 }
 
 function languageServerPurpose(contents, documentationTranslation) {
+  let firstProse = null
   for (const section of normalizeHoverDocumentation(contents)) {
     if (section.kind === 'code') continue
     const candidates = parser.lexer(section.value).filter(token => token.type === 'paragraph').map(token => token.text)
     for (const candidate of candidates) {
       const lines = candidate.split(/\r\n|\r|\n/).filter(line => !metadataOrSignature(line))
       const text = bounded(lines.join(' '))
-      if (text) return { text, source: '语言服务器文档',
-        ...(isChineseDocumentationTranslation(documentationTranslation)
-          ? { translation: { language: 'zh-CN', source: 'configured-model' } } : {}) }
+      if (!text) continue
+      const purpose = { text, source: '语言服务器文档' }
+      if (/\p{Script=Han}/u.test(text)) return isChineseDocumentationTranslation(documentationTranslation)
+        ? { ...purpose, translation: { language: 'zh-CN', source: 'configured-model' } } : purpose
+      firstProse ??= purpose
     }
   }
-  return null
+  return firstProse
 }
 
 export function resolveJavaSymbolPurpose({ index, token, role, hoverContents, documentationTranslation } = {}) {

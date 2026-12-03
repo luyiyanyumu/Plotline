@@ -46,5 +46,7 @@ logs/
 /*.tgz
 /node_modules/
 /Code-agent Launcher.exe
+/Plotline Rust.exe
+/Plotline Rust 完整版.exe
 /dist/installers/
 /code_agent/harness/node/node_modules/

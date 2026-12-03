@@ -4,7 +4,7 @@ import path from 'node:path'
 
 // Real App, Vue, Monaco and Chrome. All API/WS traffic is isolated with fixtures.
 // No real project, provider, terminal or settings request can reach the backend.
-const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const { chromium } = loaded.default || loaded
 const base = process.argv[2] || 'http://127.0.0.1:5175', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || '../.tmp/workspace-startup-browser')
@@ -21,7 +21,7 @@ const source = Array.from({ length: 220 }, (_, index) => index === 0 ? 'export c
 const fixtureFile = filename => ({ path: filename, name: filename, text: filename === 'main.js' ? source : `export const name = "${filename}";\n`, sha1: `fixture-${filename}`, lang: 'javascript', uri: `file:///${project.root_path}/${filename}`, editable: true, total_lines: filename === 'main.js' ? 220 : 2, secret: false })
 const files = ['helper.js', 'slow.js', 'main.js']
 const checks = [], errors = [], unexpected = [], forbidden = [], calls = [], screenshots = [], measurements = {}
-const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 let page
 const count = suffix => calls.filter(call => call.path === suffix).length
 const snapshotCalls = () => ({ list: count('/api/v1/code/projects'), lead: count(`/api/v1/code/projects/${project.id}/session`), lsp: count(`/api/v1/code/projects/${project.id}/lsp`), diagnostics: count(`/api/v1/code/projects/${project.id}/diagnostics`) })

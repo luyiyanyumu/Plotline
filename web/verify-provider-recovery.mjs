@@ -37,9 +37,9 @@ try {
       proxy: { '/api': { target: 'http://127.0.0.1:9', ws: true } } },
     optimizeDeps: { include: ['vue', 'marked'] }, logLevel: 'warn' })
   await vite.listen()
-  const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+  const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
   const { chromium } = loaded.default || loaded
-  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
   const context = await browser.newContext({ viewport: { width: 980, height: 860 }, serviceWorkers: 'block' })
   await context.addInitScript(() => {
     const sockets = new Set(), sent = []

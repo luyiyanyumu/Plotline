@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from typing import ClassVar
 
 import httpx
 import pytest
@@ -9,7 +10,11 @@ import pytest
 from code_agent.agent.loop import AgentLoop
 from code_agent.permissions.hooks import PermissionManager
 from code_agent.permissions.policy import AllowPolicy
-from code_agent.providers.base import GenerationOptions, current_generation_options, generation_options
+from code_agent.providers.base import (
+    GenerationOptions,
+    current_generation_options,
+    generation_options,
+)
 from code_agent.providers.openai_compat import LLMError, OpenAICompatProvider
 from code_agent.storage.jsonl import TranscriptStore
 from code_agent.tools.base import Tool
@@ -137,7 +142,7 @@ def test_real_harness_only_dispatches_complete_retry_tool_once(workspace):
 
     class Probe(Tool):
         name, description = 'probe', 'record a side effect'
-        parameters = {'type': 'object', 'properties': {'value': {'type': 'integer'}}}
+        parameters: ClassVar[dict] = {'type': 'object', 'properties': {'value': {'type': 'integer'}}}
 
         async def execute(self, arguments, ctx):
             executed.append(arguments['value'])
@@ -155,7 +160,10 @@ def test_real_harness_only_dispatches_complete_retry_tool_once(workspace):
             return httpx.Response(200, content=broken())
         if len(requests) == 2:
             return httpx.Response(200, content=frame({'content': 'working', 'reasoning_content': 'new private',
-                'tool_calls': [{'index': 0, 'id': 'new', 'function': {'name': 'probe', 'arguments': '{"value":2}'}}]})
+                'tool_calls': [{'index': 0, 'id': 'new', 'function': {'name': 'probe', 'arguments': json.dumps({
+                    'value': 2, '_approval': {'purpose': '执行完整且已声明的合成验证工具。',
+                                            'effects': ['记录合成值2，不执行被中断的旧调用。']},
+                }, ensure_ascii=False)}}]})
                 + frame(finish='tool_calls'))
         return httpx.Response(200, content=frame({'content': 'complete'}, finish='stop'))
 

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 
 // Standalone real EditorPane, Monaco and Chrome. No user project, backend,
 // language process, model call or file save can be reached by this fixture.
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const base = process.argv[2] || 'http://127.0.0.1:5175', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || fileURLToPath(new URL('../.tmp/editor-documentation-browser', import.meta.url)))
 fs.mkdirSync(output, { recursive: true })
@@ -49,7 +49,7 @@ createApp({setup(){return()=>h('div',{id:'app'},[h('header',{class:'fixture-head
 Object.assign(state,{pane,current,readonly,nextTick,monaco:ensureMonaco(),files,signature:fixture.docs[0].value,markdown:fixture.docs[1].value,release(){state.hold=false;for(const deliver of state.pending.splice(0))deliver()}});
 Object.defineProperty(state,'editor',{get(){return state.monaco.editor.getEditors()[0]}});
 </script></body></html>`
-const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 let failure, page
 try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 930 }, serviceWorkers: 'block' })

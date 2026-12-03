@@ -27,7 +27,7 @@ from code_agent.codeintel.parsers import generic_parser, java_parser, js_parser,
 
 #: 语言 → 解析器（键是 projects.detect_language 的取值）
 PARSERS = {
-    "python": ("ast", python_parser.parse),
+    "python": ("ast-v2", python_parser.parse),
     "javascript": ("heuristic", js_parser.parse),
     "typescript": ("heuristic", js_parser.parse),
     "vue": ("heuristic", js_parser.parse),
@@ -60,13 +60,16 @@ def parser_for(lang: str) -> tuple[str, Any] | None:
     return PARSERS.get(lang)
 
 
-def is_strategy_current(lang: str, strategy: str) -> bool:
+def is_strategy_current(lang: str, strategy: str, error: str = "") -> bool:
     """Force one normal incremental rebuild after a parser strategy upgrade.
 
     File-only languages and skipped files have no parser to migrate. This check
     does not read files or itself start a repository scan.
     """
     entry = PARSERS.get(lang)
+    # The BOM fix only changes Python files the original AST parser failed to read.
+    if lang == "python" and entry[0] == "ast-v2" and strategy == "ast" and not error:
+        return True
     return entry is None or strategy == entry[0]
 
 

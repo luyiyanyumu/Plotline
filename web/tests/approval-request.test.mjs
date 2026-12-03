@@ -14,7 +14,7 @@ function reviewCard(componentSource, approval, extra = {}) {
   const props = reactive({ approval, submitting: false, readonly: true, ...extra })
   const events = []
   const setup = componentSource.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*\r?\n/gm, '')
-  const bindings = new Function('computed', 'defineProps', 'defineEmits', `${setup}\nreturn { props, purpose, effects, command, argumentsText, emit }`)(computed, () => props, () => (name, value) => events.push([name, value]))
+  const bindings = new Function('computed', 'defineProps', 'defineEmits', `${setup}\nreturn { props, purpose, effects, command, argumentsText, emit, sourceLabel: typeof sourceLabel === 'undefined' ? undefined : sourceLabel }`)(computed, () => props, () => (name, value) => events.push([name, value]))
   const compiled = compileTemplate({ source: parse(componentSource).descriptor.template.content, filename: 'ApprovalRequest.vue', id: 'approval-review', compilerOptions: { hoistStatic: false } })
   assert.deepEqual(compiled.errors, [])
   const code = compiled.code.replace(/^import \{([\s\S]*?)\} from ["']vue["']/m, (_, names) => `const {${names.replace(/\s+as\s+/g, ':')}} = Vue`).replace('export function render', 'function render')
@@ -45,6 +45,29 @@ test('approval card preserves the entire multiline command and extra parameters 
   assert.match(source, /仅批准本次/)
   assert.equal((source.match(/:disabled="submitting"/g) || []).length, 2)
   assert.equal(sessionPhaseLabel('waiting_approval'), '等待你批准')
+})
+
+test('coding approval preserves server provenance and keeps one-time decisions unchanged', async () => {
+  const review = reviewCard(source, {
+    tool: 'bash', purpose: '执行提交的命令。', effects: ['按提交参数执行，实际影响见工具结果。'],
+    purpose_source: 'system', reason: '此操作需要单次批准。', arguments: { command: 'fixture command' },
+  })
+  let html = await review.renderHtml()
+  assert.equal((html.match(/<small>系统生成<\/small>/g) || []).length, 2)
+  assert.doesNotMatch(html, /智能体说明/)
+  assert.match(html, /仅批准本次/)
+  assert.match(html, /拒绝/)
+  assert.match(html, /此操作需要单次批准。/)
+  assert.deepEqual(review.events, [])
+  review.props.approval.purpose_source = 'mixed'
+  html = await review.renderHtml()
+  assert.equal((html.match(/<small>系统补充<\/small>/g) || []).length, 2)
+  review.props.approval.purpose_source = 'unrecognized-source'
+  html = await review.renderHtml()
+  assert.equal((html.match(/<small>智能体说明<\/small>/g) || []).length, 2)
+  review.bindings.emit('decide', true)
+  review.bindings.emit('decide', false)
+  assert.deepEqual(review.events, [['decide', true], ['decide', false]])
 })
 
 for (const [app, location] of [

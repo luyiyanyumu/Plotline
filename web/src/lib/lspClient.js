@@ -14,7 +14,6 @@ import { getToken } from '../api.js'
 import { completionLabel, completionPresentation } from './completionPresentation.js'
 import { hoverMarkdownStrings, normalizeHoverDocumentation } from './hoverDocumentation.js'
 import { getTokenHover, registerTokenHoverSource, rememberSemanticTokens, clearSemanticTokens, notifyHoverDocumentationUpdated } from './tokenHover.js'
-import { compactSymbolHover } from './compactSymbolHover.js'
 
 const LANG_ID = {
   python: 'python',
@@ -150,9 +149,11 @@ export class LspClient {
       this.semanticGeneration++
       clearSemanticTokens(this)
       this.documentationVersions.clear()
-      this._rejectPending(new Error('LSP 通道已关闭'))
       const fatal = [4400, 4401, 4403, 4404, 4500, 4503].includes(event.code)
-      if (!this.disposed) this.onStatus(fatal ? 'error' : 'closed', fatal ? this.failureDetail || event.reason || '语言服务不可用，请检查项目、访问权限或服务器安装。' : '')
+      const detail = fatal ? this.failureDetail || event.reason || '语言服务不可用，请检查项目、访问权限或服务器安装。'
+        : event.code === 1013 ? this.failureDetail : ''
+      this._rejectPending(new Error(detail || 'LSP 通道已关闭'))
+      if (!this.disposed) this.onStatus(fatal ? 'error' : 'closed', detail)
       if (!fatal) this._reconnect()
     }
     ws.onerror = () => {
@@ -170,8 +171,16 @@ export class LspClient {
 
   get markerOwner() { return `code-agent-lsp:${this.serverId || this.server || this.lang}` }
 
+  get hoverPriority() {
+    if (!this.capabilities.hoverProvider) return -2
+    // Ruff and ESLint can advertise hover too, but only document a subset of
+    // symbols. Prefer the semantic service, regardless of connection order.
+    const companion = /^(?:ruff|eslint)(?:$|[\s/._-])/i.test(this.serverId || this.server)
+    return companion ? 1 : 2
+  }
+
   /** ready 通知即代表初始化完成；服务器可以合法返回空 capabilities。 */
-  waitForReady(timeoutMs = 20000) {
+  waitForReady(timeoutMs = this.lang === 'java' ? 60_000 : 20_000) {
     if (this.disposed) return Promise.reject(new Error('LSP 客户端已释放'))
     if (this.ready) return Promise.resolve()
     return new Promise((resolve, reject) => {
@@ -225,7 +234,7 @@ export class LspClient {
       const detail = message.params?.message || 'LSP 启动失败'
       this.failureDetail = detail
       this._rejectPending(new Error(detail))
-      this.onStatus('error', detail)
+      this.onStatus(message.params?.reconnect === true ? 'closed' : 'error', detail)
       return
     }
     if (method === 'textDocument/publishDiagnostics') {
@@ -239,6 +248,7 @@ export class LspClient {
       this.documentationVersions.set(uri, (this.documentationVersions.get(uri) || 0) + 1)
       notifyHoverDocumentationUpdated({ projectId: this.projectId, tree: this.tree, uri, version: entry.version, serverId: this.serverId,
         status: message.params.status, prewarm: message.params.prewarm,
+        ...(message.params.progressive === true ? { progressive: true, translated_parts: message.params.translated_parts, total_parts: message.params.total_parts } : {}),
         ...(validLspPosition(message.params.position) ? { position: message.params.position } : {}) })
       return
     }
@@ -467,13 +477,14 @@ export class LspClient {
 
   symbols(uri, token) { return this._documentRequest(uri, 'textDocument/documentSymbol', {}, token) }
   definition(uri, position, token) { return this._documentRequest(uri, 'textDocument/definition', { position: fromPosition(position) }, token) }
-  async hover(uri, position, token, { retryTranslation = false } = {}) {
-    const params = { position: fromPosition(position), ...(retryTranslation === true ? { codeAgentRetryTranslation: true } : {}) }
+  async hover(uri, position, token, { retryTranslation = false, cachedOnly = false } = {}) {
+    const params = { position: fromPosition(position), ...(retryTranslation === true ? { codeAgentRetryTranslation: true } : {}),
+      ...(cachedOnly === true ? { codeAgentCachedHover: true } : {}) }
     const entry = this.documents.get(uri), model = entry?.model
-    if (model?.getLanguageId?.() === 'java') {
+    if (model) {
       if (this.disposed || model.isDisposed?.() || token?.isCancellationRequested) throw cancelledError()
       const local = getTokenHover(model, position)
-      if (local?.localOnly || !this.capabilities.hoverProvider || !this.ready) return local
+      if (local?.localOnly || !this.capabilities.hoverProvider || !this.ready) return cachedOnly ? null : local
       this.syncDocuments()
       const version = entry.version, modelVersion = model.getVersionId?.(), text = entry.text, generation = this.featureGeneration
       const current = () => !this.disposed && !model.isDisposed?.() && !token?.isCancellationRequested
@@ -482,13 +493,16 @@ export class LspClient {
       try {
         const result = await this._documentRequest(uri, 'textDocument/hover', params, token)
         if (!current()) throw cancelledError('文档已变化，请重试')
+        if (cachedOnly && !result) return null
         return getTokenHover(model, position, result)
       } catch (error) {
         if (error?.name === 'CancellationError' || error?.code === -32800 || !current()) throw cancelledError('文档已变化或请求已取消')
-        if (retryTranslation) throw error
+        if (retryTranslation || cachedOnly) throw error
         // Server failures can still leave useful lexical help for this exact
         // draft. Never revive an obsolete hover after typing or navigation.
-        return getTokenHover(model, position)
+        const fallback = getTokenHover(model, position)
+        if (fallback) return fallback
+        throw error
       }
     }
     if (!this.capabilities.hoverProvider) return null
@@ -738,21 +752,14 @@ export class LspClient {
       },
     })
 
-    if (langId === 'java') this.disposables.push(registerTokenHoverSource({
-      matches: model => this.ready && !this.disposed && model?.getLanguageId?.() === 'java' && !!this._uriOf(model),
+    this.disposables.push(registerTokenHoverSource({
+      priority: this.hoverPriority,
+      matches: model => this.ready && !this.disposed && model?.getLanguageId?.() === langId && !!this._uriOf(model),
       provide: (model, position, token) => {
         const uri = this._uriOf(model)
         return uri ? this.hover(uri, position, token) : null
       },
     }))
-    else if (caps.hoverProvider) register('registerHoverProvider', {
-      provideHover: async (model, position, token) => {
-        const uri = this._uriOf(model)
-        if (!uri) return null
-        try { return compactSymbolHover(await this.hover(uri, position, token)) }
-        catch { return null }
-      },
-    })
     for (const [capability, registration, method, handler] of [
       ['definitionProvider', 'registerDefinitionProvider', 'textDocument/definition', 'provideDefinition'],
       ['declarationProvider', 'registerDeclarationProvider', 'textDocument/declaration', 'provideDeclaration'],

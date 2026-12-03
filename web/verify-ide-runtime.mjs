@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
 // Real Chrome/Vue/Monaco/xterm. All API/PTY/debug/model transport is fixture-only.
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const playwright = pw.default || pw, base = process.argv[2] || 'http://127.0.0.1:5175', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || fileURLToPath(new URL('../.tmp/ide-runtime-ui', import.meta.url)))
 fs.mkdirSync(output, { recursive: true })
@@ -50,7 +50,7 @@ function debugState(line = 3, reason = 'entry') {
     variables: [{ name: 'value', value: String(line), type: 'int', variablesReference: 0 }, { name: 'items', value: '[1, 2]', type: 'list', variablesReference: 201 }],
     scopes: [{ name: 'Locals', variablesReference: 200, expensive: false }], console_seq: 1, console: [{ seq: 1, category: 'stdout', output: 'fixture debug console\n' }], breakpoints: debug?.breakpoints || [], exit_code: null }
 }
-const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] })
   await context.addInitScript(({ session }) => {

@@ -32,7 +32,7 @@ export function createDialogService() {
     const promise = new Promise(done => { resolve = done })
     const request = {
       id: ++serial, owner, options: { ...options, input: options.input ? { ...options.input } : null },
-      value: String(options.input?.value ?? ''), error: '', busy: false,
+      value: String(options.input?.value ?? ''), error: '', errorDetails: '', busy: false,
       settled: false, promise, resolve,
     }
     queue.push(request)
@@ -41,7 +41,7 @@ export function createDialogService() {
   }
   function setValue(value) {
     const request = active.value
-    if (request && !request.busy) update(request, { value, error: '' })
+    if (request && !request.busy) update(request, { value, error: '', errorDetails: '' })
   }
   function cancel() {
     const request = active.value
@@ -66,13 +66,13 @@ export function createDialogService() {
       else error = options.validate?.(value) || ''
     } catch (e) { error = e?.message || '请检查输入内容' }
     if (error) { update(request, { error }); return false }
-    update(request, { busy: true, error: '' })
+    update(request, { busy: true, error: '', errorDetails: '' })
     try {
       const result = await options.onConfirm?.(value)
       finish(request, { value, result })
       return true
     } catch (e) {
-      update(request, { error: e?.message || '操作未完成，请稍后重试。', busy: false })
+      update(request, { error: e?.message || '操作未完成，请稍后重试。', errorDetails: typeof e?.details === 'string' ? e.details : '', busy: false })
       return false
     }
   }

@@ -4,7 +4,7 @@ import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 import {
   STYLE_FIELDS, MAX_LAYERS, normalizeLayers, normalizeTransformDeclarations, normalizeStyleDeclarations, serializeDesignCss, parseDesignCss,
-  isManagedDesignCss, createDesignDocument, createStyleRequest, parseStyleResult,
+  isManagedDesignCss, createDesignDocument, createStyleRequest, parseStyleResult, nativeDesignBridgeScript,
   validateBridgeMessage, sanitizeDesignResourcePath, sanitizeDesignErrorMessage, describeDesignRuntimeError,
 } from '../src/lib/frontendDesign.js'
 
@@ -66,6 +66,26 @@ test('selector injection, tampered metadata and inherited prototype fields canno
   assert.deepEqual(normalizeStyleDeclarations(declarations), { padding: '8px' })
   const metadata = btoa(JSON.stringify({ version: 1, rules: [{ selector: '#submit', declarations: { color: 'red', content: 'url(x)' } }] }))
   assert.equal(isManagedDesignCss(`/* code-agent-frontend-design:v1 ${metadata} */\n#submit {color:red}\n`), false)
+})
+
+test('native field, column and label paths survive CSS serialization and bridge validation', () => {
+  const frame = {}, channel = 'native-frame-17'
+  for (const selector of [
+    '.o_form_renderer label[for^="applied_at_"]',
+    '.o_form_renderer div[name="company_id"] > span:nth-of-type(1)',
+    '.o_list_renderer th[data-name="amount"]',
+  ]) {
+    const rule = { selector, declarations: { color: '#123456' } }
+    assert.deepEqual(parseDesignCss(serializeDesignCss([rule])), [rule])
+    const payload = { channel, type: 'selected', element: { ...element, selector } }
+    assert.deepEqual(validateBridgeMessage({ source: frame, data: payload }, { channel, iframeWindow: frame }), payload)
+  }
+  for (const selector of [
+    '.o_form_renderer input[value="secret"]',
+    '.o_list_renderer th[data-name="x,body"]',
+    '.o_list_renderer td[name*="token"]',
+    'body div[name="company_id"]',
+  ]) assert.deepEqual(parseDesignCss(serializeDesignCss([{ selector, declarations: { color: '#123456' } }])), [])
 })
 
 test('AI style protocol only parses complete JSON and rejects unsafe partial replacements', () => {
@@ -259,7 +279,7 @@ function bridgeFixture(mode = 'edit', makeDocument = createDesignDocument) {
   class Element {
     constructor(tag, id = '') {
       this.nodeType = 1; this.localName = tag; this.id = id
-      this.children = []; this.parentElement = null; this.isConnected = true
+      this.children = []; this.parentElement = null; this.isConnected = true; this.classList = new Set()
       this.attributes = new Map(); this._textContent = '保存'; this.values = { color: 'rgb(51, 65, 85)', 'font-size': '16px' }
       this.inline = new Map(); this.priorities = new Map(); this.controlled = {}; this.captured = new Set()
       this.style = { setProperty: (name, value, priority = '') => { metrics.styleWrites++; this.inline.set(name, value); this.priorities.set(name, priority) }, getPropertyValue: name => this.inline.get(name) || '', getPropertyPriority: name => this.priorities.get(name) || '', removeProperty: name => { metrics.styleWrites++; this.inline.delete(name); this.priorities.delete(name) } }
@@ -271,11 +291,14 @@ function bridgeFixture(mode = 'edit', makeDocument = createDesignDocument) {
       child.parentElement = this; this.children.push(child); return child
     }
     get lastElementChild() { return this.children.at(-1) || null }
+    contains(node) { return !!node && (this === node || this.contains(node.parentElement)) }
+    querySelectorAll(selector) { return this.getElementsByTagName().filter(node => componentMatches(node, selector)) }
     setAttribute(name, value) { this.attributes.set(name, value) }
     getAttribute(name) { return name === 'style' ? Array.from(this.inline).map(([key, value]) => `${key}:${value}!${this.priorities.get(key) || ''}`).join(';') || null : this.attributes.has(name) ? this.attributes.get(name) : null }
     get href() { return this.attributes.get('href') || '' }
     closest(selector) {
       for (let current = this; current; current = current.parentElement) {
+        if (selector.split(', ').some(part => part === current.localName || (part === '.o_field_widget[name]' && current.classList.has('o_field_widget') && current.attributes.has('name')))) return current
         if (selector === '[data-code-agent-design]' && current.attributes.has('data-code-agent-design')) return current
         if (selector === 'a[href]' && current.localName === 'a' && current.attributes.has('href')) return current
       }
@@ -302,6 +325,9 @@ function bridgeFixture(mode = 'edit', makeDocument = createDesignDocument) {
   const escaped = section2.appendChild(new Element('button', 'save:primary'))
   const all = () => { const result = []; const visit = current => { result.push(current); current.children.forEach(visit) }; visit(root); return result }
   function componentMatches(candidate, selector) {
+    if (selector.startsWith('.')) return candidate.classList.has(selector.slice(1))
+    const named = /^([a-z]+)\[name="([\w_]+)"\]$/.exec(selector)
+    if (named) return candidate.localName === named[1] && candidate.getAttribute('name') === named[2]
     if (selector.startsWith('#')) {
       const id = selector.slice(1).replace(/\\([0-9a-f]{1,6}) ?|\\(.)/gi, (_, code, character) => code ? String.fromCodePoint(parseInt(code, 16)) : character)
       return candidate.id === id
@@ -327,6 +353,7 @@ function bridgeFixture(mode = 'edit', makeDocument = createDesignDocument) {
     createElement: tag => new Element(tag), querySelectorAll, querySelector: selector => querySelectorAll(selector)[0] || null,
     addEventListener: (type, listener) => listen(documentListeners, type, listener),
     removeEventListener: (type, listener) => documentListeners.get(type)?.delete(listener),
+    dispatchEvent: event => { for (const listener of documentListeners.get(event.type) || []) listener(event) },
   }
   const parent = { postMessage: (value, origin) => received.push({ value: structuredClone(value), origin }) }
   const window = {
@@ -342,7 +369,7 @@ function bridgeFixture(mode = 'edit', makeDocument = createDesignDocument) {
   const html = makeDocument('<html><head></head><body></body></html>', { channel: 'preview-unit-17', mode, baseUrl: document.baseURI, resourceRootUrl: '' })
   const source = /<script data-code-agent-design="bridge">([\s\S]*?)<\/script>/.exec(html)[1]
   vm.runInNewContext(source, {
-    document, window, URL, TextEncoder, TextDecoder, btoa, atob,
+    document, window, URL, TextEncoder, TextDecoder, CustomEvent, btoa, atob,
     MutationObserver: class { constructor(callback) { this.callback = callback; observers.push(this) } observe() {} },
   })
   function message(data, source = parent) { for (const listener of windowListeners.get('message') || []) listener({ source, data }) }
@@ -760,6 +787,36 @@ test('pointer and scroll work share a frame while gesture start still rejects ne
   fixture.target.values.transform = 'matrix(0, 1, -1, 0, 0, 0)'
   fixture.pointer('pointerdown', 100, 80); fixture.pointer('pointermove', 130, 90); fixture.pointer('pointerup', 130, 90); fixture.flush()
   assert.equal(fixture.transforms().filter(message => message.phase === 'commit').length, 0)
+})
+
+const nativeFormBridge = (_, { channel, mode }) =>
+  `<script data-code-agent-design="bridge">${nativeDesignBridgeScript(channel, mode, 'form')}</script>`
+
+test('the first drag on an inline Odoo field value moves its named widget', () => {
+  const fixture = geometryFixture({}, nativeFormBridge)
+  fixture.body.classList.add('o_form_renderer')
+  const field = fixture.target
+  field.localName = 'div'
+  field.classList.add('o_field_widget')
+  field.setAttribute('name', 'category')
+  const caption = field.appendChild(new fixture.Element('span'))
+  caption.values.display = 'inline'
+  const press = { pointerId: 1, pointerType: 'mouse', button: 0, clientX: 103, clientY: 81 }
+  fixture.event('pointerdown', caption, press)
+  assert.equal(fixture.received.findLast(item => item.value.type === 'selected').value.element.selector, '.o_form_renderer div[name="category"]')
+  fixture.event('pointerup', caption, { ...press, clientX: 135, clientY: 104 })
+  assert.deepEqual(fixture.transforms().map(message => message.phase), ['start', 'commit'])
+  assert.deepEqual(fixture.transforms().at(-1).declarations, { translate: '32px 23px' })
+})
+
+test('native edit mode leaves ordinary touch swipes to the form scroll container', () => {
+  const fixture = bridgeFixture('edit', nativeFormBridge)
+  const touch = { pointerType: 'touch', button: 0, pointerId: 11, clientX: 120, clientY: 100 }
+  for (const kind of ['pointerdown', 'touchstart', 'pointermove', 'pointerup', 'touchend']) {
+    assert.equal(fixture.event(kind, fixture.second, touch).defaultPrevented, false, kind)
+  }
+  assert.equal(fixture.second.hasPointerCapture(11), false)
+  assert.ok(!fixture.received.some(msg => msg.value.type === 'transform' || msg.value.type === 'selected'))
 })
 
 test('iframe middle pan coalesces bounded coordinates and yields capture to the parent shield', () => {

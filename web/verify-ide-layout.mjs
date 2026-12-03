@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 // Real Vue, Monaco and Chrome. Every API is intercepted; no project files, scan or model are touched.
 // node web/verify-ide.mjs [baseUrl] [screenshotsDir]
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const playwright = pw.default || pw
 const base = process.argv[2] || 'http://127.0.0.1:5175'
 const origin = new URL(base).origin
@@ -73,17 +73,18 @@ const diagnostics = pid => ({ seq: 1, counts: { error: 1, warning: 1 }, files: {
   { path: 'main.js', line: 8, column: 1, severity: 2, message: 'Fixture warning', source: 'fixture-lsp' },
 ] })
 
-const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block', permissions: [] })
-  await context.addInitScript(() => {
+  await context.addInitScript(theme => {
     if (sessionStorage.getItem('ide-fixture-initialized')) return
     sessionStorage.setItem('ide-fixture-initialized', '1')
     localStorage.setItem('code-agent:nav-collapsed', 'true')
     localStorage.setItem('code-agent-code-left', '232')
     localStorage.setItem('code-agent-code-right', '310')
+    if (theme === 'dark') localStorage.setItem('code-agent:preferences', JSON.stringify({ theme, defaultView: 'code' }))
     // Do not force the code view: fresh users should get the default workbench.
-  })
+  }, process.argv.includes('--dark') ? 'dark' : 'light')
   await context.route('**/*', async route => {
     const request = route.request(), url = new URL(request.url()), pathname = url.pathname, method = request.method()
     if (url.origin !== origin) { externalRequests.push(requestLabel(request)); return route.abort('blockedbyclient') }
@@ -103,6 +104,7 @@ try {
       const session = sessions.get(sessionMatch[1]), suffix = sessionMatch[2]
       if (!suffix) return reply(session)
       if (suffix === '/events') return reply([])
+      if (suffix === '/models') return reply({ models: [] })
       if (suffix === '/checkpoints') return reply({ items: [], busy: false })
       if (suffix === '/approvals/pending' || suffix === '/questions/pending') return reply({})
     }
@@ -110,6 +112,7 @@ try {
     const pid = match?.[1], suffix = match?.[2]
     if (pid && disks.has(pid)) {
       if (!suffix && method === 'GET') return reply(projects.find(project => project.id === pid))
+      if (suffix === '/lsp/documentation-prewarm' && method === 'POST') return reply({ workspace_running: false, workspaces: [] })
       if (suffix === '/session' && method === 'POST') {
         const body = request.postDataJSON() || {}
         sessionRequests.push({ projectId: pid, permission_mode: body.permission_mode || 'read-only' })
@@ -396,14 +399,22 @@ try {
   await snapshot(baselineOnly ? 'baseline-390' : 'ide-390')
   if (!baselineOnly) {
     const nav = page.getByRole('navigation', { name: '工具窗口' })
-    await nav.getByRole('button', { name: '项目文件', exact: true }).click()
+    const projectTool = nav.getByRole('button', { name: '项目文件', exact: true })
+    const assistantTool = nav.getByRole('button', { name: 'AI 助手', exact: true })
+    await page.waitForFunction(() => [...document.querySelectorAll('.activity-bar [aria-pressed="true"]')].length === 0)
+    await projectTool.click()
     assert.equal(await page.locator('.layout > .left').isVisible(), true)
+    assert.equal(await projectTool.getAttribute('aria-pressed'), 'true')
     await page.locator('.tree .name[title="main.js"]').click()
     assert.equal(await page.locator('.layout > .center').isVisible(), true)
-    await nav.getByRole('button', { name: 'AI 助手', exact: true }).click()
+    assert.equal(await projectTool.getAttribute('aria-pressed'), 'false')
+    await assistantTool.click()
     assert.equal(await page.locator('.layout > .right').isVisible(), true)
-    await nav.getByRole('button', { name: 'AI 助手', exact: true }).click()
+    assert.equal(await assistantTool.getAttribute('aria-pressed'), 'true')
+    await snapshot('ide-assistant-390')
+    await assistantTool.click()
     assert.equal(await page.locator('.layout > .right').isVisible(), false)
+    assert.equal(await assistantTool.getAttribute('aria-pressed'), 'false')
     assert.equal(await page.locator('.layout > .center').isVisible(), true)
     await page.keyboard.press('Control+Shift+F12')
     await page.waitForFunction(() => document.querySelector('.code')?.classList.contains('focus-mode'))

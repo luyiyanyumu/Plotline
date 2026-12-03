@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const { chromium } = pw.default || pw
 const base = process.argv[2] || 'http://127.0.0.1:5192'
 const output = path.resolve(process.argv[3] || 'web/shots/work-items')
@@ -10,7 +10,7 @@ await fs.mkdir(output, { recursive: true })
 const source = await (await fetch(`${base}/src/components/code/WorkItemsPanel.vue`)).text()
 const vuePath = source.match(/from ["']([^"']*vue\.js[^"']*)["']/)?.[1]
 assert.ok(vuePath, 'The isolated Vite fixture must be running')
-const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 const context = await browser.newContext({ viewport: { width: 1150, height: 970 }, serviceWorkers: 'block' })
 const page = await context.newPage()
 page.setDefaultTimeout(10000)

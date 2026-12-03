@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, writeFile, rename, readFile, rm } from 'node:fs/promises'
 import { dirname, resolve, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { performance } from 'node:perf_hooks'
 import { createLauncher, openLocal } from './launcher.mjs'
 import { prepareBundledServices } from './desktop-startup.mjs'
 import { tailLog, redactLog } from './launcher-service.mjs'
@@ -61,20 +62,21 @@ export async function createDesktopService(options) {
     return Object.fromEntries((await launcher.manager.status()).map(service => [service.id, { pid: service.pid, created: service.created, owned: service.state !== 'foreign' }]))
   }
 
-  async function runAction(action, target) {
+  async function runAction(action, target, initialIdentities) {
     if (desktopAction) throw Object.assign(new Error('已有应用操作正在进行，请稍候。'), { code: 409 })
     desktopAction = true
     let before = {}
     let actionStarted = false
     const tracksOwnership = action === 'start' || action === 'restart'
+    const childrenBefore = tracksOwnership && launcher.manager.children ? new Map(launcher.manager.children) : null
     try {
-      if (tracksOwnership || action === 'update') before = await identities()
+      if (tracksOwnership || action === 'update') before = initialIdentities ?? await identities()
       const accepted = launcher.begin(action, target)
       if (accepted.error) throw Object.assign(new Error(accepted.error), { code: accepted.code })
       actionStarted = true
-      const deadline = Date.now() + 180000
+      const deadline = performance.now() + (options.actionTimeoutMs ?? 180000)
       while (accepted.operation.state === 'running') {
-        if (Date.now() > deadline) throw new Error('应用操作尚未完成，请在应用状态中查看进度。')
+        if (performance.now() >= deadline) throw new Error('应用操作尚未完成，请在应用状态中查看进度。')
         await new Promise(done => setTimeout(done, 75))
       }
       if (accepted.operation.state !== 'succeeded') throw new Error(accepted.operation.message)
@@ -85,7 +87,15 @@ export async function createDesktopService(options) {
         const after = await identities()
         for (const id of target === 'all' ? ['backend', 'frontend'] : [target]) {
           const next = after[id], prior = before[id]
-          if (next?.owned && next.pid && (next.pid !== prior?.pid || next.created !== prior?.created)) managed.set(id, { ...next })
+          if (!next?.owned || !next.pid || (next.pid === prior?.pid && next.created === prior?.created)) continue
+          if (childrenBefore) {
+            // Another window can start the same installation between snapshots.
+            // Only adopt the live child actually spawned by this controller.
+            const child = launcher.manager.children.get(id)
+            if (!child || child === childrenBefore.get(id) || child.pid !== next.pid
+              || child.child.exitCode !== null || child.child.signalCode != null) continue
+          }
+          managed.set(id, { ...next })
         }
       } } finally { desktopAction = false }
     }
@@ -96,7 +106,7 @@ export async function createDesktopService(options) {
 
   async function desktopStatus() {
     const state = await launcher.status()
-    return { ...state, desktop: { ready: !desktopAction, managedServices: [...managed.keys()], reusedServices: state.services.filter(service => service.pid && !managed.has(service.id)).map(service => service.id) } }
+    return { ...state, desktop: { ready: !desktopAction && state.operation?.state !== 'running', managedServices: [...managed.keys()], reusedServices: state.services.filter(service => service.pid && !managed.has(service.id)).map(service => service.id) } }
   }
 
   async function exitApplication() {
@@ -184,8 +194,9 @@ export async function createDesktopService(options) {
     },
   })
   const bundled = launcher.manager.mode === 'bundled'
+  let initialIdentities
   if (bundled) {
-    try { await prepareBundledServices(launcher.manager) }
+    try { initialIdentities = await prepareBundledServices(launcher.manager) }
     catch (error) { await launcher.close(); throw error }
   }
   if (options.handshakeFile) {
@@ -205,6 +216,6 @@ export async function createDesktopService(options) {
       if (closeRequested) await finishClose()
     } finally { watchdogPending = false }
   }, options.pollIntervalMs || 1000)
-  if (options.autoStart !== false) runAction('start', 'all').catch(() => {})
+  if (options.autoStart !== false) runAction('start', 'all', initialIdentities).catch(() => {})
   return { ...launcher, nonce, close, closed }
 }

@@ -6,8 +6,8 @@ import vm from 'node:vm'
 import { computed, effectScope, markRaw, nextTick, reactive, ref, watch } from 'vue'
 import { WorkspaceLanguageService } from '../src/lib/workspaceLanguageService.js'
 import { getTokenHover, getJavaTokenTarget, registerTokenBusinessSource, withTokenBusiness, clearSemanticTokens, subscribeHoverDocumentationUpdates, notifyHoverDocumentationUpdated } from '../src/lib/tokenHover.js'
-import { createHoverDocumentationRefresh } from '../src/lib/hoverDocumentationRefresh.js'
-import { createBusinessMeaningSource, subscribeBusinessMeaning, notifyBusinessMeaningChanged } from '../src/lib/businessMeaning.js'
+import { createHoverDocumentationRefresh, documentationInvalidatedMessage } from '../src/lib/hoverDocumentationRefresh.js'
+import { appendBusinessMeaning, createBusinessMeaningSource, subscribeBusinessMeaning, notifyBusinessMeaningChanged } from '../src/lib/businessMeaning.js'
 import { PREFERENCE_DEFAULTS, editorPreferenceOptions } from '../src/lib/preferences.js'
 import { ideActions, ideActionState, ideCapability, ideKeybinding } from '../src/lib/ideActions.js'
 
@@ -142,8 +142,8 @@ async function setup(t, overrides = {}, options = {}) {
   const scope = effectScope()
   const preferences = reactive({ ...PREFERENCE_DEFAULTS, ...options.preferences })
   const subject = await scope.run(() => loadScript('../src/components/code/EditorPane.vue', {
-    computed, markRaw, ref, watch: (...args) => scope.run(() => watch(...args)), nextTick, WorkspaceLanguageService, getTokenHover,
-    getJavaTokenTarget, registerTokenBusinessSource, withTokenBusiness, createBusinessMeaningSource, subscribeBusinessMeaning, subscribeHoverDocumentationUpdates, createHoverDocumentationRefresh,
+    computed, markRaw, ref, watch: (...args) => scope.run(() => watch(...args)), nextTick, WorkspaceLanguageService, resolveTokenHover: options.getTokenHover || getTokenHover,
+    getJavaTokenTarget, registerTokenBusinessSource, withTokenBusiness, appendBusinessMeaning, createBusinessMeaningSource, subscribeBusinessMeaning, subscribeHoverDocumentationUpdates, createHoverDocumentationRefresh, documentationInvalidatedMessage,
     usePreferences: () => ({ preferences }), editorPreferenceOptions,
     ideActions, ideActionState, ideCapability, ideKeybinding,
     defineProps: () => props, defineEmits: () => (name, payload) => events.push([name, clone(payload)]),
@@ -153,7 +153,7 @@ async function setup(t, overrides = {}, options = {}) {
     clearTimeout: function (id) { assert.equal(this, undefined, 'native browser timer cancellation needs its original receiver'); return timers.delete(id) },
     api: options.api || { code: new Proxy({}, { get: () => () => { throw new Error('API not allowed in editor regression') } }) },
     __modules: { '../../lib/monacoSetup.js': fake.module, '../../lib/lspClient.js': { LspClient: FakeLspClient } },
-  }, 'mount, hostEl, dirty, error, lspState, plainFile, snapshot, releaseDocument, save, markSaved, relativeTargetPath, connectLsp, toggleBreakpoint, notifySaved, notifyResourceChanges, formatDocument, languageEditorAction, languageCapabilities, languageServerIds, symbolPanel, symbolMode, symbolQuery, symbolItems, toggleSymbolPanel, setSymbolMode, openLanguageSymbol, toggleLspPanel, showDocumentation, retryDocumentationTranslation, closeDocumentation, symbolDocumentation, showHierarchy, hierarchy, navigateHierarchy, showLensReferences, lensReferences, runIdeCommand, toggleDocumentationPin'))
+  }, 'mount, hostEl, dirty, error, lspState, plainFile, showPreview, setMarkdownMode, snapshot, releaseDocument, save, markSaved, relativeTargetPath, connectLsp, toggleBreakpoint, notifySaved, notifyResourceChanges, formatDocument, languageEditorAction, languageCapabilities, languageServerIds, symbolPanel, symbolMode, symbolQuery, symbolItems, toggleSymbolPanel, setSymbolMode, openLanguageSymbol, toggleLspPanel, showDocumentation, retryDocumentationTranslation, closeDocumentation, symbolDocumentation, showHierarchy, hierarchy, navigateHierarchy, showLensReferences, lensReferences, runIdeCommand, toggleDocumentationPin'))
   subject.hostEl.value = { rendered: true }
   await subject.mount()
   await settle()
@@ -201,6 +201,22 @@ test('editor mounts the document draft, preserves its dirty baseline, and expose
   assert.equal(fake.editors[0].options.bracketPairColorization.enabled, true)
   assert.equal(fake.editors[0].options.guides.bracketPairs, 'active')
   assert.equal(typeof exposed.snapshot, 'function')
+})
+
+test('opening Markdown starts in preview while an explicit search result reveals source at its line', async t => {
+  const { subject, props } = await setup(t, {
+    file: initialFile({ path: 'README.MD', lang: 'text', text: '# Title\n\nMatch', uri: 'file:///E:/project/README.MD' }),
+    documentKey: 'p/main/README.MD', highlight: { start: 1, token: 1, explicit: false },
+  })
+  assert.equal(subject.showPreview.value, true)
+  props.highlight = { start: 3, token: 2, explicit: true }
+  await settle()
+  assert.equal(subject.showPreview.value, false)
+  assert.equal(subject.snapshot().selection.start_line, 3)
+  subject.setMarkdownMode(false)
+  props.highlight = { ...props.highlight }
+  await settle()
+  assert.equal(subject.showPreview.value, true, 'a background refresh must not undo a user mode switch')
 })
 
 test('global edit menu routes read actions and blocks writes for readonly or stale documents', async t => {
@@ -629,7 +645,9 @@ test('LSP URI transport includes tree and LocationLink definition uses its selec
     constructor(url) { this.url = url; this.readyState = 1 }
     send() {} close() { this.readyState = 3 }
   }
-  const { LspClient } = await loadScript('../src/lib/lspClient.js', { monaco, clearSemanticTokens, WebSocket: Socket, location: { protocol: 'http:', host: 'fixture.invalid' }, getToken: () => '', setTimeout, clearTimeout }, 'LspClient')
+  const { LspClient } = await loadScript('../src/lib/lspClient.js', { monaco, clearSemanticTokens,
+    registerTokenHoverSource: source => { providers.hoverSource = source; return { dispose() {} } },
+    WebSocket: Socket, location: { protocol: 'http:', host: 'fixture.invalid' }, getToken: () => '', setTimeout, clearTimeout }, 'LspClient')
   const client = new LspClient({ projectId: 'p', tree: 'task:one', lang: 'python' })
   client.connect()
   assert.equal(new URL(client.ws.url).searchParams.get('tree'), 'task:one')
@@ -637,7 +655,7 @@ test('LSP URI transport includes tree and LocationLink definition uses its selec
   client.openDocument({ uri: 'file:///E:/project/src/a.py', text: 'draft', model })
   client._handle({ method: 'code-agent/ready', params: { capabilities: { completionProvider: {}, hoverProvider: true, definitionProvider: true, referencesProvider: true } } })
   client.registerProviders()
-  assert.deepEqual(Object.keys(providers), ['completion', 'hover', 'definition', 'references'])
+  assert.deepEqual(Object.keys(providers), ['completion', 'hoverSource', 'definition', 'references'])
   client.request = async () => [{
     targetUri: 'file:///E:/project/src/b.py',
     targetRange: { start: { line: 1, character: 0 }, end: { line: 100, character: 0 } },
@@ -784,6 +802,7 @@ test('full reader receives structured symbol and business facts and clears missi
   let result = {
     sections: [tokenSection, businessSection], originalSections: [{ kind: 'plaintext', value: 'Read project records.' }], source: '语言服务',
     symbol: { name: 'read', language: 'python', category: '方法', returnType: 'str', purpose: '读取资料。' },
+    signature: { value: 'def read() -> str:', language: 'python' },
     tokenSection, symbolSection, businessBaseSections: [tokenSection], businessSection,
     business: { entity: { id: 'read', name: 'read' }, business: { status: 'current', source: 'human', business_meaning: '读取当前项目的资料。' } },
     businessReadError: '', untranslated: true,
@@ -796,7 +815,7 @@ test('full reader receives structured symbol and business facts and clears missi
   })
   assert.equal(await s.showDocumentation(), true)
   for (const [key, value] of Object.entries(result)) assert.deepEqual(clone(s.symbolDocumentation.value[key]), value, key)
-  const optionalKeys = ['symbol', 'tokenSection', 'symbolSection', 'businessBaseSections', 'businessSection', 'business',
+  const optionalKeys = ['symbol', 'signature', 'tokenSection', 'symbolSection', 'businessBaseSections', 'businessSection', 'business',
     'businessReadError', 'untranslated', 'documentationTranslation', 'documentation_translation', '_code_agent_original']
   result = { sections: [{ kind: 'plaintext', value: '新语言说明没有旧的结构化事实。' }], source: '新语言服务' }
   notifyHoverDocumentationUpdated({ projectId: 'p', tree: 'main', uri: 'file:///E:/project/src/a.py', version: 1 })
@@ -918,6 +937,92 @@ test('frequent background updates during a full-documentation read keep it runni
   assert.equal(s.symbolDocumentation.value.sections[0].value, '新的中文说明。')
 })
 
+test('pinned progressive documentation coalesces exact cache updates and keeps content through a cache miss', async t => {
+  const pending = [], originalSections = [{ kind: 'plaintext', value: 'Original full document.' }]
+  const progressive = { progressive: true, total_parts: 5 }
+  const partial = { sections: [{ kind: 'plaintext', value: '已有中文简介。' }], originalSections,
+    documentation_translation: { ...progressive, status: 'pending', translated_parts: 1 } }
+  const { subject: s, fake, clients } = await setup(t, { lspServer: { available: true } }, {
+    capabilities: { hoverProvider: true }, hover: (_token, query) => query.cachedOnly ? new Promise(resolve => pending.push(resolve)) : partial,
+  })
+  const editor = fake.editors[0]
+  editor.setSelection(new fake.monaco.Range(1, 2, 1, 2))
+  await s.showDocumentation(); s.toggleDocumentationPin()
+  editor.setSelection(new fake.monaco.Range(1, 3, 1, 3)); editor.scrollTop = 320
+  const before = clone(s.snapshot()), focused = editor.focusCount
+  const change = { projectId: 'p', tree: 'main', uri: 'file:///E:/project/src/a.py', version: 1,
+    position: { line: 0, character: 1 }, status: 'pending', translated_parts: 2, ...progressive }
+  notifyHoverDocumentationUpdated({ ...change, position: { line: 0, character: 2 } })
+  await settle()
+  assert.equal(pending.length, 0)
+  notifyHoverDocumentationUpdated(change)
+  await settle()
+  assert.equal(pending.length, 1)
+  notifyHoverDocumentationUpdated({ ...change, translated_parts: 3 })
+  notifyHoverDocumentationUpdated({ ...change, status: 'ready', translated_parts: 5 })
+  assert.equal(pending.length, 1)
+  pending[0](null); await settle()
+  assert.equal(pending.length, 2)
+  assert.equal(s.symbolDocumentation.value.sections[0].value, '已有中文简介。')
+  assert.equal(s.symbolDocumentation.value.loading, false)
+  pending[1]({ ...partial, sections: [{ kind: 'plaintext', value: '完整中文说明。' }],
+    documentation_translation: { ...progressive, status: 'ready', translated_parts: 5 } })
+  await settle()
+  assert.deepEqual(clone(clients[0].calls.filter(([method]) => method === 'hover').slice(1).map(call => [call[2], call[4]])),
+    Array.from({ length: 2 }, () => [{ lineNumber: 1, column: 2 }, { cachedOnly: true }]))
+  assert.equal(s.symbolDocumentation.value.sections[0].value, '完整中文说明。')
+  assert.deepEqual(clone(s.symbolDocumentation.value.originalSections), originalSections)
+  assert.equal(s.symbolDocumentation.value.pinned, true)
+  assert.equal(editor.focusCount, focused)
+  assert.deepEqual(clone(s.snapshot()), before)
+})
+
+test('dependency invalidation clears old Chinese and original documentation while preserving the pin and target', async t => {
+  const pending = [], first = {
+    sections: [{ kind: 'plaintext', value: '旧版本中文。' }],
+    originalSections: [{ kind: 'plaintext', value: 'Old dependency documentation.' }],
+    documentation_translation: { progressive: true, status: 'pending', translated_parts: 1, total_parts: 3 },
+  }
+  let result = first
+  const { subject: s, fake, clients } = await setup(t, { lspServer: { available: true } }, {
+    capabilities: { hoverProvider: true },
+    hover: (token, query) => query.cachedOnly ? new Promise(resolve => pending.push({ token, resolve })) : result,
+  })
+  const editor = fake.editors[0]
+  editor.setSelection(new fake.monaco.Range(1, 2, 1, 2))
+  await s.showDocumentation(); s.toggleDocumentationPin()
+  editor.setSelection(new fake.monaco.Range(1, 4, 1, 4))
+  const before = clone(s.snapshot()), focused = editor.focusCount
+  const change = { projectId: 'p', tree: 'main', uri: 'file:///E:/project/src/a.py', version: 1 }
+  const position = { line: 0, character: 1 }
+  notifyHoverDocumentationUpdated({ ...change, ...first.documentation_translation, position, translated_parts: 2 })
+  assert.equal(pending.length, 1)
+  notifyHoverDocumentationUpdated({ ...change, status: 'invalidated', version: 2 })
+  assert.equal(s.symbolDocumentation.value.sections[0].value, '旧版本中文。')
+
+  notifyHoverDocumentationUpdated({ ...change, status: 'invalidated' })
+  assert.equal(pending[0].token.isCancellationRequested, true)
+  assert.equal(s.symbolDocumentation.value.revisionNotice, documentationInvalidatedMessage)
+  assert.deepEqual(clone(s.symbolDocumentation.value.sections), [])
+  assert.deepEqual(clone(s.symbolDocumentation.value.originalSections), [])
+  assert.equal(s.symbolDocumentation.value.documentation_translation, undefined)
+  assert.equal(s.symbolDocumentation.value.pinned, true)
+  notifyHoverDocumentationUpdated({ ...change, status: 'running' })
+  assert.equal(clients[0].calls.filter(([method]) => method === 'hover').length, 2)
+
+  result = { sections: [{ kind: 'plaintext', value: '新版本中文。' }], originalSections: [{ kind: 'plaintext', value: 'New dependency documentation.' }] }
+  notifyHoverDocumentationUpdated({ ...change, status: 'ready', position })
+  pending[0].resolve(first)
+  await settle()
+  assert.equal(s.symbolDocumentation.value.sections[0].value, '新版本中文。')
+  assert.equal(s.symbolDocumentation.value.revisionNotice, undefined)
+  assert.deepEqual(clone(s.symbolDocumentation.value.originalSections), result.originalSections)
+  assert.equal(s.symbolDocumentation.value.pinned, true)
+  assert.equal(editor.focusCount, focused)
+  assert.deepEqual(clone(s.snapshot()), before)
+  assert.deepEqual(clone(clients[0].calls.at(-1)[2]), { lineNumber: 1, column: 2 })
+})
+
 test('Java complete explanation works without an installed language service and preserves the draft', async t => {
   const { subject: s, fake, clients, events } = await setup(t, {
     file: initialFile({ path: 'Example.java', lang: 'java', text: 'public class Example {}', uri: 'file:///E:/project/Example.java' }),
@@ -928,6 +1033,24 @@ test('Java complete explanation works without an installed language service and 
   assert.equal(await s.showDocumentation(), true)
   assert.match(s.symbolDocumentation.value.sections[0].value, /修饰符/)
   assert.equal(s.symbolDocumentation.value.source, 'Java 代码说明')
+  assert.equal(clients.length, 0)
+  assert.deepEqual(clone(s.snapshot()), before)
+  assert.equal(events.filter(([name]) => name === 'save').length, 0)
+})
+
+test('non-Java local explanations open the full reader without a language service or source edits', async t => {
+  const local = { sections: [{ kind: 'markdown', value: '定义函数，函数体在调用时执行。' }],
+    symbol: { name: 'def', language: 'python', category: '关键字', purpose: '定义函数，函数体在调用时执行。' },
+    tokenSection: { kind: 'markdown', value: '定义函数，函数体在调用时执行。' }, source: 'Python 语法说明', localOnly: true }
+  const { subject: s, fake, clients, events } = await setup(t, {
+    file: initialFile({ path: 'example.py', lang: 'python', text: 'def read():\n    pass', uri: 'file:///E:/project/example.py' }),
+    documentKey: 'p/main/example.py', readonly: true, lspServer: { available: false },
+  }, { getTokenHover: () => local })
+  const before = clone(s.snapshot())
+  assert.equal(await s.showDocumentation(), true)
+  assert.equal(s.symbolDocumentation.value.source, 'Python 语法说明')
+  assert.deepEqual(clone(s.symbolDocumentation.value.symbol), local.symbol)
+  assert.equal(fake.editors[0].calls.some(([name, action]) => name === 'action' && action === 'editor.action.showHover'), false)
   assert.equal(clients.length, 0)
   assert.deepEqual(clone(s.snapshot()), before)
   assert.equal(events.filter(([name]) => name === 'save').length, 0)

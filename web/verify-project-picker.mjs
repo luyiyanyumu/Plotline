@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // Real Chrome/Vue; every API (including native picker) is intercepted before reaching backend.
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const playwright = pw.default || pw, base = process.argv[2] || 'http://127.0.0.1:5175', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || fileURLToPath(new URL('../.tmp/project-picker-ui', import.meta.url)))
 fs.mkdirSync(output, { recursive: true })
@@ -12,7 +12,7 @@ const checks = [], screenshots = [], scenarios = [], errors = [], forbidden = []
 let page, failure = null, apiCount = 0
 const redact = value => String(value).replace(/([?&]token=)[^&\s"']+/gi, '$1[redacted]').replace(/Bearer\s+[^\s"']+/gi, 'Bearer [redacted]')
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done }); return { promise, resolve } }
-const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 try {
   async function scenario(name, { nativeAvailable = true, pick = async () => ({ path: 'E:/picker-fixture/selected', cancelled: false }), initialProjects = [], remembered } = {}) {
     const context = await browser.newContext({ viewport: { width: 1320, height: 860 }, serviceWorkers: 'block' })

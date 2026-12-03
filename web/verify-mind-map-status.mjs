@@ -10,9 +10,9 @@ await mkdir(output,{recursive:true})
 const appSource=await(await fetch(`${base}/src/App.vue`)).text()
 const vuePath=appSource.match(/from ["']([^"']*vue\.js[^"']*)["']/)?.[1]
 assert.ok(vuePath,'Vite server required')
-const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'playwright-core')
 const {chromium}=pw.default||pw
-const browser=await chromium.launch({executablePath:process.env.CHROME_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true})
+const browser=await chromium.launch({executablePath:process.env.CHROME_PATH || undefined,headless:true})
 const report={passed:false,checks:[],screenshots:[],errors:[],forbidden:[],measurements:{}}
 const missing={state:'waiting',running:false,revision:1,coverage_known:true,coverage_total:646,described:24,missing:622,total:24,done:0,written:0,failed:0,
   block_reason:'model_not_configured',action:'configure_model',note:'请在设置 → 模型与连接中配置可用模型。'}

@@ -9,7 +9,7 @@ const diagnose = process.argv.includes('--diagnose-known-duplicate')
 const previewOnly = process.argv.includes('--preview-only')
 const pendingAcceptOnly = process.argv.includes('--accept-held-resolve')
 fs.mkdirSync(output, { recursive: true })
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const vue = (await (await fetch(`${origin}/src/components/code/EditorPane.vue`)).text()).match(/from ["']([^"']*\/vue\.js[^"']*)["']/)?.[1]
 assert.ok(vue, 'Vite must serve the actual component')
 const oldClientPath = path.resolve('../.tmp/completion-polish-20261031/lspClient.snapshot-start.js')
@@ -50,7 +50,7 @@ const lang=ref('java'),pane=ref(null),files={java:{path:'src/demo/CompletionFixt
 createApp({setup(){return()=>h('div',{id:'app'},[h('header',{class:'fixture-head'},[h('b','Code-agent · 补全说明验收'),h('button',{id:'java',onClick:()=>lang.value='java'},'Java'),h('button',{id:'python',onClick:()=>lang.value='python'},'Python')]),h('div',{class:'fixture-workspace'},[h('main',{class:'fixture-main'},[h(EditorPane,{ref:pane,file:file.value,documents:Object.values(files).map(item=>({key:'completion-fixture/main/'+item.path,file:item,uri:item.uri,path:item.path,lang:item.lang,text:item.text})),documentKey:'completion-fixture/main/'+file.value.path,projectId:'completion-fixture',sessionId:'completion-session',readonly:false,languageServers:servers,lspServer:servers.find(s=>s.languages.includes(lang.value)),onChange:event=>state.changes.push(event),onSave:event=>state.saves.push(event)})]),h('aside',{class:'fixture-ai'},[h('h2','AI 代码助手'),h('p','补全与详情应保留在编辑区域。')])])])}}).mount('#app');
 Object.assign(state,{pane,lang,nextTick,files,monaco:ensureMonaco(),release(){state.holdResolve=false;for(const pending of state.pendingResolve.splice(0))pending.deliver()}});Object.defineProperty(state,'editor',{get(){return state.monaco.editor.getEditors().find(e=>e.getModel())}});
 </script></body></html>`
-const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 let page
 try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block' })

@@ -1,4 +1,4 @@
-"""Run the locally built, source-merged Harness driver.
+"""Run the source-merged Harness or the side-by-side native Rust edition.
 
 Only framed model/tool requests cross stdin/stdout. The child has no provider
 credentials, desktop profile, shell tools or network model adapter. Source and
@@ -10,14 +10,20 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
-from typing import Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from stat import S_ISREG
+from typing import Any
 
 _FRAME_LIMIT = 32 * 1024 * 1024
+_STARTUP_TIMEOUT = 20
 _CREATE_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-_prepared: dict[tuple, tuple[str, Path]] = {}
+_REQUIRED_ASSETS = ("runner.mjs", "verify.mjs", "core.mjs", "core-build.json", "package.json")
+_MISSING_ASSETS = "安装包缺少合并后的 Harness 源码或构建产物；源码目录请运行 npm run build:harness，安装包请重新安装。"
+_Command = tuple[str] | tuple[str, Path]
+_prepared: dict[tuple, _Command] = {}
 
 
 class HarnessError(RuntimeError):
@@ -38,6 +44,15 @@ def _node() -> str:
     if not node or (configured and not Path(configured).is_absolute()):
         raise HarnessError("DeepSeek Harness 需要 Node.js 22.14+；请安装后重试。")
     return str(node)
+
+
+def _runtime_paths() -> tuple[str, Path]:
+    node = _node()
+    configured = os.environ.get("CODE_AGENT_HARNESS_NODE_DIR")
+    source = Path(configured) if configured else Path(__file__).parent / "node"
+    if configured and not source.is_absolute():
+        raise HarnessError("CODE_AGENT_HARNESS_NODE_DIR 必须是绝对路径。")
+    return node, source.resolve()
 
 
 async def _command(*args: str, cwd: Path | None = None, timeout: float = 300) -> tuple[int, str]:
@@ -70,7 +85,6 @@ def _source_snapshot(source: Path) -> tuple:
     The Node verifier owns content hashes and build provenance. These stat keys
     only avoid launching it again for an unchanged runtime in this process.
     """
-    required = {"runner.mjs", "core.mjs", "core-build.json", "package.json"}
     try:
         entries = {}
 
@@ -96,11 +110,11 @@ def _source_snapshot(source: Path) -> tuple:
                         entries[name] = (stat.st_mtime_ns, stat.st_size)
 
         scan(source)
-        if not required.issubset(entries):
-            raise HarnessError("安装包缺少合并后的 Harness 源码或构建产物；源码目录请运行 npm run build:harness，安装包请重新安装。")
+        if not all(name in entries for name in _REQUIRED_ASSETS):
+            raise HarnessError(_MISSING_ASSETS)
         manifest = json.loads((source / "core-build.json").read_text(encoding="utf-8"))
         if not isinstance(manifest, dict):
-            raise ValueError("invalid build manifest")
+            raise TypeError("invalid build manifest")
         inputs = manifest["inputs"]
         if manifest.get("format") != 1 or not isinstance(inputs, dict) or not inputs:
             raise ValueError("unsupported build manifest")
@@ -116,19 +130,41 @@ def _source_snapshot(source: Path) -> tuple:
         raise HarnessError("Harness 源码清单不完整或无效，请重新构建或重新安装：" + str(exc)) from exc
 
 
-async def prepare_runtime() -> tuple[str, Path]:
-    node = _node()
-    configured = os.environ.get("CODE_AGENT_HARNESS_NODE_DIR")
-    source = Path(configured) if configured else Path(__file__).parent / "node"
-    if configured and not source.is_absolute():
-        raise HarnessError("CODE_AGENT_HARNESS_NODE_DIR 必须是绝对路径。")
-    source = source.resolve()
+async def _prepare_rust(configured: str) -> tuple[str]:
+    binary = Path(configured)
+    if not binary.is_absolute() or not binary.is_file():
+        raise HarnessError("CODE_AGENT_RUST_HARNESS 必须指向 Rust 内核可执行文件的绝对路径。")
+    try:
+        info = binary.stat()
+        key = ("rust", str(binary), info.st_mtime_ns, info.st_size)
+        command = (str(binary),)
+        if key in _prepared:
+            return command
+        code, output = await _command(*command, "--check", timeout=_STARTUP_TIMEOUT)
+        metadata = json.loads(output)
+        if code or not isinstance(metadata, dict):
+            raise ValueError("invalid engine check response")
+        if (metadata.get("package"), metadata.get("mode"), metadata.get("protocol")) != (
+            "plotline-engine", "rust-native", 1
+        ):
+            raise ValueError("unexpected engine identity or protocol")
+    except (OSError, ValueError, TimeoutError) as exc:
+        raise HarnessError("Rust 内核校验失败，请重新构建 Rust 版后重试。") from exc
+    _prepared.clear()
+    _prepared[key] = command
+    return command
+
+
+async def prepare_runtime() -> _Command:
+    if binary := os.environ.get("CODE_AGENT_RUST_HARNESS"):
+        return await _prepare_rust(binary)
+    node, source = _runtime_paths()
     snapshot = _source_snapshot(source)
     node_stat = Path(node).stat()
     key = (node, str(source), node_stat.st_mtime_ns, node_stat.st_size, snapshot)
     if key in _prepared:
         return _prepared[key]
-    code, output = await _command(node, str(source / "runner.mjs"), "--check", timeout=20)
+    code, output = await _command(node, str(source / "runner.mjs"), "--check", timeout=_STARTUP_TIMEOUT)
     if code:
         raise HarnessError("合并后的 Harness 内核校验失败；请运行 npm run build:harness 或重新安装：" + output)
     try:
@@ -141,14 +177,29 @@ async def prepare_runtime() -> tuple[str, Path]:
     return result
 
 
+def _node_command() -> tuple[str, Path]:
+    node, source = _runtime_paths()
+    # The child validates the source inventory and digests before serving any
+    # callbacks. Check the launcher, verifier and other required assets without
+    # following symlinks, then leave the full scan to that single process.
+    for name in _REQUIRED_ASSETS:
+        try:
+            if not S_ISREG((source / name).lstat().st_mode):
+                raise HarnessError("Harness 源码或构建产物必须是普通文件：" + name)
+        except OSError as exc:
+            raise HarnessError(_MISSING_ASSETS) from exc
+    return node, source / "runner.mjs"
+
+
 async def run_harness(
     start: dict[str, Any],
     request: Callable[[str, dict[str, Any]], Awaitable[Any]],
 ) -> dict[str, Any]:
-    """Service official driver callbacks; this transport makes no agent decisions."""
-    node, runner = await prepare_runtime()
+    """Both engines use the same permission-checked model and tool callbacks."""
+    binary = os.environ.get("CODE_AGENT_RUST_HARNESS")
+    command = await _prepare_rust(binary) if binary else _node_command()
     process = await asyncio.create_subprocess_exec(
-        node, str(runner), env=_child_env(), stdin=asyncio.subprocess.PIPE,
+        *command, env=_child_env(), stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         limit=_FRAME_LIMIT, creationflags=_CREATE_FLAGS,
     )
@@ -179,7 +230,7 @@ async def run_harness(
         try:
             result = await request(frame["method"], frame)
             await send({"type": "response", "id": frame["id"], "result": result})
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 -- propagate lifecycle cancellation unchanged
             # Budget/lifecycle hooks may use BaseException, and a provider may
             # independently cancel its request. Wake the transport in both cases
             # rather than leaving the official driver waiting for a lost reply.
@@ -187,29 +238,32 @@ async def run_harness(
                 callback_failure.set_result(exc)
 
     stderr_task = asyncio.create_task(read_stderr())
+
+    async def start_child() -> bytes:
+        try:
+            await send({**start, "type": "start"})
+        except (BrokenPipeError, ConnectionResetError):
+            # Startup validation may exit while the first frame is being sent.
+            # Read the child's diagnostic rather than surfacing a pipe error.
+            pass
+        line = await process.stdout.readline()
+        if not line:
+            await asyncio.shield(stderr_task)
+            raise HarnessError("Harness 内核启动失败：" + "".join(errors)[-2000:])
+        return line
+
     try:
-        await send({**start, "type": "start"})
-        while True:
-            read_task = asyncio.create_task(process.stdout.readline())
-            try:
-                ready, _ = await asyncio.wait(
-                    (read_task, callback_failure), return_when=asyncio.FIRST_COMPLETED,
-                )
-                if callback_failure in ready:
-                    raise callback_failure.result()
-                line = read_task.result()
-            finally:
-                if not read_task.done():
-                    read_task.cancel()
-                    await asyncio.gather(read_task, return_exceptions=True)
-            if not line:
-                break
+        try:
+            line = await asyncio.wait_for(start_child(), _STARTUP_TIMEOUT)
+        except TimeoutError as exc:
+            raise HarnessError("Harness 内核启动超时。") from exc
+        while line:
             try:
                 frame = json.loads(line)
             except (ValueError, UnicodeError) as exc:
-                raise HarnessError("官方 Harness 返回了无效协议帧。") from exc
+                raise HarnessError("Harness 返回了无效协议帧。") from exc
             if not isinstance(frame, dict):
-                raise HarnessError("官方 Harness 协议帧不是对象。")
+                raise HarnessError("Harness 协议帧不是对象。")
             kind = frame.get("type")
             if kind == "request" and frame.get("method") in ("model", "tool") and isinstance(frame.get("id"), str):
                 task = asyncio.create_task(serve(frame))
@@ -223,11 +277,23 @@ async def run_harness(
                     raise callback_failure.result()
                 raise HarnessError(str(frame.get("message") or frame.get("error") or "Harness 执行失败"))
             else:
-                raise HarnessError("官方 Harness 返回了不支持的协议消息。")
+                raise HarnessError("Harness 返回了不支持的协议消息。")
+            read_task = asyncio.create_task(process.stdout.readline())
+            try:
+                ready, _ = await asyncio.wait(
+                    (read_task, callback_failure), return_when=asyncio.FIRST_COMPLETED,
+                )
+                if callback_failure in ready:
+                    raise callback_failure.result()
+                line = read_task.result()
+            finally:
+                if not read_task.done():
+                    read_task.cancel()
+                    await asyncio.gather(read_task, return_exceptions=True)
         if terminal is None:
             if callback_failure.done():
                 raise callback_failure.result()
-            raise HarnessError("官方 Harness 未返回终态：" + "".join(errors)[-2000:])
+            raise HarnessError("Harness 未返回终态：" + "".join(errors)[-2000:])
         if callback_failure.done():
             raise callback_failure.result()
         completed = True
@@ -244,7 +310,7 @@ async def run_harness(
         if process.returncode is None:
             try:
                 await asyncio.wait_for(process.wait(), 3)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 forced = True
                 process.kill()
                 await process.wait()

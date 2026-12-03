@@ -8,9 +8,7 @@
 2. 每一步在第几行、源码长什么样（点一下跳到那里）；
 3. 它调用了谁、被谁调用（拼出调用链，而不是只看静态依赖）。
 
-**只对 Python 做**（标准库 `ast`，事实确定）。JS/TS/Vue 的启发式解析拿不到语句级
-结构，这里如实返回 `available: false` 与原因——宁可说"没做"，也不猜一个看起来
-很漂亮的假流程图（archify 的 Truth before spectacle）。
+Python 使用标准库 `ast`。JS/TS/Vue 等大括号语言由 `logic_brace` 按源码行和括号层级提取。
 
 不做的事：不画数据流（需要类型推断，我们没有）、不判"这步有没有副作用"、
 不把 `if/for` 的嵌套压平成一条线（缩进深度如实保留，否则读者会误判控制流）。
@@ -19,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from typing import Any, Callable
 
 #: 一次最多返回多少步（超长函数只给前 N 步，并标注截断）
@@ -145,16 +144,19 @@ def _steps_for_body(
 ) -> None:
     """把一段语句列表按顺序拆成步骤（嵌套层级如实保留）。"""
     for node in body:
-        if len(steps) >= MAX_STEPS:
+        if len(steps) > MAX_STEPS:
             return
         kind, label = _label(node)
+        source_line = _source_line(lines, node.lineno)
+        if kind == "if" and re.match(r"elif\b", source_line):
+            kind, label = "elif", STEP_LABELS["elif"]
         entry: dict[str, Any] = {
             "kind": kind,
             "label": label,
             "line": int(getattr(node, "lineno", 0) or 0),
             "end_line": int(getattr(node, "end_lineno", 0) or getattr(node, "lineno", 0) or 0),
             "depth": min(depth, MAX_DEPTH),
-            "text": _source_line(lines, int(getattr(node, "lineno", 0) or 0)),
+            "text": source_line,
             "names": [],
             "calls": [],
             "condition": "",
@@ -179,36 +181,40 @@ def _steps_for_body(
         # 分支/循环的子块：显示为缩进更深的步骤，保留控制流结构
         branch_counter[0] += 1
         for attr, branch_kind in (
-            ("body", kind if kind in ("if", "for", "while", "try", "with", "match") else "body"),
-            ("orelse", "else" if kind == "if" else "body"),
-            ("finalbody", "finally"),
+            ("body", kind if kind in ("if", "elif", "for", "while", "try", "with", "match") else "body"),
             ("handlers", "except"),
+            ("orelse", "else"),
+            ("finalbody", "finally"),
         ):
             children = getattr(node, attr, None)
             if not children:
                 continue
             if attr == "handlers":
-                child_stmts: list[ast.stmt] = []
                 for handler in children:
-                    child_stmts.extend(getattr(handler, "body", []) or [])
-                if child_stmts:
+                    if len(steps) > MAX_STEPS:
+                        return
                     marker = {
                         "kind": "except",
                         "label": STEP_LABELS["except"],
-                        "line": int(getattr(children[0], "lineno", 0) or 0),
-                        "text": "",
-                        "depth": min(depth + 1, MAX_DEPTH),
+                        "line": handler.lineno,
+                        "text": _source_line(lines, handler.lineno),
+                        "depth": min(depth, MAX_DEPTH),
                         "names": [],
                         "calls": [],
                         "condition": "",
                         "children": [],
                     }
                     entry["children"].append(marker)
+                    steps.append(marker)
                     _steps_for_body(
-                        child_stmts, lines, depth=depth + 2, steps=steps, branch_counter=branch_counter
+                        handler.body, lines, depth=depth + 2, steps=steps, branch_counter=branch_counter
                     )
                 continue
             if not isinstance(children, list):
+                continue
+            if (attr == "orelse" and isinstance(node, ast.If) and isinstance(children[0], ast.If)
+                    and children[0].col_offset == node.col_offset):
+                _steps_for_body(children, lines, depth=depth, steps=steps, branch_counter=branch_counter)
                 continue
             marker = {
                 "kind": "else" if branch_kind == "else" else ("finally" if branch_kind == "finally" else "if"),
@@ -221,9 +227,16 @@ def _steps_for_body(
                 "condition": "",
                 "children": [],
             }
-            if branch_kind in ("if", "for", "while", "try", "with", "match"):
+            if branch_kind in ("if", "elif", "for", "while", "try", "with", "match"):
                 marker["label"] = STEP_LABELS[branch_kind]
             entry["children"].append(marker)
+            if branch_kind in ("else", "finally") and len(steps) <= MAX_STEPS:
+                for lineno in range(children[0].lineno, node.lineno, -1):
+                    raw = lines[lineno - 1]
+                    if len(raw) - len(raw.lstrip()) == node.col_offset and re.match(rf"{branch_kind}\s*:", raw.lstrip()):
+                        steps.append({**marker, "line": lineno, "text": _source_line(lines, lineno),
+                                      "depth": min(depth, MAX_DEPTH)})
+                        break
             _steps_for_body(
                 children, lines, depth=depth + 2, steps=steps, branch_counter=branch_counter
             )
@@ -249,19 +262,11 @@ def _find_callable(tree: ast.AST, symbol: dict) -> ast.AST | None:
     return best
 
 
-def function_logic(
-    index: Any,
-    *,
-    read_text: Callable[[str], str],
-    symbol_id: str,
-) -> dict:
-    """一个函数/类的实现步骤 + 调用关系。非 Python 或定位不到时**如实不可用**。"""
-    row = index.symbol(symbol_id)
-    if row is None:
-        raise LogicError(f"符号不存在：{symbol_id}")
+def source_logic(row: dict, source: str) -> dict:
+    """Project statement steps from the supplied source and its symbol range."""
     rel = str(row.get("path") or "")
     base = {
-        "symbol_id": symbol_id,
+        "symbol_id": row.get("id") or "",
         "name": row.get("name") or "",
         "kind": row.get("kind") or "",
         "path": rel,
@@ -270,13 +275,11 @@ def function_logic(
         "confidence": row.get("confidence") or "high",
     }
     if not rel.endswith(".py"):
-        # 大括号语言（JS/TS/Vue/Java/C/Go…）走"按行 + 括号层级"的启发式扫描：
-        # 本仓 617 个可调用符号在前端代码里，一条"只有 Python 有"的理由就把它们
-        # 全判成空的，"实现方法"这件事等于没覆盖到一半（P11）。
         from code_agent.codeintel import logic_brace
 
         if logic_brace.supports(rel):
-            return logic_brace.brace_logic(index, read_text=read_text, symbol_id=symbol_id)
+            result, _ = logic_brace.brace_source_logic(row, source)
+            return result
         return {
             **base,
             "available": False,
@@ -287,10 +290,6 @@ def function_logic(
             "counts": {},
         }
 
-    try:
-        source = read_text(rel)
-    except Exception as exc:  # noqa: BLE001
-        raise LogicError(f"文件读不到：{rel}（{exc}）") from exc
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
@@ -338,8 +337,36 @@ def function_logic(
     body: list[ast.stmt] = list(getattr(node, "body", []) or [])
     steps: list[dict] = []
     _steps_for_body(body, lines, depth=0, steps=steps, branch_counter=[0])
-    truncated = len(steps) > MAX_STEPS or len(body) > len(steps)
-    steps = steps[:MAX_STEPS]
+    return {**base, "available": True, "steps": steps[:MAX_STEPS], "truncated": len(steps) > MAX_STEPS}
+
+
+def function_logic(
+    index: Any,
+    *,
+    read_text: Callable[[str], str],
+    symbol_id: str,
+) -> dict:
+    """一个函数/类的实现步骤及索引中的调用关系。"""
+    row = index.symbol(symbol_id)
+    if row is None:
+        raise LogicError(f"符号不存在：{symbol_id}")
+    row = {**row, "id": symbol_id}
+    rel = str(row.get("path") or "")
+    if not rel.endswith(".py"):
+        from code_agent.codeintel import logic_brace
+
+        if logic_brace.supports(rel):
+            return logic_brace.brace_logic(index, read_text=read_text, symbol_id=symbol_id)
+        return source_logic(row, "")
+
+    try:
+        source = read_text(rel)
+    except Exception as exc:  # noqa: BLE001
+        raise LogicError(f"文件读不到：{rel}（{exc}）") from exc
+    result = source_logic(row, source)
+    if not result["available"]:
+        return result
+    steps = result["steps"]
 
     # 它调了谁：把步骤里出现的调用名解析成索引里的符号（同名多处定义不认，避免乱连）。
     # 私有函数（`_step`）也要参与：调用链不该因为下划线就断。
@@ -433,14 +460,11 @@ def function_logic(
         "calls": len(calls),
     }
     return {
-        **base,
-        "available": True,
-        "steps": steps,
+        **result,
         "calls": calls[:40],
         "unresolved_calls": unresolved[:20],
         "callers": callers[:20],
         "counts": counts,
-        "truncated": truncated,
         "basis": "步骤来自标准库 ast 的语句序列（嵌套层级如实保留）；"
                  "调用关系按名字唯一匹配（同名多处定义不连）；调用方来自引用边（启发式）",
         "not_runtime_trace": True,

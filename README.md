@@ -1,271 +1,209 @@
 <p align="center">
-  <img src="web/public/brand/code-agent-mark.png" alt="Code-agent 标志" width="76">
+  <img src="web/public/brand/code-agent-mark.png" alt="Plotline 标志" width="76">
 </p>
 
-<h1 align="center">Code-agent · 编码智能体</h1>
+<h1 align="center">Plotline</h1>
 
-<p align="center">把代码编辑、AI 协作、项目地图和前端设计放进同一个工作台。</p>
+<p align="center">在同一个本地工作台中读代码、审查智能体的修改、运行测试和调整前端页面。</p>
 
-Code-agent 是一个在本地运行的 AI 编码工作台。你可以打开自己的项目，浏览和修改代码、让智能体执行开发与修复任务、查看工具调用和代码差异，再运行测试完成验证。
+[下载 Windows 安装包](https://github.com/luyiyanyumu/Plotline/releases/tag/v0.10.8) · [比较两个版本](#两个版本有什么区别) · [功能预览](#功能预览) · [从源码运行](#从源码运行) · [Docker 部署](#docker-部署)
 
-后端基于 **Python + FastAPI**，前端基于 **Vue 3 + Monaco Editor**。智能体循环由合并进仓库的 **DeepSeek Harness 源码**构建，Python 适配现有模型、工具、审批与会话。支持 DeepSeek、OpenAI 兼容接口和离线演示，项目数据保存在本机。
+![打开订单服务源码，在右侧查看智能体的读文件和测试记录](docs/images/plotline-workspace.png)
 
-![Code-agent 编码工作台：文件树、代码编辑器和 AI 助手](docs/images/workbench.jpg)
+## 两个版本有什么区别
 
-[功能预览](#功能预览) · [快速开始](#快速开始) · [模型配置](#模型配置) · [运行与部署](#运行与部署) · [项目结构](#项目结构)
+|  | Plotline 原版 | Plotline Rust 版 |
+| --- | --- | --- |
+| 智能体执行内核 | TypeScript 实现的 DeepSeek Harness，在 Node.js 中运行 | 原生 Rust 进程负责模型轮次与工具调度 |
+| 共用的功能 | Vue 工作台、Monaco 编辑器、Markdown 预览、思维导图、前端设计，以及 Python 后端的模型接入、工具和权限检查 | 同左 |
+| Windows 快捷方式 | **Plotline** | **Plotline Rust** |
+| 安装版用户数据 | `%LOCALAPPDATA%\Code-agent\data` | `%USERPROFILE%\.code-agent-rust-desktop` |
+
+两个版本可以并排安装。要比较同一项任务，请在两边分别配置同一模型、打开同一项目的两份副本，并使用相同的工具权限。源码层面的执行流程和离线测量条件见 [原版智能体内核](docs/agent-loop.md) 和 [Rust 版说明](docs/rust-edition.md)。
+
+## Windows 安装与更新
+
+适用于 **Windows 10 / 11 x64**，系统需有 **.NET Framework 4.8**。两个版本的完整包都内置 Python、Node.js、Git、WebView2 和 28 个语言服务。安装时会展开约 8.6 GiB 程序文件，升级时还需临时保存新旧文件。所开发项目自己的依赖、构建工具和调试组件按该项目要求安装。
+
+安装或再分发前，请阅读并接受适用于随包第三方运行时的条款。[运行时许可索引](web/public/third-party/runtime-notices/README.txt)
+
+1. 在 [v0.10.8 发布页](https://github.com/luyiyanyumu/Plotline/releases/tag/v0.10.8) 展开 **Assets**，下载 **`Restore-Plotline-Installers.cmd`**，放到有足够空间的文件夹。
+2. 在 Windows 资源管理器中双击该脚本。输入 **1** 选择 Plotline 原版，输入 **2** 选择 Plotline Rust。它会从该版本的 GitHub Release 下载所选版本缺少的分卷、核对 SHA-256，并在同一目录合成完整安装程序。
+
+   | 选择 | 合成的可双击安装文件 |
+   | --- | --- |
+   | 1 · 原版 | `Plotline-Setup-0.10.8-win-x64.exe` |
+   | 2 · Rust 版 | `Plotline-Rust-Setup-0.10.8-win-x64.exe` |
+
+   **离线安装**：在联网电脑上预先下载脚本和所选版的全部 `.exe.partNN` 分卷，再一起复制到目标电脑的同一文件夹运行。这里的 `NN` 是连续的卷号。发布页的 `SHA256SUMS.txt` 提供校验值。若脚本提示校验失败，依提示重新下载对应分卷，再继续合并。
+3. 双击生成的 **`.exe`**，选择安装位置。默认只为当前 Windows 用户安装。完成后从桌面或开始菜单打开对应的 **Plotline** 或 **Plotline Rust**。
+4. 首次使用，在工作台选择项目目录，再打开 **设置 → 模型与连接** 配置模型。看到文件树并能打开项目里的文件，即可开始编辑。模型对话还需要连接可用的模型服务。
+5. 更新时先保存项目、退出对应版本，从新版 Release 下载还原脚本，在新的空文件夹生成同一版本系列的新安装包，再覆盖安装。程序和用户数据分开存放，原有项目、会话和配置可以继续使用。[安装路径、校验与卸载说明](docs/windows-installer.md)
 
 ## 功能预览
 
-### 代码编辑与统一搜索
+以下截图取自同一份工作台构建。示例项目 Taskboard 使用合成数据。首页右侧的模型回复是离线演示脚本生成的，读文件和单元测试在示例项目中实际执行。
 
-- Monaco 多文件编辑器，支持代码高亮、保存、诊断、代码导航，以及接入语言服务器后的语义能力。
-- 文件名与代码全文搜索共用一个入口，可按范围和大小写筛选，直接跳到命中的文件、行和列。
-- 使用 `Ctrl+P` 查找文件，`Ctrl+Shift+F` 搜索代码，`Ctrl+S` 保存文件。
+### 写代码、读文档
 
-![统一搜索：在同一弹窗查找文件或代码内容](docs/images/search.jpg)
+用 **Ctrl+P** 查文件，**Ctrl+Shift+F** 查代码。Monaco 支持多文件编辑、诊断与代码导航。打开 Markdown 文件会直接看到渲染后的标题、表格和代码块，点 **源码** 可以编辑，点 **预览** 可以切回来。
 
-### 代码思维导图
+![Markdown 文件在编辑区直接渲染为目录表、计价约定和代码示例](docs/images/plotline-markdown-preview.png)
 
-以可浏览的地图呈现项目目录、文件与符号，通过节点定位代码、查看关联信息。文件编辑后索引与地图在后台更新，适合快速了解项目结构和调用关系。
+### 从思维导图定位代码
 
-完整 Windows 安装包已内置语言服务器及其分析运行环境，覆盖 Java、Python、JavaScript / TypeScript、Vue、C / C++、Go、Rust、C# 等语言；源码与 npx 模式仍按本机工具环境提供语义能力。
+按目录、文件和符号浏览项目结构。选中节点后查看代码依据、引用和诊断，再跳到对应源码。已有结构索引可直接浏览，需要模型补充的功能描述会单独显示状态。
 
-![代码思维导图：从项目结构导航到代码](docs/images/code-map.jpg)
+![选中订单服务文件后，导图显示来源、符号和引用该文件的测试](docs/images/plotline-project-map.png)
 
-### 可视化前端设计
+### 用真实页面调前端
 
-在真实页面预览中选择元素，通过图层树和属性面板调整位置、尺寸与样式。支持画布缩放和平移、拖动与缩放元素、撤销重做、设备尺寸预览，以及保存样式修改。
+从 **前端设计** 打开静态 HTML 入口，或连接已经运行的 Vue、React 等开发服务。在画布中选择元素，用图层和属性面板调整位置、尺寸、布局，再保存样式。需要同时检查 API 与两端日志时，使用顶部的 **联调**。[前后端联调说明](docs/frontend-backend-integration.md)
 
-静态页面可直接选择 HTML 入口；Vue、React 等项目可填写已运行的前端开发服务地址。
+![在前端设计画布中选中任务卡标题，右侧显示元素路径、位置与尺寸](docs/images/plotline-design-canvas.png)
 
-![可视化前端设计：图层、画布和元素属性](docs/images/frontend-design.jpg)
+### 协作、审查与设置
 
-### AI 助手与按需多智能体协作
+Lead 可以读取代码、调用工具、委派子任务并汇总结果。AI 面板展示工具执行原因和结果，**修改**面板可逐项查看差异。Git、集成终端、运行和调试集中在工作台内。通过 **Ctrl+,** 打开设置，按名称查找主题、编辑器、模型、权限及扩展。[子智能体协作](docs/subagent-runtime.md)
 
-Lead 可以独立读取代码、修改文件、运行工具并验证结果；适合并行的任务可按文件范围、依赖和交付目标委派给子智能体，结果在主对话中汇总。
+![纯白设置窗口，左侧为分类和搜索，右侧为项目目录、动效和主题](docs/images/plotline-settings.png)
 
-执行内核以 DeepSeek Harness `0.2.1-rc.1` 的原始 TypeScript 源码为基础，循环、会话与工具调度代码位于本仓库并可直接修改，构建产物随安装包分发。现有权限检查、审批、取消与执行记录由 Code-agent 接入。实现边界与本地验证命令见 [Agent loop](docs/agent-loop.md)。
+## 从源码运行
 
-工具调用展示参数、执行状态与返回结果。需要授权的操作通过审批继续执行，会话与执行记录可回看。MCP、技能、插件、记忆和知识库可在设置中管理。
+适合要改工作台或执行内核的开发者。两版共用 Python 3.11+、Node.js 22.14+、npm 和 Git。Windows 从源码运行 Rust 版还需当前稳定版 Rust 工具链（含 Cargo）和对应的 MSVC C++ 链接工具。只使用 Windows 完整安装包时可跳过本节。
 
-![AI 助手：查看真实工具调用和离线演示测试结果](docs/images/agent-tools.jpg)
+### 1. 获取本次发行的源码
 
-### Git、终端与调试
+在 **Windows PowerShell 或 macOS / Linux 终端**打开准备存放项目的父目录，逐行执行。后续提到的“仓库根目录”指包含 `pyproject.toml` 和 `package.json` 的 `Plotline` 文件夹。
 
-- Git 面板集中管理分支、待提交文件和远程同步，修改面板可审阅代码差异；任务需要隔离时可使用独立工作树。
-- 集成终端、项目运行和测试入口，执行结果与当前项目关联。
-- 支持 Python 和 Java 断点调试；Java 调试需要 JDT LS 与 Microsoft java-debug 插件。JavaScript / Vue 调试尚未接入。
-
-![Git 面板：查看当前分支与待提交文件](docs/images/git-changes.jpg)
-
-### 前后端联调
-
-从顶部“联调”或“运行 → 前后端联调”打开底部工具窗口，集中管理前后端服务、页面预览、接口请求和双端日志。
-
-- 自动发现项目运行配置，也可填写启动命令或连接已有服务；一键启动会先等待后端就绪，再启动前端。
-- 支持整体或单端重启、停止，运行状态与错误可直接查看；连接已有服务时，停止只会断开联调。
-- 在工作台预览真实页面，调试 GET、POST、PUT、PATCH、DELETE 等请求，支持请求头、请求体、登录会话、响应耗时和请求历史。
-- 前后端日志合并展示，可按来源筛选并跳转到代码位置。配置按项目保存在本机，关闭面板不会停止服务。
-
-前端源码修改后点击“刷新预览”载入最新页面。配置方法和使用边界见 [前后端联调](docs/frontend-backend-integration.md)。
-
-### 桌面 IDE
-
-双击 Code-agent 直接进入工作台，后台自动准备运行环境与服务。编辑器、项目、思维导图、前端设计和 AI 助手共用一个主窗口；底部“应用状态”和设置中的“关于与诊断”提供运行状态、重启、日志和检查更新。
-
-- 顶部菜单统一管理文件、编辑、导航、视图与运行操作，左侧工具栏切换项目、搜索、Git、调试与 AI。
-- 终端、问题、运行、调试和输出集中到底部工具窗口，支持拖动调整高度；侧栏显隐和布局会自动记忆。
-- `Ctrl+Shift+P` 打开命令面板，`Ctrl+Shift+S` 保存当前项目全部已修改文件，`Ctrl+Shift+F12` 切换专注模式；可从“视图”恢复默认布局。
-- 支持高 DPI 系统文件夹窗口与矢量标志；空工作区按需加载编辑器，首次打开文件后复用编辑器模块。
-
-![IDE 布局示例：顶部菜单、项目树、编辑区、右侧 AI 与底部工具窗口（演示项目）](docs/images/ide-layout.png)
-
-Windows 用户可以安装包含运行环境的完整安装包，通过桌面或开始菜单快捷方式直接打开 IDE，无需浏览器或源码目录。关闭时保护未保存内容和正在执行的任务；正常退出会停止本次应用启动的服务。源码开发时也可单独构建 `Code-agent.exe`。完整操作见 [Windows 安装包](docs/windows-installer.md) 和 [桌面应用使用说明](docs/launcher.md)。
-
-运行维护按需从工作台打开，不再占用独立启动器窗口。
-
-![桌面 IDE：单窗口工作台与底部应用状态入口](docs/images/desktop-ide.png)
-
-> 配图来自实际工作台，使用合成的演示项目；IDE 布局图使用隔离的界面测试数据。离线演示中的工具读取、文件保存和测试执行均在隔离工程内完成；预置演示回答不代表真实模型的任务成功率或性能。
-
-## 快速开始
-
-> 当前完整 Windows 安装包为本地构建产物，尚未上传 GitHub Releases；Harness 源码合并与新启动器也尚未发布到 npm。`@latest` 仍对应已发布版本。
-
-### Windows 安装包
-
-双击本地生成的 **`Code-agent-Setup-0.10.2-win-x64.exe`**（位于 `dist/installers/` 目录），安装后通过桌面或开始菜单中的 **Code-agent** 打开。安装包内含前后端、Node.js、Python 及后端依赖、Git、WebView2 和全部 28 个代码分析服务，无需手动安装或配置语言服务器，也不需要源码目录。Java 分析内置 Java 21、Eclipse JDT 和 Lombok IDE 适配层；其他语言配套的 Go、Rust、.NET、Dart、Ruby、Swift 等运行环境也一并提供。完整语言范围及项目依赖边界见 [Windows 安装与更新](docs/windows-installer.md)。
-
-默认程序位置为 `%LOCALAPPDATA%\Programs\Code-agent`，用户数据位于 `%LOCALAPPDATA%\Code-agent\data`；模型密钥需要在首次使用时自行配置。支持 Windows 10 / 11 x64 和系统 .NET Framework 4.8。构建命令为 `npm run build:installer`，详见 [Windows 安装与更新](docs/windows-installer.md)。
-
-### 使用 npx 下载并启动
-
-准备 **Node.js 22.14+** 和 **Python 3.11+**，运行：
-
-```bash
-npx @luyiyanyumu/code-agent@latest
+```sh
+git clone --branch v0.10.8 https://github.com/luyiyanyumu/Plotline.git
+cd Plotline
 ```
 
-首次启动会下载应用、创建独立 Python 虚拟环境、安装后端依赖并检查包内 Harness 内核（无需再下载 Harness 依赖），然后自动打开 **[http://127.0.0.1:8765](http://127.0.0.1:8765)**。前端已随发行包构建，无需克隆仓库或执行 `npm ci`；之后启动会复用已安装的运行环境。
+`git clone` 把给定 HTTPS 地址的仓库下载到本机；`--branch v0.10.8` 选择与安装包对应的发布标签。`cd` 把终端切换到新建的仓库目录。已有这份源码可直接在根目录继续。
 
-下载并准备最新版，暂不启动：
+### 2. 安装开发依赖并构建工作台
 
-```bash
-npx @luyiyanyumu/code-agent@latest install
+**Windows PowerShell，在仓库根目录**。以下命令假定 Python 启动器 `py` 已安装。若平常使用的是 `python`，第一行也可以用该 Python 3.11+ 解释器创建虚拟环境。
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+npm.cmd ci --ignore-scripts
+npm.cmd run build:harness
+npm.cmd --prefix web ci
+npm.cmd --prefix web run build
 ```
 
-更新也可以使用：
+**macOS / Linux 终端，在仓库根目录**。使用系统的 `python3` 和虚拟环境下的 `bin/python`。
 
-```bash
-npx @luyiyanyumu/code-agent@latest update
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"
+npm ci --ignore-scripts
+npm run build:harness
+npm --prefix web ci
+npm --prefix web run build
 ```
 
-更新完成后，在旧服务终端按 `Ctrl+C` 停止，再运行 `npx @luyiyanyumu/code-agent@latest`。会话、配置和密钥保存在 `~/.code-agent`，更新程序不会覆盖它们。启动后可在 **设置 → 模型与连接** 中配置密钥；追加 `--provider offline` 可体验离线演示。
+| 步骤 | 命令的含义与成功标志 |
+| --- | --- |
+| 创建 Python 环境 | Windows 的 `py -3` 选择已安装的 Python 3；其他系统用 `python3`。`-m venv .venv` 表示运行 Python 的虚拟环境模块，将解释器和依赖隔离到当前目录下的 `.venv`。 |
+| 安装后端 | 前缀 `.\.venv\Scripts\` 或 `.venv/bin/` 指向刚创建的解释器。`-m pip install` 用它安装依赖；`-e` 让源码改动直接生效。引号内的 `.` 表示当前项目，`[dev]` 加装测试依赖。 |
+| 准备原版内核 | `npm` 是 Node.js 的包管理器，Windows 的 `npm.cmd` 是它的命令入口。`ci` 使用锁文件安装固定版本，`--ignore-scripts` 跳过根目录依赖的安装脚本。`run build:harness` 运行仓库定义的构建任务，生成原版智能体内核。 |
+| 构建共用界面 | `--prefix web` 让 npm 在 `web` 子项目工作；先用 `ci` 安装依赖，再用 `run build` 生成页面。看到构建成功且有 `web/dist/index.html` 即可启动。 |
 
-发行包：[npm · @luyiyanyumu/code-agent](https://www.npmjs.com/package/@luyiyanyumu/code-agent)。更多命令、运行目录和自定义选项见 [npx 安装与更新](docs/npx.md)。
+任何一步报错都先停在该步，处理后重试。两套命令任选一套即可。
 
-### 从源码开发
+### 3. 启动并验证
 
-#### 1. 安装依赖
-
-准备 **Python 3.11+**、**Node.js 22.14+** 和 **Git**，然后克隆项目：
-
-```bash
-git clone https://github.com/luyiyanyumu/Code-agent.git
-cd Code-agent
-python -m venv .venv
-```
-
-激活 Python 虚拟环境：
+**原版，一台机器、一个端口。** 在仓库根目录运行对应平台的两行命令。示例选择离线模型，首次验证无需提供 API 密钥。
 
 ```powershell
 # Windows PowerShell
-.\.venv\Scripts\Activate.ps1
+$env:CODE_AGENT_WEB_DIST = (Resolve-Path .\web\dist).Path
+.\.venv\Scripts\python.exe -m code_agent.server --provider offline --port 8765
 ```
 
-```bash
-# macOS / Linux
-source .venv/bin/activate
+```sh
+# macOS / Linux 终端
+export CODE_AGENT_WEB_DIST="$PWD/web/dist"
+.venv/bin/python -m code_agent.server --provider offline --port 8765
 ```
 
-安装后端与前端依赖：
+`CODE_AGENT_WEB_DIST` 指向上一步构建出的页面，使 Python 服务同时提供 UI 和 API。PowerShell 的 `$env:` 向当前终端设置环境变量，括号先执行 `Resolve-Path`，`.Path` 取其绝对路径。macOS / Linux 的 `export` 将变量传给后续进程，`$PWD` 是当前目录，双引号能保留含空格的路径。`#` 开头是注释。`-m code_agent.server` 启动后端模块，`--provider offline` 使用演示模型，`--port 8765` 指定本地端口。服务默认只监听本机。
 
-```bash
-pip install -e ".[dev]"
-npm ci --ignore-scripts --no-audit --no-fund
-npm run build:harness
-python -m code_agent.harness --prepare
-cd web
-npm ci
-cd ..
+打开 [工作台](http://127.0.0.1:8765/) 和 [健康检查](http://127.0.0.1:8765/healthz)。前者应显示编辑器，后者应返回 JSON。终端按 **Ctrl+C** 停止。正式接入模型时，在仓库根目录按 `.env.example` 建立 `.env`、填写配置，重新启动时去掉 `--provider offline`。
+
+**Rust 版，Windows PowerShell，在仓库根目录。**
+
+```powershell
+& ".\Plotline Rust.cmd"
 ```
 
-#### 2. 配置模型
+`&` 运行后面引号里的脚本；`.\` 表示当前目录，文件名包含空格所以要加引号。也可在资源管理器中双击同一个文件。脚本复用 `.venv` 和 `web/dist`，首次会通过 Cargo 构建缺少的 Release 引擎、自检，然后打开 [Rust 版工作台](http://127.0.0.1:8775/)。看到“Rust 引擎…自检通过”并能打开文件即启动成功，在这个终端按 **Enter** 结束。源码入口的数据保存在当前用户的 `.code-agent-rust`，与桌面安装版独立。
 
-将 `.env.example` 复制为 `.env`，再填写自己的模型配置。也可以启动后在 **设置 → 模型与连接** 中配置。
+**开发前端时使用热更新。** 保持原版后端运行，另开终端进入同一仓库根目录，Windows PowerShell 运行下行，macOS / Linux 将开头的 `npm.cmd` 换为 `npm`。
 
-```dotenv
-CODE_AGENT_PROVIDER=deepseek
-DEEPSEEK_API_KEY=填写自己的密钥
+```powershell
+npm.cmd --prefix web run dev -- --host 127.0.0.1 --port 5175 --strictPort
 ```
 
-`.env` 不应提交到版本库。可用配置与默认值见 [.env.example](.env.example)。
+`run dev` 启动 Vite 开发服务。中间的 `--` 把后面的选项传给 Vite；`--host 127.0.0.1` 只接受本机访问；`--port 5175` 选用前端端口；`--strictPort` 在端口占用时直接提示。打开 [开发页面](http://127.0.0.1:5175/)，其 API 默认转发到 8765。
 
-#### 3. 启动工作台
+### npm 发行渠道
 
-推荐在项目根目录打开启动器：
+也可通过 npm 获取原版浏览器入口，前提是本机具备 Node.js 22.14+ 和 Python 3.11+。在任意目录的 PowerShell 运行下行，macOS / Linux 使用 `npx` 代替 `npx.cmd`。
 
-```bash
-# Windows 从源码首次使用时构建 exe
-npm run build:launcher
-npm run launcher
+```powershell
+npx.cmd @luyiyanyumu/code-agent@latest
 ```
 
-Windows 可直接双击 **`Code-agent.exe`**，服务准备好后自动显示工作台。旧脚本和网页维护入口继续兼容；源码默认前端 **5175**、后端 **8765**，完整安装版会避开其他项目占用的端口。退出时按服务归属和任务状态安全收尾。
+`npx` 下载并运行 npm 包，`@luyiyanyumu/` 是发布者命名空间，末尾的 `@latest` 选择 npm 已发布的最新版本。首次启动会准备独立环境并打开本地网页。npm 与 GitHub 桌面发行分别发布，要使用本页 0.10.8 的确定版本请选安装包或对应 Git 标签。[npm 包](https://www.npmjs.com/package/@luyiyanyumu/code-agent) · [npx 使用说明](docs/npx.md)
 
-也可以分别在终端手动启动。第一个终端，在项目根目录启动后端：
+## Docker 部署
 
-```bash
-python -m code_agent.server --port 8765
-```
+仓库附带的 Compose 部署运行**原版 Node.js 内核**。需要 Docker Engine / Docker Desktop、Docker Compose v2、Node.js 22.14+ 和 npm。以下命令从仓库根目录运行。
 
-第二个终端启动前端：
+1. 先按“安装开发依赖并构建工作台”里的 **四条 npm 命令**构建原版内核与网页。后端 Python 依赖会安装在容器里。
+2. 在根目录新建 `.env`，或编辑已有文件。仅本机试用时可设置以下两行。等号左边是变量名，右边是该部署的取值。第一行选择离线模型，第二行将 Web 端口绑定到本机回环地址；默认端口是 8080。若提供给其他人访问，请先启用认证、设定独立管理员密码，并配置 HTTPS 入口。
 
-```bash
-cd web
-npm run dev -- --host 127.0.0.1 --port 5175 --strictPort
-```
+   ```dotenv
+   CODE_AGENT_PROVIDER=offline
+   CODE_AGENT_HTTP_PORT=127.0.0.1:8080
+   ```
 
-打开 **[http://127.0.0.1:5175](http://127.0.0.1:5175)**，选择项目目录即可使用。
+3. 在 **Windows PowerShell 或 macOS / Linux 终端**启动并查看状态。
 
-已有脚本自动化可继续使用 `start-code-agent.vbs --start-only --no-open`：显式传入参数时保留原服务启动流程。更多命令与更新行为见 [启动器使用说明](docs/launcher.md)。
+   ```sh
+   docker compose up -d --build
+   docker compose ps
+   ```
 
-没有模型密钥时，可将后端命令改为下面这一条体验离线演示：
+   `docker compose` 使用根目录的 `docker-compose.yml`。`up` 创建或启动应用和 nginx，`-d` 让服务后台运行，`--build` 在启动前构建镜像；`ps` 列出两个服务的状态。打开 [容器中的工作台](http://127.0.0.1:8080/) 和 [容器健康检查](http://127.0.0.1:8080/healthz)。要看启动错误，可运行 `docker compose logs app`，其中 `logs` 查看日志，`app` 是后端服务名。
 
-```bash
-python -m code_agent.server --provider offline --port 8765
-```
+4. 停止部署时在同一目录运行 `docker compose down`。`down` 停止并移除本次容器与网络；会话、配置和项目保存在名为 `agent-data` 的卷中。容器内的工作台访问容器文件系统，已有宿主机项目需要通过 Compose 的 `volumes` 显式挂载后才能打开。更新对应源码后，重新构建前端和内核，再执行第 3 步。
 
-离线模式用于演示和回归，不调用真实 AI 服务。
+## 模型与项目数据
 
-## 模型配置
-
-| 接入方式 | 配置 |
+| 模型 | 配置方式 |
 | --- | --- |
-| DeepSeek | `CODE_AGENT_PROVIDER=deepseek`、`DEEPSEEK_API_KEY` |
-| OpenAI 兼容服务 | `CODE_AGENT_PROVIDER=openai_compat`、`OPENAI_BASE_URL`、`OPENAI_API_KEY`、`OPENAI_MODEL` |
-| 离线演示 | `CODE_AGENT_PROVIDER=offline`，不需要模型密钥 |
+| DeepSeek | 在 **设置 → 模型与连接** 配置，或设置 `CODE_AGENT_PROVIDER=deepseek` 和 `DEEPSEEK_API_KEY` |
+| OpenAI 兼容接口 | 选择 `openai_compat`，设置 `OPENAI_BASE_URL`、`OPENAI_API_KEY` 和 `OPENAI_MODEL` |
+| 离线演示 | `CODE_AGENT_PROVIDER=offline`，使用预置响应验证界面与工具执行 |
 
-环境变量优先于 `.env`。完整 Windows 安装版自动使用内置语言服务器，也允许显式覆盖配置。源码与 npx 模式的语言服务，以及调试器、向量服务与外部 MCP 服务，仍按需配置。
-
-## 运行与部署
-
-### Docker
-
-当前 Compose 使用本地前端与 Harness 构建产物，部署前先构建：
-
-```bash
-npm ci --ignore-scripts --no-audit --no-fund
-npm run build:harness
-cd web
-npm ci
-npm run build
-cd ..
-docker compose up -d --build
-```
-
-打开 **[http://localhost:8080](http://localhost:8080)**。应用数据保存在 `agent-data` 卷中。
-
-### 数据与访问
-
-- 本地数据默认位于 `~/.code-agent`，可通过 `CODE_AGENT_HOME` 指定其他目录。
-- 会话、记忆、配置和执行记录存放在本机；调用外部模型或工具时会发送任务需要的数据。
-- 默认是免登录的本地单用户模式；对外提供服务前，应配置认证、访问边界和自己的管理员密码。
-- 功能需要审批时仍需显式授权，离线模式和多智能体不会绕过权限判断。
-
-### 开发验证
-
-```bash
-# 项目根目录
-python -m pytest
-
-# 前端
-cd web
-npm test
-npm run build
-```
+直接从源码启动时，系统环境变量优先于仓库根目录的 `.env`。原版源码和 npx 默认把数据写入当前用户的 `.code-agent`，可用 `CODE_AGENT_HOME` 指定独立目录。Compose 模式从 `docker-compose.yml` 的 `environment` 向容器传值；使用额外的模型变量时，也须在那里声明。会话和项目配置保存在本地，调用外部模型时会发送本次任务所需的上下文。不要把密钥或个人数据提交到仓库。[环境变量示例](.env.example)
 
 ## 项目结构
 
-```text
-code_agent/          后端、Agent Loop、模型适配、工具、会话与项目索引
-  harness/node/      合并的 Harness TypeScript 源码、构建入口与随包内核
-web/                 Vue 编码工作台与 Monaco 编辑器
-chat-app/            独立通用对话应用，有自己的后端、配置和启动方式
-tests/               后端测试与合成测试夹具
-scripts/             启动、检查和开发验证脚本
-npm/launcher*        独立启动器、服务管理与更新界面
-docs/                功能说明与配图
-```
+| 目录 | 内容 |
+| --- | --- |
+| `web/` | 两版共享的 Vue 工作台、Monaco 编辑器和 Markdown 预览 |
+| `code_agent/` | Python 服务、模型与工具适配、代码索引、会话与权限 |
+| `code_agent/harness/node/` | 原版执行内核的 TypeScript 源码与构建入口 |
+| `rust-agent/` | Rust 执行内核和离线对比测试 |
+| `desktop/`、`scripts/` | 桌面启动器、安装器、构建与验证脚本 |
+| `chat-app/` | 可单独运行的通用对话应用 |
 
-更多说明：[启动器](docs/launcher.md) · [npx 安装与更新](docs/npx.md) · [子智能体协作](docs/subagent-runtime.md) · [项目任务](docs/work-items.md) · [编码助手记忆](docs/memory.md) · [独立对话应用](chat-app/README.md)。
+[桌面操作](docs/launcher.md) · [项目任务](docs/work-items.md) · [记忆](docs/memory.md) · [独立对话应用](chat-app/README.md)

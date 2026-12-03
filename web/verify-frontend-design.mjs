@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
+import { createRequire } from 'node:module'
 import { build, createServer } from 'vite'
 import { build as bundleHelper } from 'esbuild'
 import vue from '@vitejs/plugin-vue'
@@ -15,8 +16,11 @@ const webRoot = path.dirname(fileURLToPath(import.meta.url))
 const repository = path.dirname(webRoot)
 const output = path.resolve(process.argv[2] || path.join(webRoot, 'shots/frontend-design'))
 const uiOrigin = 'http://127.0.0.1:5298', backendOrigin = 'http://127.0.0.1:5296', vueOrigin = 'http://127.0.0.1:5199'
-const routerModule = process.env.VUE_ROUTER_FIXTURE_PATH || 'C:/Users/dyh/WorkBuddy/2026-09-07-15-46-17/learn-hub/frontend/node_modules/vue-router/dist/vue-router.js'
-const axiosModule = process.env.AXIOS_FIXTURE_PATH || 'C:/Users/dyh/WorkBuddy/2026-09-07-15-46-17/learn-hub/frontend/node_modules/axios/dist/esm/axios.js'
+const require = createRequire(import.meta.url)
+const routerModule = process.env.VUE_ROUTER_FIXTURE_PATH || fileURLToPath(
+  new URL(require('vue-router/package.json').module, import.meta.resolve('vue-router/package.json')))
+const axiosModule = process.env.AXIOS_FIXTURE_PATH
+  || fileURLToPath(new URL('dist/esm/axios.js', import.meta.resolve('axios/package.json')))
 const apiOrigin = 'http://127.0.0.1:5337/api/'
 const checks = [], errors = [], unexpected = [], calls = [], consoleErrors = [], moduleImports = []
 let diagnostics = null
@@ -54,13 +58,26 @@ try {
   assert.ok(minifiedHelperBytes > 1000 && !/^\s*import(?:\s|["'])/m.test(minifiedHelper), 'the actual parent helper is bundled and compressed before browser use')
   directory = await fs.mkdtemp(path.join(os.tmpdir(), 'code-agent-frontend-design-'))
   const projectA = path.join(directory, 'projects/fixture-a'), projectB = path.join(directory, 'projects/fixture-b')
+  const projectService = path.join(directory, 'projects/fixture-service')
+  const serviceDocPath = 'custom_addons/account_asset_management/static/description/index.html'
+  const secondDocPath = 'custom_addons/supply_project_flow/static/description/index.html'
+  const setServiceMode = mode => fs.writeFile(path.join(directory, 'service-mode.txt'), mode)
+  await setServiceMode('restricted')
+  const serviceOrigin = 'http://127.0.0.1:18070'
+  const serviceDoc = path.join(projectService, serviceDocPath)
   const staticA = path.join(projectA, 'static'), staticB = path.join(projectB, 'static'), vueRoot = path.join(projectA, 'vue')
-  await Promise.all([fs.mkdir(staticA, { recursive: true }), fs.mkdir(staticB, { recursive: true }), fs.mkdir(path.join(vueRoot, 'src/api'), { recursive: true })])
+  await Promise.all([fs.mkdir(staticA, { recursive: true }), fs.mkdir(staticB, { recursive: true }), fs.mkdir(path.join(vueRoot, 'src/api'), { recursive: true }), fs.mkdir(path.dirname(serviceDoc), { recursive: true }), fs.mkdir(path.dirname(path.join(projectService, secondDocPath)), { recursive: true }), fs.mkdir(path.dirname(path.join(projectB, serviceDocPath)), { recursive: true })])
   await Promise.all([
     fs.writeFile(path.join(staticA, 'index.html'), staticPage('模拟产品 A').replace('</main>', '<p><a id="resource-error-link" href="./zzz-resource-errors.html">查看缺失资源诊断</a></p></main>')),
     fs.writeFile(path.join(staticA, 'zzz-detail.html'), staticPage('模拟产品 A · 详情')),
     fs.writeFile(path.join(staticA, 'zzz-resource-errors.html'), staticPage('模拟产品 A · 资源诊断').replace('</main>', '<img alt="预期缺失的虚构标记" src="./missing-logo.png?access_token=fixture-secret#private-fragment"><img alt="预期缺失的虚构横幅" src="./missing-banner.png?signature=fixture-secret#private-fragment"></main>')),
-    fs.writeFile(path.join(staticB, 'index.html'), staticPage('模拟产品 B')),
+    fs.writeFile(path.join(projectB, serviceDocPath), '<!doctype html><h1>项目 B 模块说明</h1>'),
+    fs.writeFile(path.join(projectB, 'custom_addons/account_asset_management/__manifest__.py'), "{'name': 'Fixture B'}"),
+    fs.writeFile(path.join(projectService, secondDocPath), '<!doctype html><h1>供应模块说明</h1>'),
+    fs.writeFile(path.join(projectService, 'custom_addons/supply_project_flow/__manifest__.py'), "{'name': 'Supply fixture'}"),
+    fs.writeFile(path.join(projectService, 'README.md'), '## 本地开发入口\n\n- 独立模拟项目；入口：`http://127.0.0.1:18070`。\n'),
+    fs.writeFile(path.join(projectService, 'custom_addons/account_asset_management/__manifest__.py'), "{'name': 'Browser fixture documentation'}"),
+    fs.writeFile(serviceDoc, '<!doctype html><html><body><h1>Assets Management</h1></body></html>'),
     ...[staticA, staticB].flatMap(root => [fs.writeFile(path.join(root, 'style.css'), staticCss), fs.writeFile(path.join(root, 'app.js'), staticJs)]),
     fs.writeFile(path.join(vueRoot, 'index.html'), '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>模拟 Vue 产品</title></head><body><div id="app"></div><script type="module" src="/main.js"></script></body></html>'),
     fs.writeFile(path.join(vueRoot, 'package.json'), JSON.stringify({ name: 'private-vue-design-fixture', private: true, type: 'module', scripts: { dev: 'vite' } })),
@@ -116,7 +133,7 @@ try {
     server: { host: '127.0.0.1', port: 5298, strictPort: true, hmr: false, proxy: { '/api': { target: backendOrigin } } },
     optimizeDeps: { include: ['vue'] }, logLevel: 'warn' })
   await uiVite.listen()
-  const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+  const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
   const { chromium } = loaded.default || loaded
   const source = await (await fetch(`${uiOrigin}/src/components/code/FrontendDesign.vue`)).text()
   const vuePath = source.match(/from ["']([^"']*vue\.js[^"']*)["']/)?.[1]
@@ -129,19 +146,28 @@ let bridgeReadyGate=false;window.setBridgeReadyGate=value=>bridgeReadyGate=value
 createApp({render:()=>h(Design,{projectId:project.value,readonly:readonly.value,visible:visible.value,dirtyPaths:dirtyPaths.value,aiResult:aiResult.value,onAsk:value=>window.fixtureEvents.ask.push(value),onSaved:value=>window.fixtureEvents.saved.push(value),onError:value=>window.fixtureEvents.error.push(value)})}).mount('#fixture');
 </script></body></html>`
   fixtureHtml = fixture
-  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
-  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block' })
+  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
+  // Playwright's block shim reads navigator.serviceWorker, which throws in an
+  // opaque sandboxed service frame. The local fixtures register no workers.
+  const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
   await context.addCookies([{ name: 'frontend-design-fixture-parent', value: 'private-fixture-cookie', url: uiOrigin }])
   await context.route('**/*', async route => {
     const request = route.request(), url = new URL(request.url()), method = request.method(), routePath = url.pathname
+    if (url.origin === serviceOrigin && routePath === '/' && method === 'GET')
+      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<!doctype html><h1>隔离的业务服务</h1>' })
     if (![uiOrigin, backendOrigin].includes(url.origin)) { unexpected.push(`${method} ${url.origin}${routePath}`); return route.abort() }
     if (routePath === '/__frontend-design-fixture' && url.origin === uiOrigin) return route.continue()
     if (routePath === '/favicon.ico') return route.fulfill({ status: 204 })
     if (!routePath.startsWith('/api/')) return url.origin === uiOrigin ? route.continue() : route.abort()
-    const design = routePath.match(/^\/api\/v1\/code\/projects\/(fixture-a|fixture-b)\/frontend-design(?:\/(preview|styles))?$/)
+    if (routePath === '/api/v1/code/projects/fixture-service/frontend-design/service-status' && method === 'POST') {
+      assert.equal(new URL(request.postDataJSON().url).href, serviceOrigin + '/')
+      calls.push({ method, kind: 'service-status', project: 'fixture-service' })
+      return route.continue()
+    }
+    const design = routePath.match(/^\/api\/v1\/code\/projects\/(fixture-a|fixture-b|fixture-service)\/frontend-design(?:\/(preview|styles|source-layouts?))?$/)
     const asset = routePath.startsWith('/api/v1/code/frontend-design-assets/') && ['GET', 'HEAD'].includes(method)
     const api = routePath.startsWith('/api/v1/code/frontend-design-api/') && ['GET', 'HEAD', 'OPTIONS', 'POST', 'PUT'].includes(method)
-    if (!asset && !api && !(design && ((method === 'GET' && !design[2]) || (method === 'POST' && design[2] === 'preview') || (method === 'PUT' && design[2] === 'styles')))) {
+    if (!asset && !api && !(design && ((method === 'GET' && [undefined, 'source-layouts', 'source-layout'].includes(design[2])) || (method === 'POST' && design[2] === 'preview') || (method === 'PUT' && ['source-layout', 'styles'].includes(design[2]))))) {
       unexpected.push(`${method} ${routePath}`); return route.abort()
     }
     calls.push({ method, kind: api ? 'api' : asset ? 'asset' : design[2] || 'info', project: design?.[1] || '', path: asset || api ? routePath.split('/').slice(6).join('/') : '' })
@@ -232,6 +258,200 @@ createApp({render:()=>h(Design,{projectId:project.value,readonly:readonly.value,
   checks.push('loads actual temporary project HTML and proxied assets in an opaque iframe, without writes or application-origin access')
   await screenshot('frontend-design-desktop-acceptance')
 
+  const entrySelect = page.getByRole('combobox', { name: '项目页面入口', exact: true })
+  const rediscover = page.getByRole('button', { name: '重新识别', exact: true })
+  const browserEntry = page.getByRole('link', { name: '在浏览器打开', exact: true })
+  const remoteFrame = page.locator('iframe[title="项目服务预览"]')
+  const statusRequest = () => page.waitForResponse(response => response.url().endsWith('/frontend-design/service-status') && response.ok())
+  const showProject = project => page.evaluate(value => window.changeProject(value), project)
+  const waitForEntry = async expected => {
+    await page.waitForFunction(value => {
+      const entry = document.querySelector('[aria-label="项目页面入口"]')
+      return entry && !entry.disabled && entry.value === value
+    }, expected)
+  }
+  const expectService = async () => {
+    await browserEntry.waitFor()
+    assert.equal(new URL(await browserEntry.getAttribute('href')).href, serviceOrigin + '/')
+    await waitForEntry('browser:' + serviceOrigin + '/')
+    assert.equal(await page.locator('iframe[title="前端设计预览"]').count(), 0)
+  }
+  const chooseDocs = async () => {
+    await entrySelect.selectOption(serviceDocPath)
+    await preview().getByRole('heading', { name: 'Assets Management' }).waitFor()
+  }
+
+  // Older builds remembered both fields after deliberately opening a module manual.
+  await page.evaluate(doc => localStorage.setItem('code-agent-frontend-design-v1:fixture-service', JSON.stringify({
+    version: 2, entryPath: doc, manualEntryPath: doc,
+    checks: [{ id: 'upgrade-check', title: '保留旧版验收记录', state: 'passed', note: '' }],
+  })), serviceDocPath)
+  const previewsBeforeService = calls.filter(call => call.kind === 'preview').length
+  const waitForCatalog = () => page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/source-layouts') && response.ok())
+  const firstCatalog = waitForCatalog()
+  await showProject('fixture-service')
+  await expectService()
+  assert.equal(calls.filter(call => call.kind === 'preview').length, previewsBeforeService)
+  assert.equal(await entrySelect.locator('option').evaluateAll(items => items.filter(item => item.value.endsWith('/static/description/index.html')).length), 2)
+  const restoredChecks = await page.evaluate(() => JSON.parse(localStorage.getItem('code-agent-frontend-design-v1:fixture-service')).checks)
+  assert.equal(restoredChecks[0].state, 'passed')
+  assert.equal(await page.getByText(/Odoo 网页|Odoo 服务地址/).count(), 0)
+  await page.locator('#design-browser-hint').filter({hasText: /独立浏览器/}).waitFor()
+  assert.equal(await remoteFrame.count(), 0)
+  assert.deepEqual((await (await firstCatalog).json()).views, [])
+  checks.push('an upgrade from a cached explicit module description selects the actual business service, preserves acceptance checks, and makes no static preview request')
+
+  const addon = path.join(projectService, 'custom_addons', 'orders')
+  const probesBeforeLayouts = calls.filter(call => call.kind === 'service-status').length
+  await fs.mkdir(path.join(addon, 'views'), { recursive: true })
+  await fs.mkdir(path.join(addon, 'models'))
+  await fs.writeFile(path.join(addon, '__manifest__.py'), "{'name':'订单','version':'19.0.1.0','depends':['mail'],'application':True,'data':['views/orders.xml']}")
+  await fs.writeFile(path.join(addon, 'models/order.py'), `from odoo import fields, models
+class Order(models.Model):
+    _name = 'fixture.order'
+    _inherit = ['mail.thread', 'mail.activity.mixin']
+    partner_id = fields.Many2one('res.partner', string='采购供应商')
+    order_code = fields.Char(string='采购编号')
+    state = fields.Selection([('draft', '草稿'), ('done', '完成')], string='状态')
+    line_ids = fields.One2many('fixture.line', 'order_id', string='明细')
+class Line(models.Model):
+    _name = 'fixture.line'
+    order_id = fields.Many2one('fixture.order')
+    partner_id = fields.Many2one('res.partner', string='明细供应商')
+    qty = fields.Float(string='数量')`)
+  await fs.writeFile(path.join(addon, 'views/orders.xml'), `<odoo>
+    <record id="fixture_order_form" model="ir.ui.view"><field name="name">fixture.order.form</field><field name="model">fixture.order</field><field name="arch" type="xml">
+      <form string="订单详情"><header><field name="state" widget="statusbar"/></header>
+        <sheet><group string="订单信息"><field name="partner_id" string="采购供应商"/></group>
+          <field name="line_ids"><list><field name="qty"/><field name="partner_id" string="明细供应商"/></list></field>
+        </sheet><chatter/>
+      </form></field></record>
+    <record id="fixture_order_list" model="ir.ui.view"><field name="name">fixture.order.list</field><field name="model">fixture.order</field><field name="arch" type="xml"><list string="订单列表"><field name="order_code" string="采购编号"/></list></field></record>
+  </odoo>`)
+  const [catalogReply] = await Promise.all([
+    waitForCatalog(),
+    rediscover.click(),
+  ])
+  const catalog = await catalogReply.json()
+  const localForm = 'source:' + catalog.views.find(view => view.kind === 'form').id
+  const localList = 'source:' + catalog.views.find(view => view.kind === 'list').id
+  const nativeView = page.frameLocator('iframe[title="原生业务界面"]')
+  const nativeLabel = text => nativeView.locator('label.o_form_label').filter({ hasText: text })
+  await waitForEntry(localForm)
+  await entrySelect.selectOption(localList)
+  await nativeView.locator('.o_list_table th[data-name="order_code"]').filter({hasText:'采购编号'}).waitFor()
+  await entrySelect.selectOption(localForm)
+  await nativeLabel('采购供应商').waitFor()
+  await nativeView.locator('.o_field_statusbar').getByText('完成').first().waitFor()
+  await nativeView.locator('.o_field_widget[name="line_ids"] .o_data_row').first().waitFor()
+  await nativeView.locator('.o-mail-Chatter').first().waitFor()
+  assert.equal(await page.locator('iframe[title="原生业务界面"]').getAttribute('sandbox'), 'allow-scripts')
+  assert.equal(await remoteFrame.count(), 0)
+  assert.equal(calls.filter(call => call.kind === 'preview').length, previewsBeforeService)
+  assert.equal(calls.filter(call => call.kind === 'service-status').length, probesBeforeLayouts)
+  const linePartner = nativeView.locator('.o_field_widget[name="line_ids"] th[data-name="partner_id"]')
+  await linePartner.click()
+  const inspectorLabel = page.getByRole('textbox', {name:'显示名称'})
+  assert.equal(await inspectorLabel.inputValue(), '明细供应商')
+  await inspectorLabel.fill('行供应商')
+  await linePartner.filter({hasText:'行供应商'}).waitFor()
+  await nativeLabel('采购供应商').waitFor()
+  await nativeLabel('采购供应商').click()
+  await page.getByRole('textbox', {name:'显示名称'}).fill('订单供应商')
+  await page.getByRole('button', {name:'保存布局',exact:true}).click()
+  await page.getByText('已保存到视图文件。').waitFor()
+  const savedViewXml = await fs.readFile(path.join(addon,'views/orders.xml'),'utf8')
+  assert.match(savedViewXml, /<group string="订单信息"><field name="partner_id" string="订单供应商"/)
+  assert.match(savedViewXml, /<list><field name="qty"\/><field name="partner_id" string="行供应商"/)
+  await chooseDocs()
+  await entrySelect.selectOption(localForm)
+  await nativeLabel('订单供应商').waitFor()
+  assert.equal(calls.filter(call => call.kind === 'service-status').length, probesBeforeLayouts)
+  checks.push('local forms are editable from the primary entry list; saving persists the XML when returning from a documentation page, with no service probe')
+
+  await screenshot('frontend-design-service-desktop')
+  await page.setViewportSize({ width: 390, height: 844 })
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  await screenshot('frontend-design-service-mobile')
+  await page.setViewportSize({ width: 1440, height: 1000 })
+  // Exercise the existing browser-only flow after removing this temporary
+  // module's declaration; real services and ordinary HTML keep their own UI.
+  await fs.unlink(path.join(addon,'__manifest__.py'))
+  await rediscover.click()
+  await expectService()
+  const [externalPage] = await Promise.all([context.waitForEvent('page'), browserEntry.click()])
+  await externalPage.getByRole('heading', { name: '隔离的业务服务' }).waitFor()
+  assert.equal(await externalPage.evaluate(() => window.opener), null)
+  await externalPage.close()
+  for (const status of ['offline', 'unknown', 'online']) {
+    await setServiceMode(status === 'online' ? 'embeddable' : status)
+    const [response] = await Promise.all([statusRequest(), rediscover.click()])
+    const probe = await response.json()
+    assert.equal(probe.status, status)
+    assert.equal(probe.frame_policy, status === 'online' ? 'no_restriction_detected' : 'unknown')
+    if (status === 'online') {
+      await page.frameLocator('iframe[title="项目服务预览"]').getByRole('heading', {name: '隔离的业务服务'}).waitFor()
+      assert.equal(await page.locator('.source-layout').count(), 0)
+      assert.equal(await remoteFrame.getAttribute('sandbox'), 'allow-scripts')
+    } else {
+      await expectService()
+      await page.locator('#design-browser-hint').filter({hasText: status === 'offline' ? /尚未连接/ : /尚未确认/}).waitFor()
+      assert.equal(await page.locator('.source-layout').count(), 0)
+      assert.equal(await remoteFrame.count(), 0)
+    }
+  }
+  await setServiceMode('restricted')
+  const [restricted] = await Promise.all([statusRequest(), rediscover.click()])
+  assert.equal((await restricted.json()).frame_policy, 'restricted')
+  await remoteFrame.waitFor({state: 'detached'})
+  await expectService()
+  checks.push('unavailable, unknown and frame-restricted services keep their external link; a reachable embeddable service loads its sandboxed page and rediscovery withdraws that preview when framing is restricted')
+
+  await chooseDocs()
+  await rediscover.click()
+  await expectService()
+  await chooseDocs()
+  await page.evaluate(() => window.setVisible(false))
+  await page.evaluate(() => window.setVisible(true))
+  await expectService()
+  await chooseDocs()
+  await showProject('fixture-b')
+  await entrySelect.locator('option').filter({hasText: serviceDocPath}).waitFor({state:'attached'})
+  await waitForEntry('')
+  assert.equal(calls.filter(call => call.kind === 'preview' && call.project === 'fixture-b').length, 0)
+  assert.equal(await page.locator('iframe').count(), 0)
+  const client = path.join(projectB, 'client')
+  await fs.mkdir(client)
+  await Promise.all([
+    fs.writeFile(path.join(client, 'index.html'), '<!doctype html><div id="app"></div><script type="module" src="/main.ts"></script>'),
+    fs.writeFile(path.join(client, 'main.ts'), "document.querySelector('#app').textContent = 'Vite test'"),
+    fs.writeFile(path.join(client, 'package.json'), JSON.stringify({ name: 'fixture-client', scripts: { dev: 'vite' }, devDependencies: { vite: '6.0.0' } })),
+    fs.writeFile(path.join(client, 'vite.config.js'), 'export default { server: {port: 5321} }'),
+  ])
+  await rediscover.click()
+  await waitForEntry('client/index.html')
+  await page.locator('.service-state').filter({hasText: /npm run dev/}).waitFor()
+  assert.equal(new URL(await page.getByLabel('前端开发服务地址', {exact:true}).inputValue()).port, '5321')
+  assert.equal(await page.locator('iframe').count(), 0)
+  checks.push('a nested Vite source app takes precedence over module documentation and shows its actual configured development address and launch command')
+  await fs.unlink(path.join(client, 'index.html'))
+  await fs.writeFile(path.join(staticB, 'index.html'), staticPage('模拟产品 B'))
+  await rediscover.click()
+  await waitForEntry('static/index.html')
+  await preview().getByRole('heading', {name: '模拟产品 B', exact: true}).waitFor()
+  await showProject('fixture-service')
+  await expectService()
+  await chooseDocs()
+  await page.reload()
+  await waitReady()
+  await showProject('fixture-service')
+  await expectService()
+  assert.equal(calls.filter(call => call.kind === 'preview' && call.project === 'fixture-service').length, 5)
+  checks.push('four deliberate module-document visits work and never become the default on rediscovery, tab reopen, project return or component remount; documentation-only projects stay unselected and a newly added application HTML is discovered')
+
+  await showProject('fixture-a')
+  await preview().locator('#counter-btn').waitFor()
+  await page.getByRole('button', { name: '功能验收', exact: true }).click()
   await preview().locator('#detail-link').click()
   await page.waitForFunction(() => document.querySelector('.page-frame-heading')?.textContent.includes('zzz-detail.html'))
   await waitReady()
@@ -362,6 +582,7 @@ createApp({render:()=>h(Design,{projectId:project.value,readonly:readonly.value,
   assert.equal(await selectedSelector(), '#counter-btn')
   checks.push('project switching isolates unsaved design styles and acceptance records, restores the original draft, and requires a fresh DOM selection')
 
+  await page.getByRole('button', {name: '设计', exact:true}).click()
   await applyColor('#ef4444')
   await waitColor('#counter-btn', 'rgb(239, 68, 68)')
   storedRules[0].declarations.color = '#884422'
@@ -477,7 +698,9 @@ createApp({render:()=>h(Design,{projectId:project.value,readonly:readonly.value,
   assert.ok(bounds.body <= bounds.viewport + 1 && bounds.source <= 391 && bounds.toolbar <= 391)
   await screenshot('frontend-design-dark-390-acceptance')
   await edit()
-  await page.getByRole('button', { name: '属性', exact: true }).click()
+  const properties = page.getByRole('button', { name: '属性', exact: true })
+  if (await properties.getAttribute('aria-pressed') === 'false') await properties.click()
+  await page.locator('.properties-panel').waitFor()
   const panel = await page.locator('.properties-panel').boundingBox()
   assert.ok(panel.x >= 0 && panel.x + panel.width <= 391)
   await screenshot('frontend-design-dark-390-edit')
@@ -490,6 +713,10 @@ createApp({render:()=>h(Design,{projectId:project.value,readonly:readonly.value,
   await acceptance()
   await page.getByRole('combobox', { name: '项目页面入口', exact: true }).selectOption('vue/dist/index.html')
   await page.getByRole('textbox', { name: '前端开发服务地址', exact: true }).fill('')
+  const apiInput = page.getByRole('textbox', { name: '项目接口服务地址', exact: true })
+  assert.equal(await apiInput.inputValue(), apiOrigin)
+  assert.equal(await page.getByRole('button', { name: '断开接口', exact: true }).count(), 0, 'a discovered API address has no proxy until connected')
+  await apiInput.fill('')
   await page.getByRole('button', { name: '载入', exact: true }).click(); await waitReady()
   await preview().locator('#vue-counter').waitFor()
   assert.equal(await page.locator('.page-frame-heading').textContent().then(text => text.includes('项目页面 · vue/dist/index.html')), true)
@@ -514,9 +741,8 @@ createApp({render:()=>h(Design,{projectId:project.value,readonly:readonly.value,
   await screenshot('frontend-design-built-spa-acceptance')
   checks.push('a genuine Vite production dist loads through the compressed parent helper with real VueRouter and unguarded opaque storage; Vite 8 style import.meta.resolve absolute lazy-route JS/CSS preload, route history, editing and saved styling survive a fresh static preview')
 
-  const apiInput = page.getByRole('textbox', { name: '项目接口服务地址', exact: true })
-  assert.equal(await apiInput.inputValue(), '', 'project metadata does not silently enable API forwarding')
-  assert.equal(await page.getByRole('button', { name: '使用建议接口', exact: true }).count(), 1)
+  assert.equal(await apiInput.inputValue(), '', 'the manually disconnected API stays empty across preview reloads')
+  assert.equal(await page.getByRole('button', { name: '使用识别接口', exact: true }).count(), 1)
   const beforeMissingConnection = await readApiStats()
   assert.equal(beforeMissingConnection.count, 0)
   await runApiAction('axios', 'failed')
@@ -605,7 +831,7 @@ createApp({render:()=>h(Design,{projectId:project.value,readonly:readonly.value,
 
   assert.deepEqual(errors, [])
   assert.deepEqual(unexpected, [])
-  assert.ok(calls.every(call => ['info', 'preview', 'styles', 'asset', 'api'].includes(call.kind)))
+  assert.ok(calls.every(call => ['info', 'preview', 'styles', 'asset', 'api', 'service-status', 'source-layouts', 'source-layout'].includes(call.kind)))
   assert.equal(calls.filter(call => call.kind === 'styles').length, 4, 'only explicit fixture save actions write files, including the expected conflict and private production dist')
   await context.close()
 } catch (error) {

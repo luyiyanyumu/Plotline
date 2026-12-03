@@ -64,8 +64,14 @@ internal static class InstallerInstallationVerification
         Type commonType = product.GetType("CodeAgent.Installer.InstallCommon", true);
         string shortcutRoot = Path.Combine(output, "isolated-shortcuts");
         Directory.CreateDirectory(shortcutRoot);
+        FieldInfo displayName = commonType.GetField("DisplayName", BindingFlags.Static | BindingFlags.NonPublic);
+        string productName = displayName == null ? "Code-agent" : Convert.ToString(displayName.GetRawConstantValue());
         commonType.GetField("ShortcutLocations", BindingFlags.Static | BindingFlags.NonPublic).SetValue(null,
-            (Func<string[]>)(delegate { return new string[] { Path.Combine(shortcutRoot, "Desktop", "Code-agent.lnk"), Path.Combine(shortcutRoot, "Programs", "Code-agent.lnk") }; }));
+            (Func<string[]>)(delegate { return new string[] { Path.Combine(shortcutRoot, "Desktop", productName + ".lnk"), Path.Combine(shortcutRoot, "Programs", productName + ".lnk") }; }));
+        FieldInfo legacyLocations = commonType.GetField("LegacyShortcutLocations", BindingFlags.Static | BindingFlags.NonPublic);
+        if (legacyLocations != null) legacyLocations.SetValue(null, (Func<string[]>)(delegate {
+            return new string[] { Path.Combine(shortcutRoot, "Desktop", "Code-agent.lnk"), Path.Combine(shortcutRoot, "Programs", "Code-agent.lnk") };
+        }));
         string[] shortcuts = (string[])commonType.GetMethod("ShortcutPaths", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, null);
         foreach (string shortcut in shortcuts)
             if (!Path.GetFullPath(shortcut).StartsWith(output.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase))

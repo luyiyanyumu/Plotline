@@ -1,6 +1,6 @@
 [project]
 name = "code-agent"
-version = "0.10.2"
+version = "0.10.8"
 description = "Code-agent - enterprise agent platform (core loop, runtime, memory, extensions, productization, hardening, delivery, model access, plugins)"
 requires-python = ">=3.11"
 dependencies = [
@@ -43,6 +43,7 @@ exclude = ["code_agent.harness.node*"]
 # 而技能目录在源码 checkout 里跑得好好的，本机测不出来（典型的"只在打包后坏"）。
 [tool.setuptools.package-data]
 code_agent = [
+    "codeintel/data/odoo19-fields.json.gz",
     "skills/**/*.md", "skills/**/*.py",
     "harness/node/*.mjs", "harness/node/*.json", "harness/node/*.md", "harness/node/LICENSE*",
     "harness/node/src/**/*", "harness/node/vendor/**/*",

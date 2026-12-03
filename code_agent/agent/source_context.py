@@ -9,6 +9,7 @@ history budget remains the final authority over what fits in a model request.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -58,6 +59,38 @@ class SourceContext:
         self.notified: set[int] = set()
         self.snapshot_complete: set[str] = set()
         self.selected_budget = 0
+        self._last_valid: set[str] = set()
+        self._last_versions: dict[str, tuple] = {}
+        self._last_snapshot_content = ""
+        self._duplicate_reads = 0
+        self._duplicate_notified: set[int] = set()
+        self._progress_versions: OrderedDict[Path, tuple] = OrderedDict()
+
+    def start_task(self) -> None:
+        """Start fresh progress accounting while retaining bounded source data.
+
+        A session may reuse this object for an explicit continuation. Retained
+        receipts confer no file access and must pass the next fit's ordinary
+        real-path, version and content validation before becoming usable again.
+        """
+        self.progress = ExecutionProgress(self.workspace)
+        self.seen.clear()
+        self.notified.clear()
+        self.snapshot_complete.clear()
+        self._last_valid.clear()
+        self._last_versions.clear()
+        self._last_snapshot_content = ""
+        self._duplicate_reads = 0
+        self._duplicate_notified.clear()
+        self._progress_versions.clear()
+        self.selected_budget = 0
+        for key in list(self.receipts):
+            # Old large-file observations without a complete fingerprint can
+            # remain ordinary historical evidence, not a cross-task cache.
+            if self.receipts[key].invalid or any(not digest for _, _, _, digest in self.receipts[key].versions):
+                self.receipts.pop(key)
+        while len(self.receipts) > self.MAX_RECEIPTS:
+            self.receipts.popitem(last=False)
 
     def _path(self, value: str, cwd: str = "") -> Path:
         base = self.workspace / cwd if cwd else self.workspace
@@ -231,8 +264,11 @@ class SourceContext:
     def fit(self, messages: list[dict[str, Any]], max_chars: int, *, ceiling_chars: int | None = None) -> list[dict[str, Any]]:
         """Keep independent source evidence when protocol bundles crowd it out."""
         self.snapshot_complete.clear()
+        self._last_snapshot_content = ""
         messages = [message for message in messages if not is_source_snapshot(message)]
         projected, valid = self.project(messages)
+        self._last_valid = set(valid)
+        self._last_versions = {key: tuple(self.receipts[key].versions) for key in valid}
         present = {m.get("tool_call_id") for m in projected if m.get("role") == "tool"}
         keys = [key for key in self.receipts if key in valid and key in present and self.receipts[key].coverage]
         records = []
@@ -252,7 +288,7 @@ class SourceContext:
             needed = required_source_chars(records) + fixed + max(3000, messages_size_chars(recent))
             max_chars = max(max_chars, min(ceiling_chars, needed))
         self.selected_budget = max_chars
-        fitted = self._fit_receipts(projected, max_chars)
+        fitted = self._fit_receipts(projected, max_chars, valid=valid)
         visible = {m.get("tool_call_id") for m in fitted if m.get("role") == "tool"
                    and m.get("tool_call_id") in valid and m.get("content") == (
                        self.receipts[m["tool_call_id"]].text + self.receipts[m["tool_call_id"]].supplement)}
@@ -287,16 +323,101 @@ class SourceContext:
         # source observations. Excerpts belong to neither set, and this never
         # grants editing permission or verification success.
         self.snapshot_complete.update(snapshot.complete_receipt_ids | snapshot.covered_receipt_ids)
+        self._last_snapshot_content = snapshot.message["content"]
         return result
 
-    def _fit_receipts(self, messages: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
+    def working_set_context(self, messages: list[dict[str, Any]], max_chars: int = 900) -> str:
+        """Index only validated source views actually present in this request.
+
+        This performs no file IO. It refers to the most recent fit's verified
+        observations, not a promise that the file cannot change afterwards.
+        Dropped/clipped bodies and unavailable historical receipts are excluded.
+        """
+        limit = max(0, int(max_chars))
+        if limit < 120:
+            return ""
+        visible = {
+            message.get("tool_call_id") for message in messages
+            if message.get("role") == "tool" and message.get("tool_call_id") in self._last_valid
+            and message.get("tool_call_id") in self.receipts
+            and message.get("content") == (
+                self.receipts[message["tool_call_id"]].text + self.receipts[message["tool_call_id"]].supplement
+            )
+        }
+        if self._last_snapshot_content and any(
+            message.get("content") == self._last_snapshot_content for message in messages
+        ):
+            visible.update(self.snapshot_complete & self._last_valid & self.receipts.keys())
+        files: OrderedDict[Path, tuple[set[int] | None, list[str]]] = OrderedDict()
+        for key in reversed(self.receipts):
+            if (key not in visible or self.receipts[key].invalid
+                    or self._last_versions.get(key) != tuple(self.receipts[key].versions)
+                    or any(not digest for _, _, _, digest in self.receipts[key].versions)):
+                continue
+            receipt = self.receipts[key]
+            for path, lines in receipt.coverage.items():
+                if path not in files:
+                    if len(files) >= 6:
+                        continue
+                    files[path] = (None if lines is None else set(lines), [key])
+                else:
+                    covered, ids = files[path]
+                    if covered is not None:
+                        if lines is None:
+                            covered = None
+                        else:
+                            covered.update(lines)
+                    files[path] = (covered, [*ids, key][:3])
+        if not files:
+            return ""
+        intro = (
+            "[已读源码工作集] 以下回执已通过最近一次版本校验，正文或完整源码快照仍在本次请求内。"
+            "优先复用已覆盖范围；未列范围仍未知，文件变化后须重新检查。这不表示修改或验证完成。"
+        )
+        lines = [intro]
+        for path, (coverage, ids) in files.items():
+            try:
+                label = path.relative_to(self.workspace).as_posix()
+            except ValueError:
+                label = str(path)
+            label = label[:140] + ("…" if len(label) > 140 else "")
+            span = "全文" if coverage is None else "行 " + ExecutionProgress._intervals(list(coverage))
+            references = ", ".join(json.dumps(str(key)[:80], ensure_ascii=False) for key in ids)
+            row = f"- {json.dumps(label, ensure_ascii=False)}；{span}；回执 {references}"
+            if len("\n".join([*lines, row])) <= limit:
+                lines.append(row)
+        return "\n".join(lines) if len(lines) > 1 else ""
+
+    def _observe(self, call, content: str, receipt: _Receipt | None) -> str:
+        changed = []
+        if receipt is not None and not receipt.invalid:
+            for logical, path, version, digest in receipt.versions:
+                current = (logical, version, digest)
+                previous = self._progress_versions.get(path)
+                if previous is not None and previous != current:
+                    changed.append(path)
+                self._progress_versions[path] = current
+                self._progress_versions.move_to_end(path)
+                while len(self._progress_versions) > ExecutionProgress.MAX_FILES:
+                    self._progress_versions.popitem(last=False)
+        if changed:
+            # A newly observed version invalidates old line coverage. It is
+            # evidence of changed source, not a claim that our edit succeeded.
+            self.progress.record_effect(changed)
+        status = self.progress.observe_with_status(call.name, executable_arguments(call.arguments), content)
+        return "new" if changed else status
+
+    def _fit_receipts(self, messages: list[dict[str, Any]], max_chars: int, *, valid: set[str] | None = None) -> list[dict[str, Any]]:
         """Prefer one receipt per same-version coverage, then verify it survived.
 
         No text is deduplicated before compaction. If a chosen covering bundle
         cannot fit, its narrower alternatives become eligible again. A folded
         duplicate always points at a complete receipt in this actual request.
         """
-        projected, valid = self.project(messages)
+        # fit() already validated and projected this synchronous request. Reuse
+        # that result rather than reading and hashing every source a second
+        # time; independent calls and every new fit still validate afresh.
+        projected, valid = self.project(messages) if valid is None else (messages, valid)
         present = {m.get("tool_call_id") for m in projected if m.get("role") == "tool"}
         candidates = [key for key in self.receipts if key in valid and key in present]
         selected = set(candidates)
@@ -374,12 +495,20 @@ class SourceContext:
         # Independent snapshots may outlive the original protocol bundle.
         # Only complete source data (raw or exact numbered projection) present
         # in this request counts. Excerpts cannot make a missing middle known.
-        for call_id in self.snapshot_complete:
+        snapshot_present = bool(self._last_snapshot_content) and any(
+            message.get("content") == self._last_snapshot_content for message in messages
+        )
+        for call_id in self.snapshot_complete if snapshot_present else ():
             if call_id in self.seen or call_id not in calls or call_id not in self.receipts:
+                continue
+            receipt = self.receipts[call_id]
+            if receipt.invalid or self._last_versions.get(call_id) != tuple(receipt.versions):
                 continue
             self.seen.add(call_id)
             call = calls[call_id]
-            self.progress.observe(call.name, executable_arguments(call.arguments), self.receipts[call_id].text)
+            status = self._observe(call, receipt.text, receipt)
+            if status == "duplicate":
+                self._duplicate_reads += 1
             observed = True
         for message in messages:
             call_id = message.get("tool_call_id")
@@ -387,8 +516,10 @@ class SourceContext:
                 continue
             content = str(message.get("content") or "")
             receipt = self.receipts.get(call_id)
+            if receipt is not None and receipt.invalid:
+                continue
             if content.startswith("[源码快照]"):
-                if call_id not in self.snapshot_complete:
+                if not snapshot_present or call_id not in self.snapshot_complete:
                     continue
                 content = receipt.text if receipt is not None else content
             if receipt and content.startswith(("[源码重复]", receipt.summary + "\n[源码重复]")):
@@ -403,7 +534,9 @@ class SourceContext:
             # full. Only mark evidence as observed after it is actually usable.
             self.seen.add(call_id)
             call = calls[call_id]
-            self.progress.observe(call.name, executable_arguments(call.arguments), content)
+            status = self._observe(call, content, receipt)
+            if status == "duplicate":
+                self._duplicate_reads += 1
             observed = True
         if not observed:
             return None
@@ -411,13 +544,25 @@ class SourceContext:
         count = self.progress.stalled_turns
         if count == 0:
             self.notified.clear()
-        if count not in {3, 5, 8, 13, 21} or count in self.notified:
-            return None
-        self.notified.add(count)
-        return (
-            f"[执行提示] 已有 {count} 轮只读操作没有增加源码或检索证据。"
-            "请按用户目标，优先使用本次上下文仍保留的源码继续分析、精确编辑或相关验证；"
-            "不要把已完整保留的内容再次拆成更小片段读取。"
-            "若内容已被压缩、文件发生变化或确实缺少新范围，可按需重读。"
-            "不确定的 Shell 和等待没有被当作进展；这不是任务完成或测试通过的证明。"
-        )
+        hints = []
+        if count in {3, 5, 8, 13, 21} and count not in self.notified:
+            self.notified.add(count)
+            hints.append(
+                f"[执行提示] 已有 {count} 轮只读操作没有增加源码或检索证据。"
+                "请按用户目标，优先使用本次上下文仍保留的源码继续分析、精确编辑或相关验证；"
+                "不要把已完整保留的内容再次拆成更小片段读取。"
+                "若内容已被压缩、文件发生变化或确实缺少新范围，可按需重读。"
+                "不确定的 Shell 和等待没有被当作进展；这不是任务完成或测试通过的证明。"
+            )
+        thresholds = {3, 6, 12, 24, 48}
+        crossed = [number for number in thresholds
+                   if number <= self._duplicate_reads and number not in self._duplicate_notified]
+        if crossed:
+            self._duplicate_notified.update(crossed)
+            hints.append(
+                f"[重复读取提示] 本任务已有 {self._duplicate_reads} 次可确认的读取重复了已交付证据。"
+                "请复用本次请求仍保留的源码或检索结果，围绕缺口补查、实施和验证。"
+                "同批不确定的 Shell 不影响这条独立提醒，也没有被判作无进展；"
+                "提醒不拒绝任何工具，确有新范围或文件变化仍可读取。"
+            )
+        return "\n".join(hints) if hints else None

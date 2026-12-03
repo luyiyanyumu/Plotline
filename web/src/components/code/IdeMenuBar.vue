@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import UiIcon from '../ui/UiIcon.vue'
+import { desktopRuntime } from '../../lib/desktopRuntime.js'
 
 const props = defineProps({ menus: { type: Array, default: () => [] } })
 const emit = defineEmits(['command'])
@@ -12,9 +13,28 @@ const activeMenu = computed(() => menus.value.find(menu => menu.id === activeId.
 const items = computed(() => (activeMenu.value?.items || []).filter(item => item && !item.hidden))
 const enabledItems = computed(() => items.value.filter(item => item.id && item.label && !item.separator && !item.disabled))
 let typeahead = '', typedAt = 0, placement = 0
+let releaseMenuFocus = null, keyboardReturnFocus = null
 
 function bind(map, key, element) { if (element) map.set(key, element); else map.delete(key) }
 function trigger(id = activeId.value) { return buttons.get(id) }
+function focusFromNativeMenu() {
+  // A delayed host message must not take focus from another window or a hidden
+  // workbench. The native side also verifies the current foreground window.
+  if (document.visibilityState !== 'visible' || !document.hasFocus()) return
+  if ([...document.querySelectorAll('dialog[open], [aria-modal="true"]')]
+    .some(element => element.getClientRects().length && getComputedStyle(element).visibility !== 'hidden')) return
+  const index = menus.value.findIndex(menu => !menu.disabled && buttons.get(menu.id)?.getClientRects().length)
+  if (index < 0) return
+  const previous = document.activeElement
+  if (!root.value?.contains(previous) && !popup.value?.contains(previous)) keyboardReturnFocus = previous
+  close(); focusIndex.value = index
+  buttons.get(menus.value[index].id)?.focus({ preventScroll: true })
+}
+function leaveKeyboardMenu() {
+  const previous = keyboardReturnFocus
+  keyboardReturnFocus = null; close()
+  if (previous?.isConnected) previous.focus?.({ preventScroll: true })
+}
 function close(restoreFocus = false) {
   const button = trigger()
   activeId.value = ''; placement++; typeahead = ''
@@ -65,12 +85,12 @@ function onTriggerKey(event, menu) {
   else if (event.key === 'Home' || event.key === 'End') {
     event.preventDefault(); focusIndex.value = event.key === 'Home' ? 0 : menus.value.length - 1
     buttons.get(menus.value[focusIndex.value]?.id)?.focus({ preventScroll: true })
-  } else if (event.key === 'Escape') { event.preventDefault(); close(true) }
-  else if (event.key === 'Tab') close()
+  } else if (event.key === 'Escape') { event.preventDefault(); if (activeId.value) close(true); else leaveKeyboardMenu() }
+  else if (event.key === 'Tab') { keyboardReturnFocus = null; close() }
 }
 function activate(item) {
   if (!item?.id || item.disabled || item.separator) return
-  close(true); emit('command', item.id)
+  keyboardReturnFocus = null; close(true); emit('command', item.id)
 }
 function onMenuKey(event) {
   const rows = enabledItems.value, index = rows.findIndex(item => itemButtons.get(item.id) === document.activeElement)
@@ -78,7 +98,7 @@ function onMenuKey(event) {
   else if (event.key === 'Home' || event.key === 'End') { event.preventDefault(); focusItem(event.key === 'Home' ? 0 : rows.length - 1) }
   else if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') { event.preventDefault(); switchMenu(event.key === 'ArrowRight' ? 1 : -1) }
   else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(true) }
-  else if (event.key === 'Tab') { trigger()?.focus({ preventScroll: true }); close() }
+  else if (event.key === 'Tab') { keyboardReturnFocus = null; trigger()?.focus({ preventScroll: true }); close() }
   else if ((event.key === 'Enter' || event.key === ' ') && index >= 0) { event.preventDefault(); activate(rows[index]) }
   else if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey && event.key !== ' ') {
     const now = Date.now(); typeahead = now - typedAt > 700 ? event.key : typeahead + event.key; typedAt = now
@@ -87,12 +107,13 @@ function onMenuKey(event) {
     if (wrapped >= 0) { event.preventDefault(); focusItem(wrapped) }
   }
 }
-function outside(event) { if (activeId.value && !root.value?.contains(event.target) && !popup.value?.contains(event.target)) close() }
-function windowBlur() { close() }
+function outside(event) { if (!root.value?.contains(event.target) && !popup.value?.contains(event.target)) { keyboardReturnFocus = null; if (activeId.value) close() } }
+function windowBlur() { keyboardReturnFocus = null; close() }
 function hover(menu) { if (activeId.value && activeId.value !== menu.id) void open(menu, 'first') }
 watch(menus, () => { if (!activeMenu.value) close(); focusIndex.value = Math.min(focusIndex.value, Math.max(0, menus.value.length - 1)) })
 watch(items, () => { if (activeId.value) void place() })
 onMounted(() => {
+  releaseMenuFocus = desktopRuntime.subscribeMenuFocus(focusFromNativeMenu)
   document.addEventListener('pointerdown', outside, true)
   document.addEventListener('focusin', outside)
   window.addEventListener('resize', place)
@@ -100,6 +121,7 @@ onMounted(() => {
   window.addEventListener('blur', windowBlur)
 })
 onBeforeUnmount(() => {
+  releaseMenuFocus?.(); releaseMenuFocus = null; keyboardReturnFocus = null
   document.removeEventListener('pointerdown', outside, true); document.removeEventListener('focusin', outside)
   window.removeEventListener('resize', place); window.removeEventListener('scroll', place, true); window.removeEventListener('blur', windowBlur)
 })
@@ -136,10 +158,11 @@ onBeforeUnmount(() => {
 .ide-menu-trigger { flex: none; min-width: 38px; min-height: 27px; padding: 3px 8px; border: 0; border-radius: 4px; box-shadow: none; background: transparent; color: var(--text-2, #475569); font: inherit; font-size: 13px; white-space: nowrap; }
 .ide-menu-trigger:hover, .ide-menu-trigger.open { color: var(--text, #1f2937); background: var(--hover, #e9edf5); }
 .ide-menu-trigger:focus-visible { outline: 2px solid var(--accent, #365dff); outline-offset: -2px; }
-.ide-menu-popup { position: fixed; z-index: 1500; box-sizing: border-box; padding: 5px; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--border-strong, #d5dce8); border-radius: 7px; color: var(--text, #1f2937); background: var(--panel, #fff); box-shadow: var(--shadow-lg, 0 8px 28px #17233b26); scrollbar-width: thin; outline: none; }
-.ide-menu-item { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 7px; width: 100%; min-height: 30px; padding: 4px 8px; border: 0; border-radius: 4px; box-shadow: none; text-align: left; color: inherit; background: transparent; font: inherit; font-size: 13px; }
-.ide-menu-item:hover:not(:disabled), .ide-menu-item:focus-visible { background: var(--accent-soft, #edf1ff); color: var(--accent, #365dff); outline: none; }
-.ide-menu-item:focus-visible { box-shadow: inset 0 0 0 1px var(--accent, #365dff); }
+.ide-menu-popup { position: fixed; z-index: 1500; box-sizing: border-box; padding: 5px; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--border-strong); border-radius: var(--dropdown-radius); color: var(--text); background: var(--panel); box-shadow: var(--dropdown-shadow); scrollbar-width: thin; outline: none; }
+.ide-menu-item { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: 7px; width: 100%; min-height: 30px; padding: 4px 8px; border: 0; border-radius: var(--dropdown-option-radius); box-shadow: none; text-align: left; color: inherit; background: transparent; font: inherit; font-size: 13px; }
+.ide-menu-item[aria-checked="true"] { background: var(--accent-soft); }
+.ide-menu-item:hover:not(:disabled) { background: var(--hover); }
+.ide-menu-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .ide-menu-item:disabled { color: var(--faint, #8c96a8); cursor: default; }
 .ide-menu-check { display: inline-flex; width: 16px; align-items: center; justify-content: center; color: var(--accent, #365dff); }
 .ide-menu-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

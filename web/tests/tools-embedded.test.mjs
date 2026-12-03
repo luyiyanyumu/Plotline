@@ -16,13 +16,14 @@ const code = compiled.replace(/^import\s+\{([^}]+)\}\s+from\s+['"]vue['"];?\r?\n
 const PageHeader = { props: ['title'], setup: props => () => Vue.h('h1', props.title) }
 const UiIcon = { setup: () => () => Vue.h('span') }
 const EmptyState = { setup: () => () => Vue.h('span') }
-const component = new Function('vue', 'useDialog', 'PageHeader', 'UiIcon', 'EmptyState', code)(Vue, () => ({}), PageHeader, UiIcon, EmptyState)
+const SettingsSubdialog = { props: ['open'], setup: (props, { slots }) => () => props.open ? Vue.h('dialog', slots.default?.()) : null }
+const component = new Function('vue', 'useDialog', 'PageHeader', 'UiIcon', 'EmptyState', 'SettingsSubdialog', code)(Vue, () => ({}), PageHeader, UiIcon, EmptyState, SettingsSubdialog)
 
 function setup(initialTab = 'builtin') {
   let exposed
   const context = vm.createContext({
-    computed: Vue.computed, ref: Vue.ref, onMounted() {}, useDialog: () => ({}),
-    defineProps: () => ({ embedded: true, initialTab }), defineExpose: value => { exposed = value },
+    computed: Vue.computed, ref: Vue.ref, watch: Vue.watch, onMounted() {}, useDialog: () => ({}),
+    defineProps: () => ({ embedded: true, initialTab, visible: true }), defineExpose: value => { exposed = value },
   })
   const script = descriptor.scriptSetup.content.replace(/^import .*\r?\n/gm, '')
   vm.runInContext(`${script}\n;globalThis.subject = {filter,catalogQuery,expanded,pluginFile,pluginOverwrite,mcpRows,skillForm,pluginModal,mcpModal}`, context)

@@ -1291,7 +1291,7 @@ def test_generic_shell_reader_cannot_evade_read_reuse_and_explicit_script_target
     command = "python -c \"from pathlib import Path; Path('search.toml').write_text('[search]')\""
     assert progress.before_tool("bash", {"command": command}) is None
     assert any(key.endswith("/search.toml") for key in progress.monitored_paths)
-    assert progress.before_tool("bash", {"command": "'E:/CH-agent/.venv/Scripts/python.exe' -m pytest tests/test_search.py"}) is None
+    assert progress.before_tool("bash", {"command": "'E:/sample-project/.venv/Scripts/python.exe' -m pytest tests/test_search.py"}) is None
 
 
 def test_changed_file_and_real_new_version_validation_are_required_for_feature_completion():

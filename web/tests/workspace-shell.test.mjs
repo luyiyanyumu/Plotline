@@ -30,7 +30,7 @@ async function setup({ savedView, savedSection, storageBlocked = false } = {}) {
     emits: ['open-settings', 'close', 'navigate', 'section-change'],
     setup(props, { emit }) {
       const draft = Vue.ref('')
-      const instance = { draft, props, openSettings: () => emit('open-settings'), close: () => emit('close'), navigate: target => emit('navigate', target) }
+      const instance = { draft, props, openSettings: section => emit('open-settings', section), close: () => emit('close'), navigate: target => emit('navigate', target) }
       instances.set(name, [...(instances.get(name) || []), instance])
       Vue.onBeforeUnmount(() => unmounted.push(name))
       return () => Vue.h('div', { 'data-component': name }, draft.value)
@@ -43,6 +43,7 @@ async function setup({ savedView, savedSection, storageBlocked = false } = {}) {
     defineAsyncComponent: loader => component(loader.toString().match(/\/([\w]+)\.vue/)[1]),
     DialogHost: component('DialogHost'),
     DesktopSystemPanel: component('DesktopSystemPanel'),
+    DesktopWindowControls: component('DesktopWindowControls'),
     AgentLogo: Vue.defineComponent({ name: 'AgentLogo', render: () => Vue.h('span', { 'data-component': 'AgentLogo' }) }),
     api: { me: async () => ({ id: 'fixture-owner', role: 'admin' }) }, getToken: () => '', setToken() {},
     usePreferences: () => ({ preferences: { defaultView: 'last' } }),
@@ -101,6 +102,8 @@ async function setup({ savedView, savedSection, storageBlocked = false } = {}) {
     get focusCalls() { return focusCalls }, get effectsDisposed() { return effectsDisposed }, dispose: () => app.unmount() }
 }
 
+const all = node => [node, ...node.children.flatMap(all)]
+
 test('startup always shows the editor while old resource pages become remembered settings destinations', async () => {
   for (const [savedView, section] of [['memory', 'memory'], ['knowledge', 'knowledge'], ['usage', 'usage'], ['automations', 'automations'], ['audit', 'audit'], ['tools', 'extensions']]) {
     const fixture = await setup({ savedView })
@@ -120,18 +123,28 @@ test('editor toolbar opens settings, and returning/reopening retains both editor
   const fixture = await setup()
   try {
     const editor = fixture.instances.get('CodeView')[0]
+    const workspace = all(fixture.root).find(node => node.props.id === 'main-workspace')
+    const editorNode = all(workspace).find(node => node.props['data-component'] === 'CodeView')
     editor.draft.value = 'unsaved Java edit'
-    editor.openSettings()
+    editor.openSettings('models')
     await Vue.nextTick()
     assert.equal(fixture.s.view.value, 'settings')
     assert.equal(editor.props.visible, false)
+    assert.equal(workspace.props['aria-label'], '代码')
+    assert.ok(all(workspace).includes(editorNode), 'the editor remains the workspace background')
+    assert.notEqual(editorNode.style.display, 'none', 'pausing editor interactions does not hide the editor')
     const settings = fixture.instances.get('SettingsView')[0]
+    const settingsNode = all(fixture.root).find(node => node.props['data-component'] === 'SettingsView')
+    assert.equal(settings.props.initialSection, 'models')
+    assert.ok(settingsNode && !all(workspace).includes(settingsNode), 'settings mount as a separate overlay surface')
     settings.draft.value = 'unsaved model connection'
     settings.close()
     await Vue.nextTick()
     assert.equal(fixture.s.view.value, 'code')
     assert.equal(editor.props.visible, true)
     assert.equal(settings.props.visible, false)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok(fixture.focusCalls > 0, 'closing settings returns keyboard focus to the editor toolbar')
     editor.openSettings()
     await Vue.nextTick()
     assert.equal(fixture.instances.get('CodeView').length, 1)
@@ -139,7 +152,6 @@ test('editor toolbar opens settings, and returning/reopening retains both editor
     assert.equal(editor.draft.value, 'unsaved Java edit')
     assert.equal(settings.draft.value, 'unsaved model connection')
     assert.deepEqual(fixture.unmounted, [])
-    assert.ok(fixture.focusCalls > 0, 'closing settings returns keyboard focus to the editor toolbar')
   } finally { fixture.dispose() }
 })
 

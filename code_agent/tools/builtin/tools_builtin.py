@@ -82,13 +82,14 @@ class BashTool(Tool):
 
         kind = shell_kind()
         self.description = (
-            f"Execute a shell command in the session workspace (shell: {kind}). "
-            "Subject to permission policy (deny patterns / approval). "
-            "For long-running commands pass run_in_background=true to get a job id back "
-            "immediately; then read it with job_output and stop it with job_kill."
+            f"Run a command in the workspace (shell: {kind}); permission policy applies. "
+            "Use native read_file/grep/glob/list_dir/git_read for inspection, reuse unchanged evidence, "
+            "and batch independent reads in one turn. Use shell for builds/tests. "
+            "For long commands set run_in_background=true; collect with job_output, stop with job_kill."
         )
         self.description_zh = (
             f"在会话工作区执行 shell 命令（实际 shell：{kind}）。受权限策略约束（黑名单拦截 / 人工审批）。"
+            "源码读取和定位优先使用 read_file/grep/glob/list_dir/git_read，避免重复启动 shell。"
             "长命令用 run_in_background=true 立刻拿到 job id，再用 job_output 读、job_kill 停。"
         )
 
@@ -230,15 +231,17 @@ class BashPersistentTool(Tool):
 
 class ReadFileTool(Tool):
     name = "read_file"
+    MAX_BYTES = 2_000_000
     description = (
-        "Read a text file. Paths are relative to the workspace root, "
-        "or inside the system tool_results dir (for externalized output). "
-        "Pass offset/limit to read an exact line range (map coordinates are line-based). "
-        "A limit without offset reads the first lines; omit both for the whole file."
+        "Read line-numbered text from the workspace or system tool_results. "
+        "Reuse unchanged evidence; read the needed range together instead of repeated shell slices. "
+        "offset/limit select lines; limit alone starts at line 1; omit both for the whole file. "
+        "max_bytes caps raw whole-file bytes or UTF-8 window bytes (default 65536, max 2000000); truncation is explicit."
     )
     description_zh = (
         "读取文本文件（带行号）。路径相对工作区根目录，或位于系统 tool_results 目录。"
         "用 offset/limit 精确读行区间——地图给的坐标就是行号。仅提供 limit 从第1行读；两者都省略才读全文。"
+        "max_bytes 限制全文原始字节或窗口正文的 UTF-8 字节（默认 65536，上限 2000000）；超限明确标注截断。"
     )
     parameters = {
         "type": "object",
@@ -246,7 +249,8 @@ class ReadFileTool(Tool):
             "path": {"type": "string", "description": "File path (relative to workspace)"},
             "offset": {"type": "integer", "description": "Start line (1-based, default 1 when limit given). Omit both offset and limit for the whole file."},
             "limit": {"type": "integer", "description": "How many lines to read (default 200 when offset given); without offset, read the first N lines."},
-            "max_bytes": {"type": "integer", "description": "Max bytes to read (default 65536)"},
+            "max_bytes": {"type": "integer", "minimum": 1, "maximum": 2_000_000,
+                          "description": "Byte budget: raw file bytes for whole-file mode, UTF-8 text bytes for line windows (default 65536, max 2000000). Truncation is reported."},
         },
         "required": ["path"],
     }
@@ -259,6 +263,58 @@ class ReadFileTool(Tool):
             return None
         return observed.st_mtime_ns, observed.st_size
 
+    @staticmethod
+    def _observe_read(ctx: ToolContext, path: Path, before, after, **kwargs) -> None:
+        if ctx.fs_observation is None:
+            return
+        if before is not None and before == after:
+            ctx.fs_observation.record_read(path, expected_stat=after, **kwargs)
+        else:
+            # Neither an unstable window nor a failed stat proves which
+            # version was delivered. Discard older authority, not new bytes.
+            ctx.fs_observation.forget(path)
+
+    @staticmethod
+    def _window_content(path: Path, first: int, limit: int, max_bytes: int):
+        """Stream bounded chunks, retaining only the requested UTF-8 budget.
+
+        Text-mode reads preserve universal CRLF/CR handling. A very long line
+        before the selected window is discarded chunk by chunk, never loaded
+        as one unbounded string. The returned line list can end in a fragment;
+        a caller must label it and must not issue native source metadata.
+        """
+        lines: list[str] = []
+        parts: list[str] = []
+        number, total, used = 1, 0, 0
+        with path.open("r", encoding="utf-8", errors="replace") as stream:
+            while number < first + limit:
+                selected = number >= first
+                remaining = max_bytes - used
+                amount = min(8192, remaining + 1) if selected else 8192
+                chunk = stream.readline(max(1, amount))
+                if not chunk:
+                    if parts:
+                        lines.append("".join(parts))
+                    return lines, total, False, number
+                total = number
+                if selected:
+                    encoded = chunk.encode("utf-8")
+                    if len(encoded) > remaining:
+                        visible = encoded[:remaining].decode("utf-8", errors="ignore")
+                        if visible:
+                            parts.append(visible)
+                        if parts:
+                            lines.append("".join(parts))
+                        return lines, total, True, number
+                    parts.append(chunk)
+                    used += len(encoded)
+                if chunk.endswith("\n"):
+                    if selected:
+                        lines.append("".join(parts))
+                        parts.clear()
+                    number += 1
+        return lines, total, False, number
+
     async def execute(self, arguments: dict[str, Any], ctx: ToolContext) -> str:
         raw = arguments.get("path") or ""
         path = _WorkspaceBound.resolve_read(ctx.workspace, raw)
@@ -269,24 +325,42 @@ class ReadFileTool(Tool):
                 ctx.fs_observation.record_absent(path)
             raise ToolError(f"文件不存在: {raw}")
 
+        value = arguments.get("max_bytes", 65536)
+        if value is None:
+            value = 65536
+        if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= self.MAX_BYTES:
+            raise ToolError(f"max_bytes 必须是 1 到 {self.MAX_BYTES} 的整数（默认 65536）")
+        max_bytes = value
         window = read_window(arguments)
         if window is None:
             from code_agent.tools.read_receipts import build_read_result
 
-            max_bytes = int(arguments.get("max_bytes") or 65536)
             stat_before = self._source_stat(path)
-            data = path.read_bytes()[:max_bytes]
+            with path.open("rb") as stream:
+                data = stream.read(max_bytes + 1)
+            truncated = len(data) > max_bytes
+            data = data[:max_bytes]
             stat_after = self._source_stat(path)
-            text = data.decode("utf-8", errors="replace")
+            if truncated:
+                import codecs
+
+                # A byte boundary can bisect a UTF-8 character. Keep internal
+                # invalid-byte replacement behavior, but omit an unfinished tail.
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                text = decoder.decode(data, final=False)
+            else:
+                text = data.decode("utf-8", errors="replace")
             # 读到的是（截断过的）全文：记账时带上内容摘要，这是最强的观察强度。
             # 摘要按**原始字节**算（不是解码后的文本）——Windows 上 CRLF/LF 的
             # 通用换行翻译会让"文本摘要"自己跟自己不一致，正常写入会被误判成陈旧。
-            if ctx.fs_observation is not None:
-                if len(data) < max_bytes:
-                    ctx.fs_observation.record_read(path, raw=data)
-                else:
-                    # 被 max_bytes 截断了 → 退化成 stat 指纹，免得把残缺摘要当全文
-                    ctx.fs_observation.record_read(path, cheap=True)
+            if truncated:
+                self._observe_read(ctx, path, stat_before, stat_after, cheap=True)
+                text += (f"\n[read_file truncated] 已按 max_bytes={max_bytes} 截断，末行可能不完整；"
+                         "未显示部分仍未知。请用 offset/limit 读取所需行，或提高 max_bytes。")
+            else:
+                self._observe_read(ctx, path, stat_before, stat_after, raw=data)
+            if stat_before is not None and stat_after is not None and stat_before != stat_after:
+                text += "\n[read_file changed] 读取期间文件已变化；本次内容不授予写入依据，请重新读取后再编辑。"
             return build_read_result(
                 text if text else "(空文件)", path=str(raw), raw=data,
                 max_bytes=max_bytes, stat_before=stat_before, stat_after=stat_after,
@@ -295,29 +369,29 @@ class ReadFileTool(Tool):
         from code_agent.tools.read_receipts import build_window_read_result
 
         first, limit = window
-        total = 0
-        lines: list[str] = []
-        original_lines: list[str] = []
         stat_before = self._source_stat(path)
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for idx, line in enumerate(fh, start=1):
-                total = idx
-                if idx < first:
-                    continue
-                if idx >= first + limit:
-                    break
-                lines.append(f"{idx}\t{line.rstrip()}")
-                original_lines.append(line)
+        original_lines, total, truncated, next_line = self._window_content(path, first, limit, max_bytes)
+        lines = [f"{first + idx}\t{line.rstrip()}" for idx, line in enumerate(original_lines)]
         stat_after = self._source_stat(path)
         # 窗口读没有全文可摘要 → 只记 stat 指纹（DSH 明确接受这一强度：
         # "授权依据是版本新鲜度，而非视图完整性"）。
-        if ctx.fs_observation is not None:
-            ctx.fs_observation.record_read(path, cheap=True)
+        self._observe_read(ctx, path, stat_before, stat_after, cheap=True)
+        note = ""
+        if truncated:
+            note = (f"\n[read_file truncated] 已按 max_bytes={max_bytes} 截断，末行可能不完整；"
+                    f"未显示部分仍未知。请从 offset={next_line} 重新读取并调整 max_bytes。")
+        if stat_before is not None and stat_after is not None and stat_before != stat_after:
+            note += "\n[read_file changed] 读取期间文件已变化；本次内容不授予写入依据，请重新读取后再编辑。"
         if not lines:
+            if truncated:
+                return f"第 {first} 行的首个字符超过剩余字节预算，尚未返回该行内容。" + note
             return f"（第 {first} 行起没有内容；文件共约 {total} 行）"
         head = f"{path.name} 第 {first}-{first + len(lines) - 1} 行（每行前缀是真实行号）"
+        summary = head + "\n" + "\n".join(lines) + note
+        if truncated:
+            return summary
         return build_window_read_result(
-            head + "\n" + "\n".join(lines), path=str(raw), text="".join(original_lines),
+            summary, path=str(raw), text="".join(original_lines),
             offset=first, stat_before=stat_before, stat_after=stat_after,
         )
 

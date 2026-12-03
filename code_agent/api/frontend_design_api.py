@@ -3,14 +3,32 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from code_agent.api.deps import CurrentUser, get_current_user
-from code_agent.codeintel.frontend_design import DesignError, FrontendDesignService, preview_policy
+from code_agent.codeintel.frontend_design import (
+    DesignError,
+    FrontendDesignService,
+    preview_policy,
+)
+from code_agent.codeintel.source_layout_styles import save_visual_style
+from code_agent.codeintel.source_layouts import (
+    discover_layouts,
+    read_layout,
+    save_layout,
+)
 
 MAX_PREVIEW_BODY = 16 * 1024
 MAX_STYLES_BODY = 2 * 1024 * 1024 + 16 * 1024
@@ -21,6 +39,41 @@ class PreviewBody(BaseModel):
     entry_path: str = Field(strict=True, min_length=1, max_length=4096)
     url: str = Field(default="", strict=True, max_length=4096)
     api_url: str = Field(default="", strict=True, max_length=4096)
+
+
+class ServiceStatusBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(strict=True, min_length=1, max_length=4096)
+
+
+class LayoutEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    node_id: str = Field(strict=True, pattern=r"^n[0-9]{1,7}$")
+    label: str | None = Field(default=None, strict=True, min_length=1, max_length=180)
+    move: Literal["up", "down"] | None = None
+
+    @model_validator(mode="after")
+    def one_action(self):
+        if len(self.model_fields_set) != 2 or (self.label is None) == (self.move is None):
+            raise ValueError("每一步只可更改名称或调整顺序")
+        return self
+
+
+class SourceLayoutBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(strict=True, min_length=1, max_length=2048)
+    view_id: str = Field(strict=True, min_length=1, max_length=2300)
+    revision: str = Field(strict=True, pattern=r"^[0-9a-f]{40}$")
+    edits: list[LayoutEdit] = Field(min_length=1, max_length=512)
+
+
+class SourceStylesBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(strict=True, min_length=1, max_length=2048)
+    view_id: str = Field(strict=True, min_length=1, max_length=2300)
+    revision: str = Field(strict=True, pattern=r"^[0-9a-f]{40}$")
+    css: str = Field(strict=True, max_length=512 * 1024)
+    expected_sha1: str = Field(strict=True, pattern=r"^(?:[0-9a-f]{40})?$")
 
 
 class StylesBody(BaseModel):
@@ -71,8 +124,20 @@ async def preview_body(request: Request) -> PreviewBody:
     return await _bounded_body(request, MAX_PREVIEW_BODY, PreviewBody)
 
 
+async def service_status_body(request: Request) -> ServiceStatusBody:
+    return await _bounded_body(request, MAX_PREVIEW_BODY, ServiceStatusBody)
+
+
 async def styles_body(request: Request) -> StylesBody:
     return await _bounded_body(request, MAX_STYLES_BODY, StylesBody)
+
+
+async def layout_body(request: Request) -> SourceLayoutBody:
+    return await _bounded_body(request, 512 * 1024, SourceLayoutBody)
+
+
+async def source_styles_body(request: Request) -> SourceStylesBody:
+    return await _bounded_body(request, MAX_STYLES_BODY, SourceStylesBody)
 
 
 def mount_frontend_design_api(app: FastAPI, *, service: Any, intel: Any = None, design: FrontendDesignService | None = None) -> FrontendDesignService:
@@ -91,11 +156,76 @@ def mount_frontend_design_api(app: FastAPI, *, service: Any, intel: Any = None, 
             return HTTPException(422, str(exc))
         return HTTPException(500, "前端设计保存失败，请保留当前编辑后重试")
 
+    def discovery_options(request: Request, project_id: str, user: CurrentUser) -> dict:
+        integration = getattr(request.app.state, "ide_integration", None)
+        context = getattr(integration, "design_context", None)
+        blocked = {8765, 5175, request.url.port or (443 if request.url.scheme == "https" else 80)}
+        server = request.scope.get("server")
+        if server and server[1]:
+            blocked.add(server[1])
+        try:
+            origin = urlsplit(request.headers.get("origin", ""))
+            if origin.scheme in {"http", "https"} and origin.hostname in {"localhost", "127.0.0.1", "::1"}:
+                blocked.add(origin.port or (443 if origin.scheme == "https" else 80))
+        except ValueError:
+            pass
+        return {"blocked_ports": blocked,
+                "discovery_context": (lambda cwd: context(project_id, user.user_id, cwd)) if context else None}
+
     @app.get("/api/v1/code/projects/{project_id}/frontend-design")
-    async def discover(project_id: str, user: CurrentUser = Depends(get_current_user)) -> dict:
+    async def discover(project_id: str, request: Request, user: CurrentUser = Depends(get_current_user)) -> dict:
         project = owned(user, project_id)
         try:
-            return await asyncio.to_thread(design.discover, project)
+            return await asyncio.to_thread(design.discover, project, **discovery_options(request, project_id, user))
+        except Exception as exc:
+            raise error(exc) from exc
+
+    @app.post("/api/v1/code/projects/{project_id}/frontend-design/service-status", openapi_extra={"requestBody": {"required": True, "content": {"application/json": {"schema": ServiceStatusBody.model_json_schema()}}}})
+    async def service_status(project_id: str, request: Request, response: Response,
+                             body: ServiceStatusBody = Depends(service_status_body), user: CurrentUser = Depends(get_current_user)) -> dict:
+        project = owned(user, project_id)
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            return await design.service_status(project, url=body.url, **discovery_options(request, project_id, user))
+        except Exception as exc:
+            raise error(exc) from exc
+
+    @app.get("/api/v1/code/projects/{project_id}/frontend-design/source-layouts")
+    async def source_layouts(project_id: str, active_path: str = Query("", max_length=2048),
+                             user: CurrentUser = Depends(get_current_user)) -> dict:
+        project = owned(user, project_id)
+        try:
+            return await asyncio.to_thread(discover_layouts, project, active_path)
+        except Exception as exc:
+            raise error(exc) from exc
+
+    @app.get("/api/v1/code/projects/{project_id}/frontend-design/source-layout")
+    async def source_layout(project_id: str, path: str = Query(min_length=1, max_length=2048),
+                            view_id: str = Query(min_length=1, max_length=2300),
+                            user: CurrentUser = Depends(get_current_user)) -> dict:
+        project = owned(user, project_id)
+        try:
+            return await asyncio.to_thread(read_layout, project, path, view_id)
+        except Exception as exc:
+            raise error(exc) from exc
+
+    @app.put("/api/v1/code/projects/{project_id}/frontend-design/source-layout")
+    async def update_layout(project_id: str, body: SourceLayoutBody = Depends(layout_body),
+                            user: CurrentUser = Depends(get_current_user)) -> dict:
+        project = owned(user, project_id)
+        try:
+            return await asyncio.to_thread(save_layout, project, **body.model_dump(exclude_none=True), intel=intel)
+        except Exception as exc:
+            raise error(exc) from exc
+
+    @app.put("/api/v1/code/projects/{project_id}/frontend-design/source-styles",
+             openapi_extra={"requestBody": {"required": True, "content": {
+                 "application/json": {"schema": SourceStylesBody.model_json_schema()}}}})
+    async def update_source_styles(project_id: str, body: SourceStylesBody = Depends(source_styles_body),
+                                   user: CurrentUser = Depends(get_current_user)) -> dict:
+        project = owned(user, project_id)
+        try:
+            return await asyncio.to_thread(save_visual_style, project, **body.model_dump(), intel=intel)
         except Exception as exc:
             raise error(exc) from exc
 
@@ -103,7 +233,8 @@ def mount_frontend_design_api(app: FastAPI, *, service: Any, intel: Any = None, 
     async def preview(project_id: str, request: Request, body: PreviewBody = Depends(preview_body), user: CurrentUser = Depends(get_current_user)) -> dict:
         project = owned(user, project_id)
         try:
-            return await design.preview(project, entry_path=body.entry_path, url=body.url, api_url=body.api_url, api_base=str(request.base_url), blocked_ports={8765, 5175, request.url.port or 80})
+            return await design.preview(project, entry_path=body.entry_path, url=body.url, api_url=body.api_url,
+                                        api_base=str(request.base_url), **discovery_options(request, project_id, user))
         except Exception as exc:
             raise error(exc) from exc
 

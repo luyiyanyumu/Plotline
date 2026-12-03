@@ -48,6 +48,12 @@ export async function createLauncher(options = {}) {
   }
 
   async function perform(action, target) {
+    if (manager.bundledRuntime?.rustHarness && !existsSync(join(root, 'Plotline Rust Uninstall.exe'))
+      && (action === 'check-update' || action === 'update')) {
+      const message = '此便携版通过替换 Plotline Rust.exe 更新。关闭工作台后即可使用新版 EXE，会话保存在独立的数据目录中。'
+      latest = { ...latest, available: false, checkedAt: new Date().toISOString(), message }
+      return message
+    }
     if (action === 'open') {
       const destination = target === 'logs' ? manager.logDir
         : target === 'backend' ? `${manager.services[0].url}/docs`

@@ -89,17 +89,24 @@ async function setup(t, options = {}, capabilities = allCapabilities, hoverHelpe
   const a = model('foo', options.lang || 'python'), b = model('bar', options.lang || 'python')
   client.openDocument({ uri: uriA, text: a.text, model: a }); client.openDocument({ uri: uriB, text: b.text, model: b })
   client.registerProviders()
-  const provider = name => registrations.findLast(entry => entry.name === name && !entry.disposed)?.provider
+  // Application hover rendering is owned by the shared token provider, not a
+  // second per-client Monaco provider. Exercise the client's published source
+  // through the same compact projection used by that provider.
+  const provider = name => name === 'Hover' && options.lang !== 'java' && client.capabilities.hoverProvider
+    ? { provideHover: async (model, position, token) => compactSymbolHover(await hoverSources.findLast(entry => !entry.disposed)?.source.provide(model, position, token)) }
+    : registrations.findLast(entry => entry.name === name && !entry.disposed)?.provider
   const respond = result => { const request = sockets.at(-1).sent.findLast(frame => frame.id !== undefined && frame.method); assert.ok(request); sockets.at(-1).receive({ id: request.id, result }); return request }
   return { client, a, b, sockets, registrations, markers, commands, statuses, edits, diagnostics, environments, hoverSources, semanticRecords, semanticClears, documentationUpdates, provider, respond, ready, sent: () => sockets.at(-1).sent }
 }
 
 test('capabilities gate providers, preserve model language, server query/environment and rebuild registrations on reconnect ready', async t => {
   const h = await setup(t, { serverId: 'ruff/test' }, { hoverProvider: true })
-  assert.deepEqual(h.registrations.filter(x => !x.disposed).map(x => x.name), ['Hover'])
+  assert.deepEqual(h.registrations.filter(x => !x.disposed).map(x => x.name), [])
+  assert.equal(h.hoverSources.at(-1).source.priority, 1)
   assert.equal(new URL(h.sockets[0].url).searchParams.get('server'), 'ruff/test'); assert.equal(new URL(h.sockets[0].url).searchParams.get('tree'), 'task:one')
   h.ready({ completionProvider: { triggerCharacters: ['@'] } }, { environment: { python: 'E:/project/.venv/python.exe' } })
-  assert.equal(h.registrations[0].disposed, true); assert.deepEqual(clone(h.provider('CompletionItem').triggerCharacters), ['@']); assert.equal(h.provider('Hover'), undefined)
+  assert.equal(h.hoverSources[0].disposed, true); assert.deepEqual(clone(h.provider('CompletionItem').triggerCharacters), ['@']); assert.equal(h.provider('Hover'), undefined)
+  assert.equal(h.hoverSources.at(-1).source.priority, -2)
   assert.equal(h.environments.at(-1).environment.python, 'E:/project/.venv/python.exe'); assert.equal(h.client.markerOwner, 'code-agent-lsp:ruff/test')
 })
 
@@ -701,6 +708,17 @@ test('translation retry is explicit, keeps the queried position and cannot reviv
   }
 })
 
+test('progressive updates preserve exact positions and cache-only hover misses stay empty', async t => {
+  const h = await setup(t, { lang: 'java' }, { hoverProvider: true })
+  const position = { line: 0, character: 3 }, progress = { progressive: true, translated_parts: 1, total_parts: 8 }
+  h.sockets[0].receive({ method: 'code-agent/documentationUpdated', params: { uri: uriA, version: 1, status: 'pending', position, ...progress } })
+  assert.deepEqual(clone(h.documentationUpdates[0]), { projectId: 'p/one', tree: 'task:one', uri: uriA, version: 1, serverId: '', status: 'pending', position, ...progress })
+  const cached = h.client.hover(uriA, pos, undefined, { cachedOnly: true })
+  assert.deepEqual(clone(h.sent().at(-1).params), { textDocument: { uri: uriA }, position, codeAgentCachedHover: true })
+  h.respond(null)
+  assert.equal(await cached, null)
+})
+
 test('Java uses one shared token hover source and local words remain available without server hover capability', async t => {
   const local = { sections: [{ kind: 'plaintext', value: '类别：修饰符' }], contents: [{ value: '类别：修饰符' }], source: 'Java 语法', localOnly: true }
   const h = await setup(t, { lang: 'java' }, {}, { getTokenHover: () => local })
@@ -721,6 +739,47 @@ test('Java uses one shared token hover source and local words remain available w
   h.client.dispose()
   assert.equal(h.hoverSources.at(-1).disposed, true)
   assert.equal(source.matches(h.a), false)
+})
+
+test('all languages publish one shared source and keep local syntax available without hover capability', async t => {
+  for (const lang of ['python', 'typescript', 'go', 'rust', 'cpp', 'csharp', 'php']) {
+    const local = { sections: [{ kind: 'markdown', value: '明确的本地语法说明。' }], localOnly: true }
+    const h = await setup(t, { lang }, {}, { getTokenHover: () => local })
+    const source = h.hoverSources.at(-1).source
+    assert.equal(source.matches(h.a), true, lang)
+    assert.equal(source.matches(model('foo', 'unrelated')), false, lang)
+    assert.equal(h.registrations.some(item => item.name === 'Hover'), false, 'no duplicate Monaco provider')
+    const count = h.sent().length
+    assert.equal(await source.provide(h.a, pos), local)
+    assert.equal(await h.client.hover(uriA, pos), local)
+    assert.equal(h.sent().length, count, 'local syntax requires no transport')
+    const token = cancellation(); token.cancel()
+    await assert.rejects(h.client.hover(uriA, pos, token), /取消/)
+  }
+})
+
+test('semantic hover services outrank companion servers even when both advertise hover', async t => {
+  for (const [serverId, expected] of [['ruff', 1], ['ruff/test', 1], ['eslint', 1], ['pyright', 2], ['typescript', 2]]) {
+    const h = await setup(t, { serverId }, { hoverProvider: true })
+    assert.equal(h.client.hoverPriority, expected, serverId)
+    assert.equal(h.hoverSources.at(-1).source.priority, expected, serverId)
+  }
+})
+
+test('non-Java server errors and null hover retain verified local facts without reviving stale drafts', async t => {
+  for (const lang of ['python', 'typescript', 'go', 'rust', 'cpp']) {
+    const local = { sections: [{ kind: 'markdown', value: '语言服务语义信息。' }] }
+    const h = await setup(t, { lang }, { hoverProvider: true }, { getTokenHover: () => local })
+    const empty = h.client.hover(uriA, pos); h.respond(null)
+    assert.equal(await empty, local)
+    const failed = h.client.hover(uriA, pos), id = h.sent().at(-1).id
+    h.sockets.at(-1).receive({ id, error: { code: -32603, message: 'server unavailable' } })
+    assert.equal(await failed, local)
+    const stale = h.client.hover(uriA, pos), staleId = h.sent().at(-1).id
+    h.a.set('new draft')
+    h.sockets.at(-1).receive({ id: staleId, error: { code: -32603, message: 'server unavailable' } })
+    await assert.rejects(stale, /文档已变化/)
+  }
 })
 
 test('Java hover passes complete server evidence through the same enhancer for native and full views', async t => {
@@ -936,6 +995,42 @@ test('fatal startup/auth errors preserve actionable detail and do not repeatedly
   first.receive({ method: 'code-agent/error', params: { message: 'Install pyright in this project environment' } }); first.readyState = 3; first.onclose({ code: 4500, reason: 'lsp start failed' })
   await new Promise(resolve => setTimeout(resolve, 15)); assert.equal(h.sockets.length, 1); assert.deepEqual(h.statuses.at(-1), ['error', 'Install pyright in this project environment'])
   h.client.connect(); assert.equal(h.sockets.length, 2)
+})
+
+test('capacity pressure keeps the waiting reason and reconnects with the current unsaved document', async t => {
+  const timers = controlledTimers()
+  const h = await setup(t, { autoReconnect: true, reconnectDelayMs: 50 }, allCapabilities, {}, timers)
+  const first = h.sockets[0], reason = '语言服务并发上限 3 已满'
+  h.client.ready = false
+  const rejected = assert.rejects(h.client.waitForReady(), /并发上限 3 已满/)
+  first.receive({ method: 'code-agent/error', params: { code: 'capacity', message: reason, reconnect: true } })
+  first.readyState = 3
+  first.onclose({ code: 1013, reason: 'lsp capacity' })
+  await rejected
+  assert.deepEqual(h.statuses.at(-1), ['closed', reason])
+  h.a.set('latest unsaved draft')
+  timers.advance(49)
+  assert.equal(h.sockets.length, 1)
+  timers.advance(1)
+  assert.equal(h.sockets.length, 2)
+  h.ready()
+  assert.equal(h.client.ready, true)
+  assert.equal(h.sockets[1].sent.find(frame => frame.method === 'textDocument/didOpen' && frame.params.textDocument.uri === uriA)
+    .params.textDocument.text, 'latest unsaved draft')
+})
+
+test('Java readiness can arrive after a cold start exceeds the usual 20-second wait', async t => {
+  const timers = controlledTimers()
+  const h = await setup(t, { lang: 'java' }, allCapabilities, {}, timers)
+  h.client.ready = false
+  let result = 'waiting'
+  const ready = h.client.waitForReady().then(() => { result = 'ready' }, () => { result = 'timeout' })
+  timers.advance(34_400)
+  await Promise.resolve()
+  assert.equal(result, 'waiting')
+  h.ready(allCapabilities, { server: 'jdtls', initialization_ms: 34_400 })
+  await ready
+  assert.equal(result, 'ready')
 })
 
 // Incremental-sync regression coverage. Apply the emitted range independently

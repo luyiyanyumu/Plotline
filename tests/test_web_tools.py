@@ -14,8 +14,10 @@ import asyncio
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
+from code_agent.web import WebSearchProvider
 from code_agent.tools.base import ToolContext
 from code_agent.tools.builtin.web_tools import (
     WEB_SYSTEM_SUFFIX,
@@ -80,6 +82,7 @@ class FakeClient:
 
 @pytest.fixture(autouse=True)
 def _key(monkeypatch, agent_home):
+    monkeypatch.setattr(search_mod, "_unsupported_native", None)
     for name in ("CODE_AGENT_SEARCH_BASE_URL", "CODE_AGENT_SEARCH_MODEL", "CODE_AGENT_SEARCH_API_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
@@ -125,9 +128,8 @@ def test_provider_requires_key(monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     monkeypatch.setenv("CODE_AGENT_SEARCH_API_KEY", "")
     info = search_mod.availability()
-    assert info["available"] is False
-    assert "API key" in info["reason"]
-    with pytest.raises(search_mod.WebError):
+    assert info["available"] is True and info["search_mode"] == "builtin"
+    with pytest.raises(search_mod.WebError, match="API key"):
         asyncio.run(search_mod.DeepSeekSearchProvider(client=FakeClient()).search(["x"]))
 
 
@@ -138,6 +140,151 @@ def test_multi_query_merges_and_dedupes():
     assert len(client.posts) == 2, "每条查询一次调用，便于按查询归属"
     assert [s.url for s in result.sources] == ["https://example.com/a", "https://example.com/b"]
     assert result.queries == ["q1", "q2"]
+
+
+BING_FEED = b"""<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel>
+<item><title>Python API &amp; examples</title><link>https://docs.python.org/3/?page=dataclasses#module</link>
+<description>Python &lt;b&gt;documentation&lt;/b&gt;.</description></item>
+<item><title>Unsafe protocol</title><link>file:///etc/passwd</link></item>
+</channel></rss>"""
+
+
+def test_builtin_search_needs_no_key_and_returns_untrusted_citable_sources(monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY")
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, content=BING_FEED)
+
+    async def search():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            provider = WebSearchProvider(native_client=client, builtin_client=client)
+            tool = WebSearchTool(provider)
+            return await tool.execute({"queries": ["dataclasses"]}, ToolContext("s", Path(".")))
+
+    output = asyncio.run(search())
+    assert len(requests) == 1 and requests[0].url.host == "www.bing.com"
+    assert dict(requests[0].url.params) == {"format": "rss", "q": "dataclasses"}
+    assert "authorization" not in requests[0].headers and "x-api-key" not in requests[0].headers
+    assert "内置 Bing 搜索" in output and "数据块开始" in output
+    assert "https://docs.python.org/3/?page=dataclasses#module" in output
+    assert "file:///etc/passwd" not in output
+
+
+def test_unsupported_native_search_replays_only_unresolved_queries_and_caches_capability(monkeypatch):
+    calls = []
+
+    def handle(request):
+        if request.url.host == "www.bing.com":
+            calls.append(("bing", request.url.params["q"]))
+            return httpx.Response(200, content=BING_FEED)
+        body = json.loads(request.content)
+        query = body["messages"][0]["content"][0]["text"].rsplit(": ", 1)[1]
+        calls.append(("deepseek", query))
+        if query == "unsupported":
+            return httpx.Response(400, json={"error": {"message": "tool type web_search_20250305 is unsupported"}})
+        return httpx.Response(200, json=SEARCH_PAYLOAD)
+
+    async def search():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            provider = WebSearchProvider(native_client=client, builtin_client=client)
+            result = await provider.search(["success", "unsupported", "remaining", "remaining"])
+            assert result.backends == ("deepseek", "bing")
+            assert result.queries == ["success", "unsupported", "remaining"]
+            assert len(result.sources) == 3
+            assert search_mod.availability()["search_mode"] == "builtin"
+            await provider.search(["next"])
+            monkeypatch.setenv("CODE_AGENT_SEARCH_MODEL", "other-model")
+            assert search_mod.availability()["search_mode"] == "native_first"
+            await provider.search(["after-change"])
+
+    asyncio.run(search())
+    assert calls == [
+        ("deepseek", "success"), ("deepseek", "unsupported"), ("bing", "unsupported"),
+        ("bing", "remaining"), ("bing", "next"), ("deepseek", "after-change"),
+    ]
+
+
+@pytest.mark.parametrize(("status", "payload"), [
+    (401, {"error": {"message": "invalid api key"}}),
+    (402, {"error": {"message": "insufficient balance"}}),
+    (404, {"error": {"message": "invalid api key"}}),
+    (429, {"error": {"message": "rate limit"}}),
+    (520, {"error": {"message": "gateway unavailable"}}),
+    (400, {"error": {"message": "model context too large"}}),
+    (200, {"stop_reason": "max_tokens", "content": []}),
+    (200, {"stop_reason": "refusal", "content": [{"type": "text", "text": "refused"}]}),
+    (200, {"content": [{"type": "server_tool_use", "name": "web_search"}]}),
+    (200, {"content": [{"type": "web_search_tool_result", "content": {
+        "type": "web_search_tool_result_error", "error_code": "too_many_requests",
+    }}]}),
+])
+def test_other_native_errors_neither_fallback_nor_change_capability(status, payload):
+    def handle(request):
+        assert request.url.host == "api.deepseek.com"
+        return httpx.Response(status, json=payload)
+
+    async def search():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            provider = WebSearchProvider(native_client=client, builtin_client=client)
+            await provider.search(["fixture"])
+
+    with pytest.raises(search_mod.WebError) as exc:
+        asyncio.run(search())
+    assert exc.value.code == "WEB_PROVIDER_ERROR"
+    assert search_mod.availability()["search_mode"] == "native_first"
+
+
+@pytest.mark.parametrize(("status", "payload"), [
+    (404, {"error": {"message": "route not found"}}),
+    (200, {"content": [{"type": "text", "text": "Model answer without sources"}]}),
+])
+def test_missing_native_route_or_tool_results_uses_builtin_search(status, payload):
+    calls = []
+
+    def handle(request):
+        calls.append(request.url.host)
+        if request.url.host == "api.deepseek.com":
+            return httpx.Response(status, json=payload)
+        return httpx.Response(200, content=BING_FEED)
+
+    async def search():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            return await WebSearchProvider(native_client=client, builtin_client=client).search(["fixture"])
+
+    result = asyncio.run(search())
+    assert calls == ["api.deepseek.com", "www.bing.com"]
+    assert result.backends == ("bing",) and len(result.sources) == 1
+    assert not result.content
+
+
+@pytest.mark.parametrize(("status", "feed", "error"), [
+    (200, b"<rss><channel><title>No results</title></channel></rss>", ""),
+    (200, b"<html><form>Verification required</form></html>", "WEB_BUILTIN_BAD_RESPONSE"),
+    (200, b'<!DOCTYPE rss [<!ENTITY x "test">]><rss><channel>&x;</channel></rss>', "WEB_BUILTIN_BAD_RESPONSE"),
+    (302, b"", "WEB_BUILTIN_HTTP_ERROR"),
+    (429, b"", "WEB_BUILTIN_HTTP_ERROR"),
+])
+def test_builtin_response_separates_empty_search_from_challenge_and_bad_feed(monkeypatch, status, feed, error):
+    monkeypatch.delenv("DEEPSEEK_API_KEY")
+
+    def handle(request):
+        assert request.url.host == "www.bing.com"
+        return httpx.Response(status, content=feed, headers={"location": "https://unexpected.invalid/"})
+
+    async def search():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            return await WebSearchProvider(builtin_client=client).search(["fixture"])
+
+    if error:
+        with pytest.raises(search_mod.WebError) as exc:
+            asyncio.run(search())
+        assert exc.value.code == error
+    else:
+        result = asyncio.run(search())
+        assert result.sources == [] and result.backends == ("bing",)
 
 
 def test_search_tool_output_is_wrapped_as_untrusted():

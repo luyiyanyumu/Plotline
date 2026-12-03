@@ -11,6 +11,8 @@
 // 每次进来重拖是纯损耗。
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api.js'
+import { usePreferences } from '../lib/preferences.js'
+import { MODEL_CHANGE_EVENT, MODEL_REVISION_KEY, readModelRevision } from '../lib/modelChangeEvents.js'
 import UiIcon from '../components/ui/UiIcon.vue'
 import AgentLogo from '../components/ui/AgentLogo.vue'
 import IdeMenuBar from '../components/code/IdeMenuBar.vue'
@@ -47,11 +49,34 @@ const FrontendDesign = defineAsyncComponent(() => import('../components/code/Fro
 const IntegrationPanel = defineAsyncComponent(() => import('../components/code/IntegrationPanel.vue'))
 const PatchPanel = defineAsyncComponent(() => import('../components/code/PatchPanel.vue'))
 const SourceControl = defineAsyncComponent(() => import('../components/code/SourceControl.vue'))
-const WorkItemsPanel = defineAsyncComponent(() => import('../components/code/WorkItemsPanel.vue'))
 const ChangesPanel = defineAsyncComponent(() => import('../components/code/ChangesPanel.vue'))
 
 const props = defineProps({ user: { type: Object, required: true }, visible: { type: Boolean, default: true }, desktopState: { type: Object, default: null } })
 const emit = defineEmits(['open-settings', 'open-desktop'])
+const { preferences, updatePreference, storageError: preferenceError } = usePreferences()
+const inlineModelRevision = ref(readModelRevision())
+const inlineCompletionContext = computed(() => `${aiSessionId.value}|${inlineModelRevision.value}`)
+function refreshInlineModelRevision(event) {
+  if (event.type === 'storage' && event.key !== MODEL_REVISION_KEY && event.key !== null) return
+  inlineModelRevision.value = event.type === MODEL_CHANGE_EVENT && typeof event.detail?.revision === 'string'
+    ? event.detail.revision.slice(0, 100) : readModelRevision()
+}
+function toggleInlineCompletion(next) {
+  const enabled = typeof next === 'boolean' ? next : !preferences.editorAiCompletion
+  if (!updatePreference('editorAiCompletion', enabled)) banner.value = preferenceError.value
+}
+async function requestInlineCompletion(payload, { signal } = {}) {
+  const pid = project.value?.id, sid = aiSessionId.value, version = projectVersion
+  const modelContext = inlineCompletionContext.value
+  if (!pid || !sid || !preferences.editorAiCompletion || props.visible === false || centerView.value !== 'file'
+      || manualReadonly.value || languageEditBusy.value || !project.value?.available
+      || file.value?.missing || file.value?.needsReload || file.value?.editable === false
+      || payload.project_id !== pid || payload.path !== file.value?.path || payload.tree !== 'main') return null
+  const { project_id: _projectId, ...body } = payload
+  const result = await api.code.inlineCompletion(pid, { ...body, session_id: sid }, { signal })
+  return isCurrentProject(pid, version) && aiSessionId.value === sid
+    && inlineCompletionContext.value === modelContext && file.value?.path === payload.path ? result : null
+}
 const desktopAvailable = desktopRuntime.available()
 const integratedTitlebar = desktopRuntime.integratedTitlebar()
 const desktopHealthLabel = computed(() => {
@@ -132,6 +157,7 @@ const debugSupported = computed(() => /\.(py|java)$/i.test(file.value?.path || '
 const fileBusy = ref(false)
 const fileLine = ref(0)              // 仅显式打开/跳转时高亮，切标签恢复原视口
 const fileColumn = ref(1)
+const explicitLineJump = ref(false)
 const centerView = ref('file')        // file | map | design
 const mapActivated = ref(false)
 const designActivated = ref(false)
@@ -141,6 +167,9 @@ const leftShown = computed(() => !focusMode.value && leftVisible.value && center
 const rightShown = computed(() => !focusMode.value && rightVisible.value && (centerView.value !== 'design' || designAssistantVisible.value))
 const bottomShown = computed(() => !focusMode.value && problemsVisible.value)
 const mobilePanel = ref('center')
+const compactViewport = ref(compactWorkbench())
+const leftToolActive = computed(() => leftShown.value && (!compactViewport.value || mobilePanel.value === 'projects'))
+const rightToolActive = computed(() => rightShown.value && (!compactViewport.value || mobilePanel.value === 'assistant'))
 const rightTab = ref('ai')           // ai | patches
 const changesVisible = computed(() => props.visible !== false && rightShown.value && rightTab.value === 'changes')
 const rightActivated = ref(new Set(['ai']))
@@ -151,8 +180,25 @@ const editorRef = ref(null)
 const editorToolsTarget = ref(null)
 const treeRef = ref(null)
 const mapRef = ref(null)
+const mapCodePreview = ref(null)
+let mapPreviewRequest = 0
+async function openMapFile(binding) {
+  if (!binding?.tree || binding.tree === 'main') return openFile(binding)
+  if (!project.value) return false
+  const pid = project.value.id, version = projectVersion, request = ++mapPreviewRequest
+  try {
+    const result = await api.code.file(pid, binding.path, undefined, undefined, { tree: binding.tree })
+    if (!isCurrentProject(pid, version) || request !== mapPreviewRequest) return false
+    // Isolated code is previewed separately; main-tree tabs and drafts stay intact.
+    mapCodePreview.value = { ...binding, projectId: pid, file: { ...result, editable: false }, key: documentKey(pid, binding.tree, binding.path) }
+    return true
+  } catch (cause) {
+    if (isCurrentProject(pid, version) && request === mapPreviewRequest) banner.value = cause.message || '读取关联代码失败'
+    return false
+  }
+}
+function closeMapCodePreview() { mapPreviewRequest++; mapCodePreview.value = null }
 const askPrompt = ref('')
-const pendingWorkItemSession = ref(null)
 const notice = ref('')
 const indexProgress = useIndexRefresh({ client: api.code, onDone: () => {
   if (activeTree.value === 'main') mapRef.value?.loadMap?.({ keepExpand: true })
@@ -166,6 +212,7 @@ const patchRefresh = ref(0)
 //: 编辑器那边靠它区分"用户要跳"和"父组件又渲染了一次"——后者以前会把视口拽回高亮行。
 const fileJump = ref(0)
 const lspServers = ref([])          // 项目语言服务器探测结果
+const lspSessionLimit = ref(undefined)
 const diagnostics = ref(null)       // { seq, counts, files, symbols }
 const activeTree = ref('main')      // 地图看哪棵树：main | task:<id>
 const conversations = useProjectConversations({
@@ -187,21 +234,18 @@ const conversations = useProjectConversations({
 const aiSessionId = computed(() => conversations.activeRootId.value || session.value?.id || '')
 const agentTeam = useProjectAgentTeam({
   projectId: () => project.value?.available ? project.value.id : '', tree: () => 'main',
-  visible: () => props.visible !== false && !!aiSessionId.value && ((rightShown.value && rightTab.value === 'ai') || (centerView.value === 'map' && mobilePanel.value !== 'projects')),
+  visible: () => props.visible !== false && !!aiSessionId.value && rightShown.value && rightTab.value === 'ai',
   leadSessionId: () => session.value?.id || '', conversationId: () => aiSessionId.value, client: api.code,
 })
 const conversationDraftScope = computed(() => `${props.user?.id || props.user?.user_id || 'local'}:${project.value?.id || ''}`)
 const conversationPermissionBusy = ref('')
-const activeTaskId = ref('')
-const taskPanel = ref(null)
 const scmPanel = ref(null)
-const taskDiff = ref(null)          // 当前任务树的符号级差异（地图叠加用）
 let diagTimer = null
 let disposed = false
 let projectVersion = 0
 let fileRequest = 0
+let worktreeReadVersion = 0
 let sessionRequest = 0
-let taskRequest = 0
 let diagnosticsPending = ''
 const pendingFileReads = new Map()
 const pendingDocumentRestores = new Map()
@@ -223,7 +267,6 @@ function clearProjectState() {
   startedProjectIntel.clear()
   fileRequest += 1
   sessionRequest += 1
-  taskRequest += 1
   project.value = null
   navigation.activate('')
   debugLocation.value = null
@@ -235,12 +278,10 @@ function clearProjectState() {
   session.value = null
   selectedSymbol.value = null
   lspServers.value = []
+  lspSessionLimit.value = undefined
   diagnostics.value = null
   activeTree.value = 'main'
-  activeTaskId.value = ''
-  taskDiff.value = null
   askPrompt.value = ''
-  pendingWorkItemSession.value = null
   notice.value = ''
   fileBusy.value = false
   fileLine.value = 0
@@ -248,6 +289,7 @@ function clearProjectState() {
   saving.value = false
   centerView.value = 'file'
   mapActivated.value = false
+  closeMapCodePreview()
   designActivated.value = false
   designAssistantVisible.value = false
   designAiResult.value = null
@@ -364,6 +406,7 @@ function showRightTool(tab) {
   else { rightVisible.value = true; if (centerView.value === 'design') designAssistantVisible.value = true; mobilePanel.value = 'assistant' }
 }
 function compactWorkbench() { return typeof window !== 'undefined' && window.innerWidth <= 1100 }
+function updateViewport() { compactViewport.value = compactWorkbench() }
 async function saveCurrentDocument() { return editorRef.value?.save?.() }
 async function saveAllDocuments() {
   if (!project.value || saving.value || manualReadonly.value) return
@@ -410,8 +453,9 @@ async function onIdeCommand(id) {
   return actions[id]?.()
 }
 
-function captureEditor() {
+function captureEditor(expectedKey = '') {
   const snapshot = editorRef.value?.snapshot?.()
+  if (expectedKey && snapshot?.key !== expectedKey) return
   const doc = snapshot?.key && documents.value.find(item => item.key === snapshot.key)
   // 子编辑器可能还挂着上一个标签的模型；按模型自身的 key 捕获。
   // 未加载的干净恢复标签是占位符，不能把空文本当成新草稿。
@@ -602,17 +646,19 @@ function readProjectFile(pid, path, version = projectVersion) {
 
 async function restoreDocument(doc, pid, version) {
   if (!isCurrentProject(pid, version) || !doc.needsReload || !documents.value.includes(doc)) return
+  const readVersion = worktreeReadVersion
+  const current = () => isCurrentProject(pid, version) && readVersion === worktreeReadVersion && documents.value.includes(doc)
   try {
     const fresh = await readProjectFile(pid, doc.path, version)
-    if (!isCurrentProject(pid, version) || !documents.value.includes(doc)) return
+    if (!current()) return
     // A save or explicit reopen may have already replaced this recovery baseline.
     if (doc.needsReload) workbench.updateExternal(doc.key, fresh)
   } catch (e) {
-    if (!isCurrentProject(pid, version) || !documents.value.includes(doc) || !doc.needsReload) return
+    if (!current() || !doc.needsReload) return
     workbench.markReadError(doc.key, `${e.message || '文件读取失败，请重试'}${doc.dirty ? '。恢复的草稿仍保留。' : ''}`,
       { missing: isMissingProjectFile(e) })
   }
-  if (isCurrentProject(pid, version) && file.value?.key === doc.key) syncActiveDocument()
+  if (current() && file.value?.key === doc.key) syncActiveDocument()
 }
 
 function restoreDocuments(pid, version) {
@@ -835,10 +881,14 @@ function scheduleProjectIntel(pid, version = projectVersion) {
 /** Probe languages and diagnostics independently; a slow executable probe cannot hold up counts. */
 async function loadProjectIntel(pid, version = projectVersion) {
   void functionDescriptions.refresh(pid)
+  void api.code.documentationPrewarm(pid).catch(() => {})
   await Promise.all([refreshDiagnostics(pid, version), (async () => {
     try {
       const body = await api.code.projectLsp(pid)
-      if (isCurrentProject(pid, version)) lspServers.value = body.servers || []
+      if (isCurrentProject(pid, version)) {
+        lspServers.value = body.servers || []
+        lspSessionLimit.value = body.max_sessions
+      }
     } catch { if (isCurrentProject(pid, version)) lspServers.value = [] }
   })()])
 }
@@ -888,6 +938,7 @@ async function openFile(f, { recordNavigation = true, reload = false } = {}) {
     workbench.activate(key)
     syncActiveDocument()
     fileLine.value = f.line || 0
+    explicitLineJump.value = !!f.line
     fileColumn.value = f.column || 1
     if (f.line) fileJump.value += 1
     centerView.value = 'file'
@@ -907,6 +958,7 @@ async function openFile(f, { recordNavigation = true, reload = false } = {}) {
     banner.value = ''
     syncActiveDocument()
     fileLine.value = f.line || 1
+    explicitLineJump.value = !!f.line
     fileColumn.value = f.column || 1
     fileJump.value += 1          // 显式跳转：编辑器据此把视口移到这一行
     centerView.value = 'file'
@@ -976,7 +1028,6 @@ function showAssistantPanel() {
 }
 function onDesignAsk(text) {
   if (!project.value || typeof text !== 'string' || !text.trim()) return
-  pendingWorkItemSession.value = null
   designAiResult.value = null
   centerView.value = 'design'
   designAssistantVisible.value = true
@@ -992,20 +1043,26 @@ function onDesignResult(reply) {
 }
 function onDesignSaved(result) {
   treeRef.value?.refresh?.()
-  void onPatchesChanged({ paths: [result.path, result.entry_path].filter(Boolean) })
-  notice.value = '前端样式已保存到项目'
+  void onPatchesChanged({ paths: result.changed_paths || [result.path, result.entry_path].filter(Boolean) })
+  notice.value = result.view_id ? '界面布局已保存到项目' : '前端样式已保存到项目'
 }
 
-function returnLead() { conversations.returnLead(); pendingWorkItemSession.value = null; askPrompt.value = '' }
+function onStructureCreated(result) {
+  if (!result?.path || result.projectId !== project.value?.id || result.tree !== 'main') return
+  void treeRef.value?.revealCreated?.(result.path, result.kind)
+  if (result.kind === 'file') void onPatchesChanged(result, { mapAlreadyUpdated: true })
+  notice.value = `已在项目中创建${result.kind === 'dir' ? '目录' : '文件'} ${result.path}`
+}
+
 function selectConversation(id) {
   if (!conversations.select(id)) return
-  pendingWorkItemSession.value = null; askPrompt.value = ''
+  askPrompt.value = ''
 }
 async function createConversation() {
   if (activeTree.value !== 'main') return
   const result = await conversations.create()
   if (!result || conversations.activeRootId.value !== result.id) return
-  pendingWorkItemSession.value = null; askPrompt.value = ''
+  askPrompt.value = ''
 }
 async function deleteConversation(id) {
   const item = conversations.conversations.value.find(item => item.id === id)
@@ -1021,33 +1078,9 @@ async function deleteConversation(id) {
     },
   })
 }
-async function openWorkItemAgent({ sessionId, tree = 'main' }) {
-  if (!project.value || !sessionId) return
-  const pid = project.value.id, version = projectVersion
-  pendingWorkItemSession.value = { pid, version, sessionId, tree }
-  // Session selection follows its workspace; an isolated worker's approval
-  // must never be shown against the main-tree Lead.
-  taskRequest += 1
-  activeTree.value = tree
-  activeTaskId.value = tree.startsWith('task:') ? tree.slice(5) : ''
-  taskDiff.value = null
-  askPrompt.value = ''
-  rightVisible.value = true; rightTab.value = 'ai'; mobilePanel.value = 'assistant'
-  await nextTick()
-  await agentTeam.refresh()
-  if (!isCurrentProject(pid, version) || activeTree.value !== tree) return
-  pendingWorkItemSession.value = null
-  mapRef.value?.loadMap?.({ keepExpand: true })
-}
-watch(agentTeam.team, () => {
-  const target = pendingWorkItemSession.value
-  if (!target || !isCurrentProject(target.pid, target.version) || activeTree.value !== target.tree) return
-  pendingWorkItemSession.value = null
-})
 function onTeamRefresh(change) {
   if (change) agentTeam.notify(change)
   else void agentTeam.refresh()
-  taskPanel.value?.notify?.(change || {})
 }
 
 /** 导图里选中的符号：用于把"当前坐标"随消息发给 AI */
@@ -1251,16 +1284,54 @@ async function pickProjectLocation(start = '') {
   return true
 }
 
+const gitWorktreeActions = new Set(['checkout', 'merge', 'abort-merge', 'pull', 'stash'])
+
+async function beforeGitWorktreeChange({ projectId } = {}) {
+  if (disposed || !project.value?.available || (projectId && projectId !== project.value.id)) throw new Error('当前项目已变化，请重新打开源代码管理。')
+  captureEditor()
+  if (saving.value || languageEditBusy.value) throw new Error('编辑器正在保存或应用修改，请等待完成后再操作。')
+  const unsaved = dirtyPaths.value.length
+  if (unsaved) throw new Error(`编辑器有 ${unsaved} 个未保存的文件。请先保存草稿，再执行 Git 操作。`)
+  return true
+}
+
+function onGitChanged(result) {
+  const currentProject = project.value
+  if (!currentProject || (result?.projectId && result.projectId !== currentProject.id)) return
+  if (typeof result?.branch === 'string' && result.branch) {
+    currentProject.branch = result.branch
+    if (currentProject.git) currentProject.git.branch = result.branch
+  }
+  if (!(result?.worktree_changed ?? gitWorktreeActions.has(result?.action))) {
+    // Commits can queue indexing without replacing editor files. Track that
+    // generation too, so its completion/error reaches the normal index UI.
+    if (result?.index_refresh) indexProgress.accept(currentProject.id, result)
+    return
+  }
+  // In-flight reads may have captured the previous branch's contents.
+  worktreeReadVersion += 1
+  fileRequest += 1
+  fileBusy.value = false
+  pendingFileReads.clear()
+  selectedSymbol.value = null
+  const paths = documents.value.map(doc => doc.path)
+  return onPatchesChanged({ ...result, paths, worktree_changed: true })
+}
+
 /** 回滚之后：地图已由服务端重建，这里刷新台账并提示 */
-async function onPatchesChanged(result) {
+async function onPatchesChanged(result, { mapAlreadyUpdated = false } = {}) {
   if (result?.projectId && result.projectId !== project.value?.id) return
   if (!project.value) return
-  const pid = project.value.id, version = projectVersion
+  const pid = project.value.id, version = projectVersion, readVersion = worktreeReadVersion
+  const current = () => isCurrentProject(pid, version) && readVersion === worktreeReadVersion
   patchRefresh.value += 1
   if (result?.index_refresh) indexProgress.accept(pid, result)
-  mapRef.value?.loadMap?.({ keepExpand: true })
-  if (result?.batch) treeRef.value?.refresh?.()
   const paths = [...new Set(result?.paths || [result?.path].filter(Boolean))]
+  if (!mapAlreadyUpdated) {
+    mapRef.value?.loadMap?.({ keepExpand: true })
+    mapRef.value?.notifyPathsChanged?.(paths)
+  }
+  if (result?.batch || result?.worktree_changed) treeRef.value?.refresh?.()
   await Promise.all(paths.map(async path => {
     const compare = value => workspaceCaseInsensitive.value ? value.toLowerCase() : value
     const changedDoc = documents.value.find(doc => compare(doc.path) === compare(path))
@@ -1269,65 +1340,33 @@ async function onPatchesChanged(result) {
     const baselineFile = changedDoc.file
     try {
       const fresh = await api.code.file(pid, path)
-      if (!isCurrentProject(pid, version) || !documents.value.includes(changedDoc) || changedDoc.file !== baselineFile) return
-      captureEditor()
+      if (!current() || !documents.value.includes(changedDoc) || changedDoc.file !== baselineFile) return
+      captureEditor(key)
       const doc = workbench.updateExternal(key, fresh)
       if (file.value?.key === key) syncActiveDocument()
       if (doc?.dirty) { notice.value = '磁盘更新已检测到，未保存的草稿仍保留'; return }
       editorRef.value?.notifySaved?.({ key, path, uri: fresh.uri, text: fresh.text })
     } catch (cause) {
-      if (isCurrentProject(pid, version) && isMissingProjectFile(cause) && documents.value.includes(changedDoc) && changedDoc.file === baselineFile) {
-        captureEditor()
-        if (!changedDoc.dirty && result?.batch) {
+      const missing = isMissingProjectFile(cause)
+      if (current() && (missing || result?.worktree_changed) && documents.value.includes(changedDoc) && changedDoc.file === baselineFile) {
+        captureEditor(key)
+        if (missing && !changedDoc.dirty && result?.batch) {
           workbench.close(key); releaseClosedDocument(changedDoc); syncActiveDocument()
           return
         }
-        workbench.markReadError(key, cause.message || '文件已不存在，草稿仍保留。', { missing: true })
+        workbench.markReadError(key, cause.message || (missing ? '文件已不存在，草稿仍保留。' : '文件刷新失败，请重试。'), { missing })
         if (file.value?.key === key) syncActiveDocument()
       }
     }
   }))
-  if (isCurrentProject(pid, version) && result?.batch) editorRef.value?.notifyResourceChanges?.(result.batch, result.batch.state === 'reverted', project.value.root_path)
-}
-
-/** 任务面板切换了"看哪棵树"：地图跟着切，并把符号级差异作为叠加层传下去。 */
-async function onTaskTree(payload) {
-  if (!project.value) return
-  const pid = project.value.id
-  const version = projectVersion
-  const request = ++taskRequest
-  activeTree.value = payload?.tree || 'main'
-  activeTaskId.value = payload?.taskId || ''
-  taskDiff.value = null
-  if (activeTaskId.value) {
-    try {
-      const review = await api.code.taskReview(pid, activeTaskId.value)
-      if (!isCurrentProject(pid, version) || request !== taskRequest) return
-      taskDiff.value = review.symbols || null
-    } catch {
-      if (!isCurrentProject(pid, version) || request !== taskRequest) return
-      taskDiff.value = null
-    }
-  }
-  mapRef.value?.loadMap?.()
-  centerView.value = 'map'
-}
-
-/** 任务发生状态变化（执行/合并/放弃）：刷新地图与台账。 */
-function onTaskChanged(payload) {
-  patchRefresh.value += 1
-  mapRef.value?.loadMap?.({ keepExpand: true })
-  scmPanel.value?.load?.()
-  if (payload?.status === 'merged' || payload?.status === 'discarded') {
-    taskRequest += 1
-    activeTree.value = 'main'
-    activeTaskId.value = ''
-    taskDiff.value = null
-  }
+  if (current() && result?.batch) editorRef.value?.notifyResourceChanges?.(result.batch, result.batch.state === 'reverted', project.value.root_path)
 }
 
 onMounted(() => {
   loadProjects()
+  window.addEventListener(MODEL_CHANGE_EVENT, refreshInlineModelRevision)
+  window.addEventListener('storage', refreshInlineModelRevision)
+  window.addEventListener('resize', updateViewport)
   window.addEventListener('keydown', onWorkbenchKey)
   window.addEventListener('beforeunload', beforeLeave)
 })
@@ -1335,6 +1374,8 @@ watch(() => props.user?.id, () => { projectAccess.close(); loadProjects() })
 watch(() => props.visible, active => {
   if (active === false) { stopDiagnosticsPolling(); functionDescriptions.reset(); return }
   if (!project.value?.available) return
+  // Settings can update this retained view's session while it is hidden.
+  void openSession(project.value)
   startDiagnosticsPolling()
   void restoreDocuments(project.value.id, projectVersion)
   scheduleProjectIntel(project.value.id, projectVersion)
@@ -1362,6 +1403,9 @@ onBeforeUnmount(() => {
   captureEditor()
   workbench.dispose()
   window.removeEventListener('keydown', onWorkbenchKey)
+  window.removeEventListener(MODEL_CHANGE_EVENT, refreshInlineModelRevision)
+  window.removeEventListener('storage', refreshInlineModelRevision)
+  window.removeEventListener('resize', updateViewport)
   window.removeEventListener('beforeunload', beforeLeave)
   disposeDesktopGuard()
   disposed = true
@@ -1379,7 +1423,7 @@ onBeforeUnmount(() => {
       <IdeMenuBar :menus="ideMenus" @command="onIdeCommand" />
       <span class="ide-title-spacer" />
       <button class="quick-trigger" :disabled="!project" title="搜索文件或代码 · Ctrl+P / Ctrl+Shift+F" aria-label="搜索文件或代码" @click="openWorkspaceSearch('files')"><span><UiIcon name="search" :size="14" />搜索文件或代码</span><kbd>Ctrl+P</kbd></button>
-      <span class="ide-project-caption" :title="project?.root_path || ''">{{ project?.name || 'Code-agent 工作区' }}</span>
+      <span class="ide-project-caption" :title="project?.root_path || ''">{{ project?.name || '工作区' }}</span>
     </header>
     <div class="workbench-bar">
       <div class="editor-navigation" role="group" aria-label="代码导航">
@@ -1394,12 +1438,12 @@ onBeforeUnmount(() => {
       <span class="spacer" />
       <button v-if="focusMode" class="workbench-action focus-exit" @click="onIdeCommand('focus')">退出专注模式</button>
       <div class="ide-run-controls" role="toolbar" aria-label="运行工具">
-        <button class="workbench-action run-config-trigger" :disabled="!project" title="打开运行配置" @click="showBottom('run')">{{ file?.path?.split('/').pop() || '运行配置' }}<UiIcon name="chevron-down" :size="12" /></button>
+        <button class="workbench-action run-config-trigger" :disabled="!project" title="打开运行配置" @click="showBottom('run')"><span>{{ file?.path?.split('/').pop() || '运行配置' }}</span><UiIcon name="chevron-down" :size="12" /></button>
         <button class="workbench-action run-trigger" :disabled="!file || executionBusy || saving || !project?.available" title="保存后运行 · Ctrl+F5" aria-label="运行当前文件" @click="runCurrent"><UiIcon name="play" :size="15" /></button>
         <button class="workbench-action" :disabled="!debugSupported || executionBusy || saving" title="保存后调试 Python / Java · F5" aria-label="调试当前文件" @click="runDebug()"><UiIcon name="bug" :size="15" /></button>
         <button class="workbench-action" :class="{active: bottomShown && bottomTab === 'integration'}" :disabled="!project?.available" aria-label="前后端联调" title="前后端联调：启动、预览、接口和日志" @click="showBottom('integration')"><UiIcon name="server" :size="15" /><span>联调</span></button>
       </div>
-      <button class="workbench-action assistant-trigger" :class="{ active: rightShown }" :aria-pressed="rightShown" aria-label="AI 面板" @click="toggleAssistantPanel"><UiIcon name="sparkles" :size="14" /><span>AI 面板</span></button>
+      <button class="workbench-action assistant-trigger" :class="{ active: rightToolActive && rightTab === 'ai' }" :aria-pressed="rightToolActive && rightTab === 'ai'" aria-label="AI 面板" @click="toggleAssistantPanel"><UiIcon name="sparkles" :size="14" /><span>AI 面板</span></button>
       <button class="workbench-action editing-trigger" :class="{ active: manualReadonly }" :aria-pressed="manualReadonly" :aria-label="manualReadonly ? '编辑只读' : '允许编辑'" :disabled="!project" :title="manualReadonly ? '允许人工编辑和设计保存，AI权限独立控制' : '将人工编辑和设计保存设为只读，AI权限独立控制'" @click="manualReadonly = !manualReadonly"><UiIcon :name="manualReadonly ? 'shield' : 'edit'" :size="14" /><span>{{ manualReadonly ? '编辑只读' : '允许编辑' }}</span></button>
       <div ref="editorToolsTarget" class="editor-code-tools" hidden />
     </div>
@@ -1417,11 +1461,11 @@ onBeforeUnmount(() => {
     </div>
     <div class="ide-shell">
       <nav class="activity-bar" aria-label="工具窗口">
-        <button :class="{active:leftShown}" :aria-pressed="leftShown" aria-label="项目文件" title="项目文件 · Ctrl+B" @click="toggleFileSidebar"><UiIcon name="folder" :size="20" /></button>
+        <button :class="{active:leftToolActive}" :aria-pressed="leftToolActive" aria-label="项目文件" title="项目文件 · Ctrl+B" @click="toggleFileSidebar"><UiIcon name="folder" :size="20" /></button>
         <button :disabled="!project" aria-label="搜索文件或代码" title="搜索项目代码 · Ctrl+Shift+F" @click="openWorkspaceSearch('content')"><UiIcon name="search" :size="20" /></button>
-        <button :class="{active:rightShown && rightTab === 'git'}" :aria-pressed="rightShown && rightTab === 'git'" :disabled="!project" aria-label="源代码管理" title="源代码管理" @click="showRightTool('git')"><UiIcon name="git-branch" :size="20" /></button>
+        <button :class="{active:rightToolActive && rightTab === 'git'}" :aria-pressed="rightToolActive && rightTab === 'git'" :disabled="!project" aria-label="源代码管理" title="源代码管理" @click="showRightTool('git')"><UiIcon name="git-branch" :size="20" /></button>
         <button :class="{active:bottomShown && ['run','debug'].includes(bottomTab)}" :disabled="!project" aria-label="运行与调试" title="运行与调试" @click="showBottom('debug')"><UiIcon name="bug" :size="20" /></button>
-        <button :class="{active:rightShown && rightTab === 'ai'}" :aria-pressed="rightShown && rightTab === 'ai'" aria-label="AI 助手" title="AI 助手" @click="showRightTool('ai')"><UiIcon name="sparkles" :size="20" /></button>
+        <button :class="{active:rightToolActive && rightTab === 'ai'}" :aria-pressed="rightToolActive && rightTab === 'ai'" aria-label="AI 助手" title="AI 助手" @click="showRightTool('ai')"><UiIcon name="sparkles" :size="20" /></button>
         <span class="spacer" />
         <button aria-label="打开命令面板" title="命令面板 · Ctrl+Shift+P" @click="commandPaletteOpen = true"><UiIcon name="terminal" :size="19" /></button>
         <button class="settings-trigger" title="设置 · Ctrl+," aria-label="打开设置" @click="emit('open-settings')"><UiIcon name="settings" :size="20" /></button>
@@ -1467,8 +1511,11 @@ onBeforeUnmount(() => {
           :project-id="project.id"
           :tree="activeTree"
           :diagnostics="diagnostics"
-          :overlay="taskDiff"
-          @open-file="openFile"
+          :manual-writable="project.available && !manualReadonly && !languageEditBusy"
+          :session-id="aiSessionId"
+          :visible="props.visible !== false && centerView === 'map'"
+          @open-file="openMapFile"
+          @structure-created="onStructureCreated"
           @select="onSelectNode"
           @ask="onAsk"
           @open-settings="emit('open-settings', $event)"
@@ -1479,6 +1526,7 @@ onBeforeUnmount(() => {
           :key="project.id"
           v-show="centerView === 'design'"
           :project-id="project.id"
+          :active-file-path="file?.path || ''"
           :readonly="manualReadonly || languageEditBusy || !project.available"
           :dirty-paths="dirtyPaths"
           :case-insensitive="workspaceCaseInsensitive"
@@ -1497,20 +1545,25 @@ onBeforeUnmount(() => {
           :toolbar-target="editorToolsTarget"
           :compact-toolbar="true"
           :file="file"
-          :highlight="fileLine ? { start: fileLine, end: fileLine, column: fileColumn, token: fileJump } : null"
+          :highlight="fileLine ? { start: fileLine, end: fileLine, column: fileColumn, token: fileJump, explicit: explicitLineJump } : null"
           :readonly="manualReadonly || languageEditBusy || !project.available || file?.missing || file?.needsReload"
           :document-key="file?.key || ''"
           :restore-view-state="workbench.activeDocument.value?.viewState || null"
           :saving="saving"
+          :ai-completion-enabled="preferences.editorAiCompletion && props.visible !== false && centerView === 'file'"
+          :request-ai-completion="requestInlineCompletion"
+          :ai-completion-context="inlineCompletionContext"
           :project-id="project.id"
           :session-id="session?.id || ''"
           :lsp-server="lspForFile"
           :documents="documents"
           :language-servers="lspServers"
+          :language-session-limit="lspSessionLimit"
           :breakpoints="breakpoints"
           :debug-location="debugLocation"
           tree="main"
           @save="saveFile"
+          @toggle-ai-completion="toggleInlineCompletion"
           @change="onEditorChange"
           @view-state="onEditorViewState"
           @selection="onEditorSelection"
@@ -1541,12 +1594,11 @@ onBeforeUnmount(() => {
       <!-- 右：AI / 改动台账（AI 面板必须常驻，否则切标签会断掉 WS 事件流） -->
       <aside v-show="rightShown" class="right">
         <div class="drag drag-right" @mousedown="startDrag('right', $event)" />
-        <div class="right-tabs" aria-label="协作工具">
-          <button :class="{ active: rightTab === 'ai' }" @click="rightTab = 'ai'"><UiIcon name="sparkles" :size="13" />AI</button>
-          <button :class="{ active: rightTab === 'changes' }" @click="rightTab = 'changes'">修改</button>
-          <button :class="{ active: rightTab === 'patches' }" @click="rightTab = 'patches'">台账</button>
-          <button :class="{ active: rightTab === 'tasks' }" @click="rightTab = 'tasks'">任务</button>
-          <button :class="{ active: rightTab === 'git' }" @click="rightTab = 'git'">Git</button>
+        <div class="right-tabs" role="group" aria-label="协作工具">
+          <button :class="{ active: rightTab === 'ai' }" :aria-pressed="rightTab === 'ai'" @click="rightTab = 'ai'"><UiIcon name="sparkles" :size="13" />AI</button>
+          <button :class="{ active: rightTab === 'changes' }" :aria-pressed="rightTab === 'changes'" @click="rightTab = 'changes'">修改</button>
+          <button :class="{ active: rightTab === 'patches' }" :aria-pressed="rightTab === 'patches'" @click="rightTab = 'patches'">台账</button>
+          <button :class="{ active: rightTab === 'git' }" :aria-pressed="rightTab === 'git'" @click="rightTab = 'git'">Git</button>
           <span class="spacer" />
           <button
             class="perm"
@@ -1610,29 +1662,17 @@ onBeforeUnmount(() => {
           @changed="onPatchesChanged"
           @error="(m) => (banner = m)"
         />
-        <WorkItemsPanel
-          v-if="project && rightActivated.has('tasks')"
-          :key="project.id"
-          v-show="rightTab === 'tasks'"
-          ref="taskPanel"
-          :project-id="project.id"
-          :writable="writable"
-          :visible="props.visible !== false && rightShown && rightTab === 'tasks'"
-          :active-tree="activeTree"
-          :refresh-key="patchRefresh"
-          @open-agent="openWorkItemAgent"
-          @open-tree="onTaskTree"
-          @changed="onTaskChanged"
-          @error="(m) => (banner = m)"
-        />
         <SourceControl
           v-if="project && rightActivated.has('git')"
           :key="project.id"
           v-show="rightTab === 'git'"
           ref="scmPanel"
           :project-id="project.id"
-          @changed="() => mapRef?.loadMap?.({ keepExpand: true })"
-          @error="(m) => (banner = m)"
+          :visible="props.visible !== false && rightToolActive && rightTab === 'git'"
+          :before-worktree-change="beforeGitWorktreeChange"
+          @open-file="path => openFile({ path }, { reload: true })"
+          @changed="onGitChanged"
+          @open-terminal="showBottom('terminal')"
         />
       </aside>
     </div>
@@ -1640,13 +1680,13 @@ onBeforeUnmount(() => {
 
     <div class="status">
       <button v-if="desktopAvailable" type="button" class="desktop-status-trigger" aria-label="应用状态" :title="desktopHealthLabel" @click="emit('open-desktop')"><UiIcon name="server" :size="12" /><span>{{ desktopHealthLabel }}</span></button>
-      <span v-if="project" class="mono ellipsis">{{ project.root_path }}</span>
+      <span v-if="project" class="mono ellipsis status-detail" :title="project.root_path">{{ project.root_path }}</span>
       <span v-else class="muted status-ready"><i />代码工作区已就绪</span>
       <span class="spacer" />
-      <span v-if="project?.available" class="function-description-status" :class="functionDescriptionStatus.tone" :title="functionDescriptionStatus.title" role="status">{{ functionDescriptionStatus.label }}</span>
+      <span v-if="project?.available" class="function-description-status status-detail" :class="functionDescriptionStatus.tone" :title="functionDescriptionStatus.title" role="status">{{ functionDescriptionStatus.label }}</span>
       <span v-if="file" class="mono">{{ file.lang || 'text' }} · Ln {{ editorSelection?.start_line || 1 }}, Col {{ editorSelection?.start_column || 1 }}</span>
       <span v-if="sessionBusy" class="muted">准备会话…</span>
-      <span v-else-if="session" class="muted">
+      <span v-else-if="session" class="muted status-detail">
         {{ conversations.isChat.value ? '项目对话' : '执行智能体' }} <b>{{ executionWritable ? '可写' : '只读' }}</b> · 编辑器 {{ manualReadonly ? '只读' : '可写' }}
       </span>
       <button
@@ -1659,10 +1699,17 @@ onBeforeUnmount(() => {
         <span class="warn">{{ diagCounts.warning }} 警告</span>
       </button>
       <span v-else-if="diagnostics && !diagCounts.error && !diagCounts.warning" class="muted">无诊断问题</span>
-      <span v-if="meta && !meta.git_available" class="muted">未检测到 git</span>
+      <span v-if="meta && !meta.git_available" class="muted status-detail">未检测到 git</span>
     </div>
     <IdeCommandPalette :open="commandPaletteOpen" :menus="ideMenus" @close="commandPaletteOpen = false" @command="onIdeCommand" />
     <QuickOpen :project-id="project?.id || ''" :open="quickOpen" :initial-mode="quickMode" @mode-change="quickMode = $event" @close="quickOpen = false" @open-file="openFile" />
+    <div v-if="mapCodePreview" class="workbench-modal map-code-modal" @keydown.esc.stop="closeMapCodePreview">
+      <section role="dialog" aria-modal="true" aria-label="工作树代码预览">
+        <header><div><strong>{{ mapCodePreview.path }}</strong><span class="muted">隔离工作树 · 只读预览</span></div><button aria-label="关闭代码预览" @click="closeMapCodePreview">×</button></header>
+        <EditorPane :file="mapCodePreview.file" :project-id="mapCodePreview.projectId" :tree="mapCodePreview.tree" :document-key="mapCodePreview.key" :readonly="true"
+          :highlight="{ start: mapCodePreview.line || 1, end: mapCodePreview.end_line || mapCodePreview.line || 1, token: mapPreviewRequest }" :compact-toolbar="true" />
+      </section>
+    </div>
     <div v-if="languageEditBusy" class="language-edit-loading" role="status">正在准备代码修改预览…</div>
     <button v-if="languageEditUndo && !languageEditPreview" class="language-undo" :disabled="manualReadonly || languageEditBusy" @click="undoLanguageEdit" title="整批撤销最近一次语言服务修改">撤销代码修改</button>
     <div v-if="languageEditPreview" class="workbench-modal language-edit-modal" @keydown.esc="!languageEditBusy && (languageEditPreview = null)">
@@ -1690,38 +1737,52 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.code { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; height: 100%; background: var(--panel); }
-.workbench-bar { display: flex; align-items: center; gap: 10px; height: 44px; min-width: 0; flex: none; padding: 0 12px; border-bottom: 1px solid var(--border); background: var(--panel-soft); }
+.code {
+  --ide-chrome: var(--panel);
+  --ide-divider: #dfe2e7;
+  --ide-selection: #e6edf7;
+  --ide-selection-text: #254778;
+  position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; height: 100%; background: var(--ide-chrome);
+}
+:root[data-theme="dark"] .code {
+  --ide-chrome: #22262d;
+  --ide-divider: #373e49;
+  --ide-selection: #334258;
+  --ide-selection-text: #d6e5ff;
+}
+.workbench-bar { display: flex; align-items: center; gap: 7px; min-height: 35px; min-width: 0; flex: none; padding: 0 9px; border-bottom: 1px solid var(--ide-divider); background: var(--ide-chrome); }
 .layout-toggle, .workbench-action { display: inline-flex; align-items: center; justify-content: center; gap: 5px; flex: none; min-height: 28px; font-size: var(--fs-xs); padding: 4px 7px; background: transparent; border-color: transparent; color: var(--text-2); white-space: nowrap; border-radius: 5px; }
 .layout-toggle { width: 28px; padding: 0; }
 .workbench-action:hover:not(:disabled), .layout-toggle:hover { background: var(--hover); }
-.workbench-action.active { color: var(--accent); background: var(--accent-soft); }
+.workbench-action.active { color: var(--ide-selection-text); background: var(--ide-selection); }
 .workbench-brand { margin-right: 5px; padding-right: 13px; border-right: 1px solid var(--border-strong); }
-.quick-trigger { display: flex; align-items: center; justify-content: space-between; flex: 0 1 340px; min-width: 120px; gap: 24px; width: min(340px, 28vw); min-height: 29px; padding: 4px 9px; background: var(--panel); border: 1px solid var(--border-strong); color: var(--muted); font-size: var(--fs-xs); border-radius: 6px; }
+.quick-trigger { display: flex; align-items: center; justify-content: space-between; flex: 0 1 320px; min-width: 120px; gap: 12px; width: min(320px, 27vw); min-height: 27px; padding: 3px 8px; background: var(--panel); border: 1px solid var(--ide-divider); color: var(--muted); font-size: var(--fs-xs); border-radius: 6px; }
+.quick-trigger:hover:not(:disabled) { border-color: var(--border-strong); color: var(--text); }
 .quick-trigger > span { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
 .quick-trigger kbd { font-size: var(--fs-2xs); color: var(--muted); background: var(--panel-soft); border: 0; padding: 0 4px; }
 .workspace-switcher { display: none; }
 .workspace-notice-bar { display: flex; align-items: center; gap: 10px; flex: none; min-width: 0; padding: 4px 12px; border-bottom: 1px solid var(--border); background: var(--panel); }
-.workspace-view-switcher { display: inline-flex; align-items: center; gap: 3px; flex: none; padding: 3px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-soft); }
-.workspace-view-switcher > button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; padding: 4px 12px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--muted); font-size: var(--fs-xs); line-height: 18px; white-space: nowrap; box-shadow: none; }
-.workspace-view-switcher > button:hover:not(:disabled):not(.active) { color: var(--text); background: transparent; }
-.workspace-view-switcher > button.active, .workspace-view-switcher > button.active:hover { color: var(--accent); background: var(--panel); border-color: var(--border-strong); font-weight: var(--fw-semibold); box-shadow: var(--shadow-sm); }
+.workspace-view-switcher { display: inline-flex; align-items: center; gap: 2px; flex: none; min-width: 0; }
+.workspace-view-switcher > button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 27px; padding: 3px 9px; border: 0; border-radius: 5px; background: transparent; color: var(--muted); font-size: var(--fs-xs); line-height: 18px; white-space: nowrap; box-shadow: none; }
+.workspace-view-switcher > button:hover:not(:disabled):not(.active) { color: var(--text); background: var(--hover); }
+.workspace-view-switcher > button.active, .workspace-view-switcher > button.active:hover { color: var(--ide-selection-text); background: var(--ide-selection); font-weight: var(--fw-semibold); }
 .workspace-notice-bar .tab-note { max-width: min(620px, 65vw); padding-left: 0; }
 .editor-workbench-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; flex: none; min-width: 0; min-height: 36px; padding: 3px 8px; border-bottom: 1px solid var(--border); background: var(--panel); }
 .editor-navigation { display: inline-flex; align-items: center; gap: 2px; margin-right: 3px; padding-right: 5px; border-right: 1px solid var(--border); }
 .editor-code-tools { display: flex; align-items: center; min-width: 0; margin-left: 3px; padding-left: 6px; border-left: 1px solid var(--border); }
 .editor-code-tools:empty { display: none; }
-.layout { position: relative; display: grid; flex: 1; min-width: 0; min-height: 0; grid-template-columns: 264px minmax(0, 1fr) 380px; }
-.left { grid-column: 1; position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--panel-soft); border-right: 1px solid var(--border); }
-.right { grid-column: 3; position: relative; min-width: 0; min-height: 0; background: var(--panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; }
-.center { grid-column: 2; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; background: var(--panel); }
-.right-tabs, .bottom-tabs { display: flex; align-items: center; flex: none; gap: 1px; height: 37px; padding: 0 9px; border-bottom: 1px solid var(--border); background: var(--panel); }
-.right-tabs > button, .bottom-tabs > button { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 100%; flex: none; padding: 0 10px; border: 0; border-radius: 0; color: var(--muted); background: transparent; font-size: var(--fs-xs); font-weight: var(--fw-medium); white-space: nowrap; }
-.right-tabs > button:hover, .bottom-tabs > button:hover { color: var(--text); background: var(--panel-soft); }
-.right-tabs > button.active, .bottom-tabs > button.active { color: var(--accent); box-shadow: inset 0 -2px var(--accent); }
-.right-tabs { padding: 0 7px; gap: 0; }
+.layout { position: relative; display: grid; flex: 1; min-width: 0; min-height: 0; padding: 4px 5px 4px 0; grid-template-columns: 264px minmax(0, 1fr) 380px; }
+.left, .right, .center { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--panel); border: 1px solid var(--ide-divider); border-radius: 8px; }
+.left { grid-column: 1; position: relative; margin-right: 4px; background: color-mix(in srgb, var(--panel) 80%, var(--ide-chrome)); }
+.right { grid-column: 3; position: relative; margin-left: 4px; }
+.center { grid-column: 2; overflow: hidden; }
+.right-tabs, .bottom-tabs { display: flex; align-items: center; flex: none; gap: 1px; height: 36px; padding: 0 8px; border-bottom: 1px solid var(--ide-divider); background: color-mix(in srgb, var(--panel) 76%, var(--ide-chrome)); }
+.right-tabs > button, .bottom-tabs > button { position: relative; display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 26px; flex: none; padding: 0 9px; border: 0; border-radius: 4px; color: var(--muted); background: transparent; font-size: var(--fs-xs); font-weight: var(--fw-medium); white-space: nowrap; }
+.right-tabs > button:hover:not(:disabled), .bottom-tabs > button:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+.right-tabs > button.active, .bottom-tabs > button.active { color: var(--ide-selection-text); background: var(--ide-selection); font-weight: var(--fw-semibold); }
+.right-tabs { padding: 0 6px; border-radius: 7px 7px 0 0; overflow-x: auto; scrollbar-width: thin; }
 .right-tabs > button { gap: 4px; padding: 0 8px; }
-.right-tabs .perm { height: 24px; padding: 0 7px; margin-left: 6px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel-soft); color: var(--muted); font-size: var(--fs-2xs); box-shadow: none; }
+.right-tabs .perm { min-height: 24px; padding: 0 6px; margin-left: 4px; border: 1px solid var(--ide-divider); border-radius: 4px; background: var(--panel); color: var(--muted); font-size: var(--fs-2xs); box-shadow: none; }
 .right-tabs .perm.writable { background: var(--ok-soft); color: var(--ok); border-color: color-mix(in srgb, var(--ok) 22%, transparent); }
 .side-empty { display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; margin: auto; max-width: 240px; padding: 32px 24px; font-size: var(--fs-xs); line-height: 1.8; }
 .side-empty > svg { color: var(--faint); }.side-empty strong { color: var(--text-2); font-weight: var(--fw-medium); }
@@ -1732,12 +1793,12 @@ onBeforeUnmount(() => {
 .file-error > span { flex: 1; min-width: 0; }.file-error > button { flex: none; white-space: nowrap; }
 .banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 14px; font-size: var(--fs-xs); background: var(--err-soft); color: var(--err); border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
 .center-hint { padding: 24px; font-size: var(--fs-sm); }
-.bottom-panel { height: 320px; max-height: 48%; min-height: 160px; flex: none; border-top: 1px solid var(--border-strong); background: var(--panel); display: flex; flex-direction: column; overflow: hidden; }
-.bottom-tabs { min-height: 35px; height: 35px; font-size: var(--fs-2xs); overflow-x: auto; background: var(--panel-soft); padding: 0 8px; }
+.bottom-panel { position: relative; height: 320px; max-height: 65%; min-height: 160px; flex: none; border-top: 1px solid var(--ide-divider); background: var(--panel); display: flex; flex-direction: column; overflow: hidden; }
+.bottom-tabs { height: 33px; font-size: var(--fs-2xs); overflow-x: auto; scrollbar-width: thin; }
 .bottom-tabs > .muted { white-space: nowrap; margin-left: 10px; }.bottom-tabs > .ghost { height: 24px; width: 24px; padding: 0; border-radius: 4px; }
 .drag { position: absolute; top: 0; bottom: 0; width: 7px; z-index: 5; cursor: col-resize; background: transparent; transition: background .15s; }
 .drag:hover { background: color-mix(in srgb, var(--accent) 18%, transparent); }.drag-left { right: -3px; }.drag-right { left: -4px; }
-.status { display: flex; align-items: center; gap: 14px; min-height: 26px; flex: none; padding: 3px 13px; border-top: 1px solid var(--border); background: var(--panel-soft); font-size: var(--fs-2xs); color: var(--muted); }
+.status { display: flex; align-items: center; gap: 14px; min-height: 24px; flex: none; padding: 2px 12px; border-top: 1px solid var(--ide-divider); background: var(--ide-chrome); font-size: var(--fs-2xs); color: var(--muted); }
 .function-description-status { flex-shrink: 0; }.function-description-status.running { color: var(--accent); }.function-description-status.error, .function-description-status.missing { color: var(--warn); }
 .status > .ellipsis { min-width: 0; max-width: 45%; }.status-ready { display: inline-flex; align-items: center; gap: 7px; }.status-ready i { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
 .spacer { flex: 1; min-width: 0; }.diag-sum { display: flex; gap: 9px; }
@@ -1763,11 +1824,12 @@ onBeforeUnmount(() => {
   .workspace-switcher button { flex: 1; min-height: 29px; padding: 4px 6px; font-size: var(--fs-xs); border-color: transparent; background: transparent; color: var(--muted); border-radius: 5px; }
   .workspace-switcher button.active { background: var(--panel); color: var(--accent); box-shadow: 0 1px 3px #20273510; border-color: var(--border); }
   .layout { grid-template-columns: minmax(0, 1fr) !important; }.layout > .left, .layout > .right, .layout > .center { display: none; min-width: 0; }
-  .mobile-projects .layout > .left, .mobile-center .layout > .center, .mobile-assistant .layout > .right { display: flex; grid-column: 1; border-right: 0; border-left: 0; }
+  .mobile-projects .layout > .left, .mobile-center .layout > .center, .mobile-assistant .layout > .right { display: flex; grid-column: 1; margin-inline: 0; }
   .drag { display: none; }.right-tabs { overflow-x: auto; flex: none; }.status { overflow-x: auto; white-space: nowrap; scrollbar-width: thin; }.status > .ellipsis { max-width: 220px; flex-shrink: 0; }.tab-note { max-width: 160px; }
 }
 @media (max-width: 900px) {
-  .workbench-bar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto; height: auto; min-height: 44px; padding: 6px 8px; gap: 6px 8px; }.workbench-brand { grid-column: 1; }.quick-trigger { grid-column: 2; min-width: 0; width: 100%; }.assistant-trigger { grid-column: 3; }.editing-trigger { grid-column: 4; }.settings-trigger { grid-column: 5; }.assistant-trigger > span, .editing-trigger > span, .settings-trigger > span, .workbench-bar > .spacer { display: none; }.workbench-bar .assistant-trigger > svg, .workbench-bar .editing-trigger > svg, .workbench-bar .settings-trigger > svg { display: block; }.workbench-bar .workspace-view-switcher { grid-row: 2; grid-column: 1 / -1; display: flex; }.workspace-view-switcher > button { flex: 1; padding: 4px 9px; }
+  .assistant-trigger > span, .editing-trigger > span, .settings-trigger > span, .workbench-bar > .spacer { display: none; }
+  .workbench-bar .workspace-view-switcher > button { flex: 1; }
 }
 @media (max-width: 600px) {
   .workbench-action { font-size: var(--fs-2xs); }.editor-workbench-tools { gap: 2px; padding: 3px 6px; }.editor-workbench-tools .workbench-action { padding: 4px 5px; }
@@ -1775,33 +1837,35 @@ onBeforeUnmount(() => {
   .workbench-modal { padding: 12px; }.workbench-modal > section { padding: 20px; }.workbench-modal.project-modal > section { padding: 0; }
   .conflict-compare { grid-template-columns: 1fr; gap: 12px; }.conflict-compare textarea { height: 120px; }.modal-actions { gap: 6px; }.bottom-tabs > .muted { display: none; }.status { gap: 12px; }
 }
-.ide-titlebar { display: flex; align-items: center; gap: 12px; height: 35px; flex: none; min-width: 0; padding: 0 12px; border-bottom: 1px solid var(--border); background: var(--panel-soft); }
-.ide-brand { padding-right: 10px; border-right: 1px solid var(--border); }.ide-brand :deep(.agent-logo__mark) { width: 22px; height: 22px; }
-.ide-title-spacer { flex: 1; min-width: 0; }.ide-titlebar .quick-trigger { flex: 0 1 350px; width: min(350px, 28vw); min-height: 25px; padding: 2px 8px; border-radius: 4px; }
+.ide-titlebar { display: flex; align-items: center; gap: 10px; min-height: 35px; flex: none; min-width: 0; padding: 0 10px; border-bottom: 1px solid var(--ide-divider); background: var(--ide-chrome); }
+.ide-brand { padding-right: 9px; border-right: 1px solid var(--ide-divider); }.ide-brand :deep(.agent-logo__mark) { width: 21px; height: 21px; }
+.ide-title-spacer { flex: 1; min-width: 0; }.ide-titlebar .quick-trigger { min-height: 25px; }
 .ide-project-caption { max-width: 150px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-2xs); color: var(--muted); }
-.workbench-bar { height: 37px; min-height: 37px; gap: 8px; background: var(--panel); padding: 0 9px; }
-.workspace-view-switcher { height: 100%; padding: 0; gap: 1px; background: transparent; border: 0; border-radius: 0; }
-.workspace-view-switcher > button { height: 100%; padding: 4px 12px; border: 0; border-radius: 0; box-shadow: none; }
-.workspace-view-switcher > button.active, .workspace-view-switcher > button.active:hover { background: var(--accent-soft); border: 0; box-shadow: inset 0 -2px var(--accent); }
-.ide-run-controls { display: flex; flex: none; align-items: center; gap: 2px; padding-right: 7px; margin-right: 2px; border-right: 1px solid var(--border); }
-.run-config-trigger { max-width: 175px; overflow: hidden; text-overflow: ellipsis; }.run-trigger { color: var(--ok); }
+.ide-run-controls { display: flex; flex: none; align-items: center; gap: 2px; padding-right: 6px; margin-right: 1px; border-right: 1px solid var(--ide-divider); }
+.run-config-trigger { max-width: 175px; }.run-config-trigger > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }.run-config-trigger > svg { flex: none; }.run-trigger { color: var(--ok); }
 .focus-exit { color: var(--accent); background: var(--accent-soft); }
 .ide-shell { display: flex; flex: 1; min-height: 0; min-width: 0; overflow: hidden; }
-.activity-bar { display: flex; flex-direction: column; flex: 0 0 44px; min-width: 0; padding: 3px 0; border-right: 1px solid var(--border); background: var(--panel-soft); }
-.activity-bar > button { display: flex; align-items: center; justify-content: center; flex: none; min-height: 42px; width: 43px; border: 0; border-radius: 0; padding: 0; box-shadow: none; color: var(--muted); background: transparent; }
-.activity-bar > button:hover:not(:disabled) { color: var(--text); background: var(--hover); }.activity-bar > button.active { color: var(--accent); background: var(--accent-soft); box-shadow: inset 2px 0 var(--accent); }
+.activity-bar { display: flex; flex-direction: column; flex: 0 0 43px; align-items: center; gap: 3px; min-width: 0; padding: 4px 0; background: var(--ide-chrome); }
+.activity-bar > button { display: flex; align-items: center; justify-content: center; flex: none; min-height: 35px; width: 35px; border: 0; border-radius: 6px; padding: 0; box-shadow: none; color: var(--muted); background: transparent; }
+.activity-bar > button:hover:not(:disabled) { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }.activity-bar > button.active { color: var(--ide-selection-text); background: var(--ide-selection); }
 .activity-bar > button:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
 .ide-shell > .layout { flex: 1; min-width: 0; }
-.tool-window-strip { display: flex; align-items: center; flex: none; min-width: 0; min-height: 29px; gap: 2px; padding: 0 7px; border-top: 1px solid var(--border); background: var(--panel-soft); overflow-x: auto; scrollbar-width: thin; }
+.tool-window-strip { display: flex; align-items: center; flex: none; min-width: 0; min-height: 29px; gap: 2px; padding: 0 6px; border-top: 1px solid var(--ide-divider); background: color-mix(in srgb, var(--panel) 76%, var(--ide-chrome)); overflow-x: auto; scrollbar-width: thin; }
 .tool-window-strip > button { display: inline-flex; align-items: center; gap: 5px; flex: none; padding: 3px 8px; min-height: 27px; color: var(--muted); background: transparent; border: 0; border-radius: 3px; font-size: var(--fs-2xs); }
 .tool-window-strip > button:hover:not(:disabled) { color: var(--text); background: var(--hover); }.tool-count { padding: 0 4px; min-width: 15px; border-radius: 3px; background: var(--hover); color: var(--text-2); }
-.bottom-panel { position: relative; max-height: 65%; min-height: 160px; }.bottom-resizer { position: absolute; height: 7px; top: -3px; left: 0; right: 0; z-index: 5; cursor: ns-resize; touch-action: none; }
+.bottom-resizer { position: absolute; height: 7px; top: -3px; left: 0; right: 0; z-index: 5; cursor: ns-resize; touch-action: none; }
 .bottom-resizer:hover, .bottom-resizer:focus-visible { background: color-mix(in srgb, var(--accent) 35%, transparent); outline: none; }
-.status { min-height: 24px; padding-top: 2px; padding-bottom: 2px; }
-@media (max-width: 1100px) { .ide-titlebar { gap: 8px; padding: 0 8px; }.ide-project-caption { display: none; }.ide-titlebar .quick-trigger { flex: 0 1 260px; min-width: 100px; }.ide-shell .layout { grid-template-columns: minmax(0, 1fr) !important; }.workspace-switcher { padding: 3px 8px; }.workspace-switcher button { min-height: 26px; }.activity-bar { flex-basis: 40px; }.activity-bar > button { width: 39px; min-height: 40px; } }
+@media (max-width: 1100px) { .ide-titlebar { gap: 8px; padding: 0 8px; }.ide-project-caption { display: none; }.ide-titlebar .quick-trigger { flex: 0 1 260px; min-width: 100px; }.workspace-switcher { padding: 3px 8px; }.workspace-switcher button { min-height: 26px; }.activity-bar { flex-basis: 40px; }.activity-bar > button { width: 34px; min-height: 36px; } }
 @media (max-width: 900px) { .workbench-bar { display: flex; flex-wrap: wrap; min-height: 37px; height: auto; gap: 3px 5px; padding: 0 6px; }.workbench-bar .workspace-view-switcher { flex: 1; min-height: 35px; }.workspace-view-switcher > button { padding: 4px 8px; }.workbench-bar .editor-navigation { display: none; }.ide-titlebar .quick-trigger { min-width: 28px; width: 28px; flex: 0 0 28px; border: 0; background: transparent; padding: 4px; }.ide-titlebar .quick-trigger > span { font-size: 0; gap: 0; }.ide-titlebar .quick-trigger kbd, .ide-title-spacer { display: none; }.ide-titlebar :deep(.ide-menubar) { flex: 1; }.run-config-trigger { max-width: 120px; } }
-@media (max-width: 600px) { .ide-titlebar { gap: 5px; padding: 0 5px; }.ide-brand { padding-right: 5px; }.workbench-bar .workspace-view-switcher { flex: 1 0 100%; }.workbench-bar > .spacer { display: flex; }.ide-run-controls { margin-left: auto; border-right: 0; padding-right: 0; }.workbench-bar .assistant-trigger, .workbench-bar .editing-trigger { width: 28px; min-height: 29px; padding: 3px; }.workbench-bar .workspace-view-switcher > button { min-width: 0; }.workspace-switcher { display: none; }.ide-shell .activity-bar { flex-basis: 36px; }.ide-shell .activity-bar > button { width: 35px; min-height: 39px; }.tool-window-strip { padding: 0 3px; }.tool-window-strip > button { padding: 3px 6px; }.bottom-panel { max-height: 62%; }.focus-exit { font-size: var(--fs-2xs); }.status { gap: 9px; padding-left: 8px; } }
+@media (max-width: 600px) { .ide-titlebar { gap: 5px; padding: 0 5px; }.ide-brand { padding-right: 5px; }.workbench-bar .workspace-view-switcher { flex: 1 0 100%; }.workbench-bar > .spacer { display: flex; }.ide-run-controls { margin-left: auto; border-right: 0; padding-right: 0; }.workbench-bar .assistant-trigger, .workbench-bar .editing-trigger { width: 28px; min-height: 29px; padding: 3px; }.workbench-bar .workspace-view-switcher > button { min-width: 0; }.workspace-switcher { display: none; }.ide-shell .activity-bar { flex-basis: 36px; }.ide-shell .activity-bar > button { width: 32px; min-height: 38px; }.tool-window-strip { padding: 0 3px; }.tool-window-strip > button { padding: 3px 6px; }.bottom-panel { max-height: 62%; }.focus-exit { font-size: var(--fs-2xs); }.status { gap: 9px; padding-left: 8px; } }
 @media (prefers-reduced-motion: reduce) { .drag { transition: none; } }
+@media (max-width: 600px) { .status-detail, .desktop-status-trigger > span { display: none; } }
+.map-code-modal > section { display: flex; flex-direction: column; width: min(1000px, calc(100vw - 32px)); height: min(780px, calc(100dvh - 48px)); max-width: none; padding: 0; overflow: hidden; }
+.map-code-modal header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+.map-code-modal header > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.map-code-modal :deep(.pane) { flex: 1; min-height: 0; }
 .ide-titlebar.integrated-titlebar { padding-right: 146px; -webkit-app-region: drag; app-region: drag; user-select: none; }
 .ide-titlebar.integrated-titlebar :deep(button), .ide-titlebar.integrated-titlebar :deep(input), .ide-titlebar.integrated-titlebar :deep(a), .ide-titlebar.integrated-titlebar :deep(select), .ide-titlebar.integrated-titlebar :deep([role="menubar"]) { -webkit-app-region: no-drag; app-region: no-drag; }
 </style>
+
+<style src="../workbenchMotion.css"></style>

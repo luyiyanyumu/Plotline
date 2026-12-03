@@ -1,6 +1,6 @@
 {
   "name": "@luyiyanyumu/code-agent",
-  "version": "0.10.2",
+  "version": "0.10.8",
   "description": "本地 AI 编码工作台：代码编辑、智能体协作、项目地图与前端设计",
   "type": "module",
   "bin": {
@@ -22,6 +22,7 @@
     "scripts/backend_idle_check.py",
     "scripts/launcher_process.py",
     "code_agent/**/*.py",
+    "code_agent/codeintel/data/odoo19-fields.json.gz",
     "code_agent/harness/node/*.mjs",
     "code_agent/harness/node/*.json",
     "code_agent/harness/node/*.md",
@@ -42,6 +43,7 @@
     "launcher": "node bin/code-agent-launcher.mjs",
     "build:launcher": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-launcher-exe.ps1",
     "build:installer": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-release.ps1",
+    "build:installer:rust": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/build-rust-installer.ps1",
     "test": "node --test npm/tests/*.test.mjs",
     "build": "node npm/build.mjs",
     "prepack": "node npm/build.mjs",
@@ -51,11 +53,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/luyiyanyumu/Code-agent.git"
+    "url": "git+https://github.com/luyiyanyumu/Plotline.git"
   },
-  "homepage": "https://github.com/luyiyanyumu/Code-agent#readme",
+  "homepage": "https://github.com/luyiyanyumu/Plotline#readme",
   "bugs": {
-    "url": "https://github.com/luyiyanyumu/Code-agent/issues"
+    "url": "https://github.com/luyiyanyumu/Plotline/issues"
   },
   "publishConfig": {
     "access": "public",

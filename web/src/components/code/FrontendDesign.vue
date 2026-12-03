@@ -8,17 +8,24 @@ import DesignAcceptance from './DesignAcceptance.vue'
 import DesignAssist from './DesignAssist.vue'
 import DesignChanges from './DesignChanges.vue'
 import DesignViewport from './DesignViewport.vue'
+import DesignSourceLayout from './DesignSourceLayout.vue'
+import { useDesignSourceLayout } from '../../lib/designSourceLayout.js'
 import { formatAcceptanceReport } from '../../lib/designAcceptance.js'
 import { normalizeDesignPresets, normalizeDesignPresetName, createDesignPreset, MAX_DESIGN_PRESETS } from '../../lib/designPresets.js'
 import { buildDesignChanges } from '../../lib/designChanges.js'
 import { normalizeDesignViewport } from '../../lib/designViewport.js'
 import { downloadDesignText } from '../../lib/designDownloads.js'
+import { desktopRuntime, localBrowserAddress } from '../../lib/desktopRuntime.js'
+import { localDesignAddress, normalizeDesignDiscovery, restoreDesignAddresses, selectDesignAddress, editDesignAddress, applyDesignDiscovery, claimDesignAutoConnection, serializeDesignAddresses } from '../../lib/designAddresses.js'
 import { clampZoom, stepZoom, wheelZoom, fitCanvasZoom, zoomScrollPosition, isDesignTypingTarget } from '../../lib/designCanvas.js'
 import { STYLE_FIELDS, normalizeStyleDeclarations, serializeDesignCss, parseDesignCss, isManagedDesignCss, createDesignDocument, createStyleRequest, parseStyleResult, validateBridgeMessage } from '../../lib/frontendDesign.js'
 
-const props = defineProps({ projectId: { type: String, required: true }, readonly: { type: Boolean, default: false }, visible: { type: Boolean, default: true }, aiResult: { type: Object, default: null }, dirtyPaths: { type: Array, default: () => [] }, caseInsensitive: { type: Boolean, default: false } })
+const props = defineProps({ projectId: { type: String, required: true }, activeFilePath: { type: String, default: '' }, readonly: { type: Boolean, default: false }, visible: { type: Boolean, default: true }, aiResult: { type: Object, default: null }, dirtyPaths: { type: Array, default: () => [] }, caseInsensitive: { type: Boolean, default: false } })
 const emit = defineEmits(['ask', 'saved', 'error', 'integration'])
 const iframeEl = ref(null)
+const sourceFrame = ref(null)
+const sourceLayoutEl = ref(null)
+const sourceToolsEl = ref(null)
 const active = ref(null)
 const contexts = new Map()
 const group = ref('appearance')
@@ -27,6 +34,7 @@ const layersOpen = ref(true)
 const canvasViewport = ref(null)
 const workspaceEl = ref(null)
 const viewportSize = ref({ width: 960, height: 640 })
+const hostViewportWidth = ref(0)
 const spaceHeld = ref(false)
 const panning = ref(false)
 const panShieldEl = ref(null)
@@ -43,6 +51,8 @@ let wheelEpoch = 0
 const timers = new Set()
 const readControllers = new Set()
 const STORAGE_PREFIX = 'code-agent-frontend-design-v1:'
+const BROWSER_ENTRY = 'browser:'
+const SOURCE_ENTRY = 'source:'
 const clone = value => JSON.parse(JSON.stringify(value))
 const identifier = () => globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
 const current = state => !disposed && active.value === state && props.projectId === state.projectId
@@ -62,20 +72,18 @@ const rules = computed(() => active.value?.rules || [])
 const dirty = computed(() => !!active.value && serializeDesignCss(rules.value) !== active.value.savedCss)
 const undoAvailable = computed(() => (active.value?.historyIndex || 0) > 0)
 const redoAvailable = computed(() => !!active.value && active.value.historyIndex < active.value.history.length - 1)
-const dirtySource = computed(() => {
-  const state = active.value, normalize = path => {
+function hasEditorDraft(paths) {
+  const normalize = path => {
     const normalized = String(path || '').replaceAll('\\', '/').replace(/^\.\//, '')
     return props.caseInsensitive ? normalized.toLowerCase() : normalized
   }
-  const paths = new Set((props.dirtyPaths || []).map(normalize))
-  return !!state && [state.loadedEntryPath, state.stylesheetPath].filter(Boolean).some(path => paths.has(normalize(path)))
-})
+  const edited = new Set((props.dirtyPaths || []).map(normalize))
+  return paths.some(path => path && edited.has(normalize(path)))
+}
+const dirtySource = computed(() => hasEditorDraft([sourceView.value?.path, active.value?.loadedEntryPath, active.value?.stylesheetPath, sourceVisual.value?.manifestPath]))
+const dirtyLayoutFile = computed(() => hasEditorDraft([sourceView.value?.path]))
 const passCount = computed(() => (active.value?.checks || []).filter(item => item.state === 'passed').length)
 const failureCount = computed(() => (active.value?.checks || []).filter(item => item.state === 'failed').length)
-const zoomLevel = computed(() => clampZoom(active.value?.zoom ?? 100))
-const frameSize = computed(() => normalizeDesignViewport(active.value?.customViewport) || ({ width: active.value?.device === 'phone' ? 390 : active.value?.device === 'tablet' ? 768 : Math.max(320, viewportSize.value.width - 48), height: Math.max(360, viewportSize.value.height - 48) }))
-const canvasStyle = computed(() => ({ width: `${frameSize.value.width}px`, height: `${frameSize.value.height}px`, transform: `scale(${zoomLevel.value / 100})`, transformOrigin: '0 0' }))
-const canvasStageStyle = computed(() => ({ width: `${frameSize.value.width * zoomLevel.value / 100}px`, height: `${frameSize.value.height * zoomLevel.value / 100}px` }))
 const panToolActive = computed(() => active.value?.mode === 'edit' && (active.value?.canvasTool === 'pan' || spaceHeld.value))
 const selectedOverrides = computed(() => rules.value.find(rule => rule.selector === selected.value?.selector)?.declarations || {})
 const selectionAncestors = computed(() => selected.value?.ancestors || [])
@@ -89,28 +97,99 @@ const aiDiff = computed(() => {
   const own = state.rules.find(rule => rule.selector === state.selected.selector)?.declarations || {}
   return Object.entries(state.aiProposal.declarations).map(([property, after]) => ({ property, before: own[property] || state.selected.styles?.[property] || '未设置', after })).filter(item => item.before !== item.after)
 })
-const sourceLabel = computed(() => ['url', 'dev-server'].includes(active.value?.preview?.source_kind) ? '开发页面' : '项目页面')
+const isDocumentationEntry = entry => entry?.kind === 'documentation'
+const isManualEntry = entry => isDocumentationEntry(entry) || entry?.kind === 'example'
+const selectedEntry = computed(() => active.value?.entries.find(entry => entry.path === active.value.entryPath))
+const sourceView = computed(() => active.value?.sourceViews.find(view => view.id === active.value.sourceId))
+const designFrame = computed(() => sourceView.value ? sourceFrame.value : iframeEl.value)
+const sourceGroups = computed(() => {
+  const groups = new Map()
+  for (const view of active.value?.sourceViews || []) {
+    if (!groups.has(view.module)) groups.set(view.module, [])
+    groups.get(view.module).push(view)
+  }
+  return groups
+})
+const entryChoice = computed(() => {
+  const state = active.value
+  if (!state) return ''
+  if (sourceView.value) return SOURCE_ENTRY + sourceView.value.id
+  if (state.entryPath || state.browserSelection) return state.entryPath || state.browserSelection
+  if (state.browserEntries.length === 1) return BROWSER_ENTRY + state.browserEntries[0].url
+  const running = state.browserEntries.filter(entry => entry.ready)
+  if (running.length === 1) return BROWSER_ENTRY + running[0].url
+  return !state.browserEntries.length && (state.browserAddress || state.legacyBrowserAddress) ? BROWSER_ENTRY : ''
+})
+const browserEntrySelected = computed(() => !active.value?.entryPath && entryChoice.value.startsWith(BROWSER_ENTRY))
+const chosenBrowserEntry = computed(() => active.value?.browserEntries.find(entry => BROWSER_ENTRY + entry.url === entryChoice.value))
+const browserAddressInput = computed(() => chosenBrowserEntry.value?.url || active.value?.browserAddress
+  || (!active.value?.browserEntries.length ? active.value?.legacyBrowserAddress : '') || '')
+const browserUrl = computed(() => localBrowserAddress(browserAddressInput.value))
+const serviceStatus = computed(() => chosenBrowserEntry.value && active.value?.serviceStatus?.url === chosenBrowserEntry.value.url ? active.value.serviceStatus : null)
+const canEmbedService = computed(() => serviceStatus.value?.status === 'online' && serviceStatus.value.frame_policy === 'no_restriction_detected')
+const { nodes: sourceNodes, native: sourceNative, visualStyle: sourceVisual, revision: sourceRevision, loading: sourceLoading, error: sourceError, apply: applySource, retry: retrySource } =
+  useDesignSourceLayout(() => props.projectId, sourceView, api.code)
+const nativeWorkbench = computed(() => !!sourceView.value && !!sourceNative.value && !sourceNative.value.unavailableReason && !!sourceVisual.value?.scope)
+const hasWorkbench = computed(() => !!active.value?.entryPath || nativeWorkbench.value)
+const nativeDesktop = computed(() => nativeWorkbench.value && active.value.device === 'fluid')
+// The original application uses the browser viewport for responsive layout. The
+// designer's panels reduce the room to display it, not the CSS width it renders at.
+const desktopWidth = computed(() => hostViewportWidth.value || viewportSize.value.width)
+const desktopFitZoom = computed(() => clampZoom(Math.min(100, 100 * (viewportSize.value.width - 48) / desktopWidth.value)))
+const zoomLevel = computed(() => nativeDesktop.value
+  ? active.value.nativeDesktopZoom ?? desktopFitZoom.value
+  : clampZoom(active.value?.zoom ?? 100))
+const frameSize = computed(() => {
+  const custom = normalizeDesignViewport(active.value?.customViewport)
+  if (custom) return custom
+  const height = viewportSize.value.height - 48
+  if (nativeDesktop.value) return { width: desktopWidth.value, height: Math.max(360, Math.floor(height * 100 / desktopFitZoom.value)) }
+  const device = active.value?.device
+  return { width: device === 'phone' ? 390 : device === 'tablet' ? 768 : Math.max(320, viewportSize.value.width - 48), height: Math.max(360, height) }
+})
+const canvasStyle = computed(() => ({ width: `${frameSize.value.width}px`, height: `${frameSize.value.height}px`, transform: `scale(${zoomLevel.value / 100})`, transformOrigin: '0 0' }))
+const canvasStageStyle = computed(() => ({ width: `${frameSize.value.width * zoomLevel.value / 100}px`, height: `${frameSize.value.height * zoomLevel.value / 100}px` }))
+const browserHint = computed(() => {
+  if (!chosenBrowserEntry.value) return '填写已运行的本机 HTTP 或 HTTPS 地址。'
+  if (!serviceStatus.value) return '正在检查项目服务…'
+  if (serviceStatus.value.status === 'offline') return '尚未连接到项目服务。在联调中启动服务后，可重新识别。'
+  if (serviceStatus.value.status !== 'online') return '尚未确认服务状态，可在浏览器中打开验证。'
+  if (serviceStatus.value.frame_policy === 'restricted') return '服务已在线，站点要求在独立浏览器中打开。'
+  return canEmbedService.value ? '服务已在线' : '服务已在线，可在浏览器中打开。'
+})
+const applicationEntrySelected = computed(() => !!selectedEntry.value && !isDocumentationEntry(selectedEntry.value))
+const sourceLabel = computed(() => {
+  if (['url', 'dev-server'].includes(active.value?.preview?.source_kind)) return '开发页面'
+  return isDocumentationEntry(selectedEntry.value) ? '说明页' : '项目页面'
+})
 const entryRuntime = computed(() => {
   const state = active.value
   if (state?.runtimeEntry === state?.entryPath && state?.runtime) return state.runtime
   return state?.entries.find(entry => entry.path === state.entryPath)?.runtime || null
 })
 const suggestedService = computed(() => {
-  try {
-    const url = new URL(entryRuntime.value?.suggested_url || '')
-    return url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) && !url.username && !url.password && !['8765', '5175'].includes(url.port) && !url.search && !url.hash ? url.href : ''
-  } catch { return '' }
+  return addressDiscovery.value.frontend.url
 })
-function localApiAddress(value) {
-  try {
-    const url = new URL(value)
-    return url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) && !url.username && !url.password && !['8765', '5175'].includes(url.port) && !url.search && !url.hash ? url.href : ''
-  } catch { return '' }
-}
-const suggestedApi = computed(() => {
+const localApiAddress = localDesignAddress
+const addressDiscovery = computed(() => {
   const state = active.value
-  const suggestion = state?.entries.find(entry => entry.path === state.entryPath)?.api_suggested_url || (state?.runtimeEntry === state?.entryPath ? state?.apiSuggestedUrl : '') || ''
-  return localApiAddress(suggestion)
+  const entry = state?.entries.find(entry => entry.path === state.entryPath)
+  const discovery = state?.runtimeEntry === state?.entryPath ? state?.discovery : entry?.discovery
+  return normalizeDesignDiscovery(discovery, entryRuntime.value, entry?.api_suggested_url || (state?.runtimeEntry === state?.entryPath ? state?.apiSuggestedUrl : ''))
+})
+const suggestedApi = computed(() => addressDiscovery.value.api.url)
+const currentAddress = computed(() => active.value?.entryAddresses?.[active.value.entryPath])
+const frontendAddressNote = computed(() => {
+  const state = active.value, record = currentAddress.value, discovery = addressDiscovery.value.frontend
+  const source = record?.urlEdited ? (state?.url ? '手动地址' : '已清空自动地址') : discovery.source || '未识别到服务地址'
+  const connected = !!state?.preview && state.loadedEntryPath === state.entryPath && state.loadedUrl && state.loadedUrl === state.url.trim()
+  return `${source}${state?.url ? connected ? ' · 已连接' : discovery.ready && !record?.urlEdited ? ' · 联调已就绪' : ' · 待连接' : ''}`
+})
+const apiAddressNote = computed(() => {
+  const state = active.value, record = currentAddress.value, discovery = addressDiscovery.value.api
+  const source = record?.apiEdited ? (state?.apiUrl ? '手动地址' : '已断开自动接口') : discovery.source || '未识别到接口地址'
+  const configured = state?.preview?.api_proxy_url && state.preview.api_url === state.apiUrl.trim()
+  return `${source}${state?.apiUrl ? configured ? ' · 已配置只读接口' : ' · 待连接' : ''}`
 })
 const statusLabel = computed(() => {
   const state = active.value
@@ -123,21 +202,66 @@ const statusLabel = computed(() => {
   if (state.serviceRequired) return '需要前端开发服务'
   if (state.preview && state.pageError) return '页面运行错误'
   if (state.preview && !state.bridgeReady) return state.bridgeError ? '画布连接失败' : '正在连接画布'
+  if (sourceView.value) return state.sourceDirty ? '布局有未保存修改' : dirty.value ? '样式有未保存修改' : '本地界面'
+  if (browserEntrySelected.value) return '浏览器入口'
   return dirty.value ? '样式预览 · 尚未保存' : state.preview ? '已就绪' : '选择页面'
 })
 
 function readLocal(projectId) {
   try { return JSON.parse(localStorage.getItem(STORAGE_PREFIX + projectId) || 'null') } catch { return null }
 }
+function nativeDraftKey(state, id) {
+  return 'code-agent-native-style-draft:' + JSON.stringify([state.projectId, id])
+}
 function persistLocal(state) {
   try {
-    localStorage.setItem(STORAGE_PREFIX + state.projectId, JSON.stringify({ version: 1, entryPath: state.entryPath, url: state.url, apiUrl: localApiAddress(state.apiUrl), device: state.device, customViewport: normalizeDesignViewport(state.customViewport), stylePresets: normalizeDesignPresets(state.stylePresets), zoom: clampZoom(state.zoom ?? 100), checks: state.checks.slice(0, 100), draft: state.preview && serializeDesignCss(state.rules) !== state.savedCss ? { css: serializeDesignCss(state.rules), baseSha1: state.sha1, entrySha1: state.entrySha1, entryPath: state.loadedEntryPath, url: state.loadedUrl } : null, pendingAi: state.pendingAi }))
+    const css = serializeDesignCss(state.rules)
+    const styleDraft = css !== state.savedCss && { css, baseSha1: state.sha1, entrySha1: state.entrySha1, entryPath: state.loadedEntryPath, url: state.loadedUrl }
+    const nativeId = state.preview?.nativeId
+    if (nativeId) {
+      const key = nativeDraftKey(state, nativeId)
+      if (styleDraft) localStorage.setItem(key, JSON.stringify(styleDraft))
+      else localStorage.removeItem(key)
+    }
+    const draft = state.preview && !nativeId && styleDraft || state.recoveredDraft
+    localStorage.setItem(STORAGE_PREFIX + state.projectId, JSON.stringify({
+      version: 2,
+      entryPath: state.entryPath,
+      sourceId: state.sourceId,
+      sourceContextFile: state.sourceContextFile,
+      manualEntryPath: state.manualEntryPath,
+      browserAddress: localBrowserAddress(state.browserAddress),
+      browserSelection: state.browserSelection,
+      legacyBrowserAddress: state.legacyBrowserAddress,
+      url: localDesignAddress(state.url, { route: true }),
+      apiUrl: localApiAddress(state.apiUrl),
+      entryAddresses: serializeDesignAddresses(state),
+      device: state.device,
+      customViewport: normalizeDesignViewport(state.customViewport),
+      stylePresets: normalizeDesignPresets(state.stylePresets),
+      zoom: clampZoom(state.zoom ?? 100),
+      nativeDesktopZoom: state.nativeDesktopZoom,
+      checks: state.checks.slice(0, 100),
+      draft,
+      pendingAi: state.pendingAi,
+    }))
   } catch { if (current(state)) state.notice = '浏览器存储不可用，本次预览仍保留在页面中。' }
 }
 function createContext(projectId) {
   const stored = readLocal(projectId)
+  const entryAddresses = restoreDesignAddresses(stored)
   const checks = Array.isArray(stored?.checks) ? stored.checks.filter(item => typeof item?.id === 'string' && typeof item?.title === 'string').slice(0, 100).map(item => ({ id: item.id, title: item.title.slice(0, 240), state: ['passed', 'failed'].includes(item.state) ? item.state : 'pending', note: String(item.note || '').slice(0, 600) })) : []
-  return reactive({ projectId, mode: 'acceptance', device: ['phone', 'tablet', 'fluid'].includes(stored?.device) ? stored.device : 'fluid', entries: [], entryPath: String(stored?.entryPath || ''), url: String(stored?.url || ''), apiUrl: typeof stored?.apiUrl === 'string' ? stored.apiUrl.slice(0, 4096) : '', apiSuggestedUrl: '', loadedEntryPath: '', loadedUrl: '', loaded: false, loading: false, loadError: '', runtime: null, runtimeEntry: '', serviceRequired: false, request: 0, preview: null, document: '', channel: '', bridgeReady: false, bridgeError: '', pageError: '', pageErrors: [], bridgeTimer: null, selected: null, styleDraft: {}, rules: [], savedCss: serializeDesignCss([]), sha1: '', entrySha1: '', stylesheetPath: '', stylesheetUnsupported: false, saving: false, conflict: false, notice: '', checks, checkDraft: '', aiInstruction: '', pendingAi: stored?.pendingAi?.projectId === projectId ? stored.pendingAi : null, aiProposal: null, aiNotice: '', history: [[]], historyIndex: 0, recoveredDraft: stored?.draft || null })
+  const oldAddress = localBrowserAddress(stored?.odooAddress)
+  const oldDefault = /:8069\/(?:web\/?)?$/.test(oldAddress)
+  return reactive({ projectId, manualEntryPath: String(stored?.manualEntryPath || ''),
+    nativeDesktopZoom: Number.isFinite(stored?.nativeDesktopZoom) ? clampZoom(stored.nativeDesktopZoom) : null,
+    sourceViews: [], sourceId: stored?.sourceId || '', sourceContextFile: stored?.sourceContextFile || '',
+    sourceDirty: false, sourceSaving: false, sourceCatalogError: '',
+    browserEntries: [], browserError: '', serviceStatus: null, serviceCheck: 0,
+    browserAddress: localBrowserAddress(stored?.browserAddress) || (!oldDefault ? oldAddress : ''),
+    browserSelection: typeof stored?.browserSelection === 'string' && stored.browserSelection.startsWith(BROWSER_ENTRY) ? stored.browserSelection : '',
+    legacyBrowserAddress: localBrowserAddress(stored?.legacyBrowserAddress) || (oldDefault ? oldAddress : ''),
+    mode: 'acceptance', device: ['phone', 'tablet', 'fluid'].includes(stored?.device) ? stored.device : 'fluid', entries: [], entryPath: String(stored?.entryPath || ''), addressEntry: String(stored?.entryPath || ''), entryAddresses, discovery: null, url: localDesignAddress(stored?.url, { route: true }), apiUrl: localApiAddress(stored?.apiUrl), apiSuggestedUrl: '', loadedEntryPath: '', loadedUrl: '', loaded: false, loading: false, loadError: '', runtime: null, runtimeEntry: '', serviceRequired: false, request: 0, preview: null, document: '', channel: '', bridgeReady: false, bridgeError: '', pageError: '', pageErrors: [], bridgeTimer: null, selected: null, styleDraft: {}, rules: [], savedCss: serializeDesignCss([]), sha1: '', entrySha1: '', stylesheetPath: '', stylesheetUnsupported: false, saving: false, conflict: false, notice: '', checks, checkDraft: '', aiInstruction: '', pendingAi: stored?.pendingAi?.projectId === projectId ? stored.pendingAi : null, aiProposal: null, aiNotice: '', history: [[]], historyIndex: 0, recoveredDraft: stored?.draft || null })
 }
 function prepareCanvasState(state) {
   if (state.zoom === undefined) state.zoom = clampZoom(readLocal(state.projectId)?.zoom ?? 100)
@@ -166,55 +290,160 @@ async function activate(projectId) {
   cancelWheelZoom()
   cancelTransform(active.value)
   endPan(); spaceHeld.value = false
+  if (active.value && active.value.projectId !== projectId) {
+    persistLocal(active.value)
+    if (active.value.loading) active.value.loaded = false
+    active.value.request = ++requestSequence
+    active.value.loading = false
+  }
   if (!projectId || disposed) { active.value = null; return }
   let state = contexts.get(projectId)
   if (!state) { state = createContext(projectId); contexts.set(projectId, state) }
   prepareCanvasState(state)
   active.value = state
-  if (props.visible && !state.loaded && !state.loading) await loadInfo(state)
+  if (props.visible && needsEntryDiscovery(state)) await loadInfo(state)
 }
-async function loadInfo(state = active.value) {
-  if (!state || state.loading || disposed) return
+function needsEntryDiscovery(state) {
+  if (state.sourceDirty || state.sourceSaving) return false
+  if (!state.loaded) return !state.loading
+  if (state.sourceId && state.sourceContextFile === props.activeFilePath) return false
+  const entry = state.entries.find(item => item.path === state.entryPath)
+  return !state.saving && (!entry || isManualEntry(entry)) && !(state.preview && serializeDesignCss(state.rules) !== state.savedCss)
+}
+function browserEntries(values) {
+  const entries = new Map()
+  for (const entry of Array.isArray(values) ? values : []) {
+    const url = localBrowserAddress(entry?.url)
+    if (!url || entries.has(url)) continue
+    const label = typeof entry.label === 'string' ? entry.label.trim().slice(0, 160) : ''
+    const source = typeof entry.source === 'string' ? entry.source.trim().slice(0, 240) : ''
+    entries.set(url, { url, label: label || url, source, ready: entry.ready === true })
+  }
+  return [...entries.values()]
+}
+async function checkService(state) {
+  const token = ++state.serviceCheck
+  state.serviceStatus = null
+  const url = chosenBrowserEntry.value?.url
+  if (!url || !current(state)) return
+  let response
+  try {
+    response = await boundedRead(signal => api.code.designServiceStatus(state.projectId, url, { signal }), '检查项目服务超时。')
+  } catch { /* An unavailable status endpoint still allows opening the service independently. */ }
+  if (current(state) && state.serviceCheck === token && chosenBrowserEntry.value?.url === url) {
+    state.serviceStatus = { url, status: response?.status || 'unknown', frame_policy: response?.frame_policy || 'unknown' }
+  }
+}
+async function loadInfo(state = active.value, { automatic = false } = {}) {
+  if (!state || state.saving || state.sourceDirty || state.sourceSaving || disposed || (state.loading && !state.loaded)) return
+  if (state.preview?.nativeId && serializeDesignCss(state.rules) !== state.savedCss) {
+    state.notice = '当前视图有未保存样式，请先保存样式或放弃草稿。'
+    return
+  }
   const token = ++requestSequence
   state.request = token; state.loading = true; state.loadError = ''; state.notice = ''
   try {
     const info = await boundedRead(signal => api.code.designInfo(state.projectId, { signal }), '读取项目页面入口超时，请重试；若持续超时，请检查平台后端与项目目录是否可访问。')
-    if (disposed || state.request !== token) return
+    if (!current(state) || state.request !== token) return
+    const activeFile = props.activeFilePath
+    let catalog = {views: [], default_id: ''}
+    let catalogError = ''
+    if (info.supports_source_layouts || info.project_kind === 'odoo') {
+      try {
+        catalog = await boundedRead(signal => api.code.designSourceLayouts(state.projectId, activeFile, { signal }), '读取本地业务视图超时。')
+      } catch (error) { catalogError = error.message || '无法读取本地业务视图。' }
+    }
+    if (!current(state) || state.request !== token) return
+    if (state.sourceDirty || state.sourceSaving) return
+    state.sourceViews = Array.isArray(catalog?.views) ? catalog.views : []
+    state.sourceCatalogError = catalogError
+    const previous = state.entries.find(entry => entry.path === state.entryPath)
     state.entries = Array.isArray(info.entries) ? info.entries.filter(entry => typeof entry?.path === 'string') : []
+    state.browserEntries = browserEntries(info.service_entries)
+    if (state.browserSelection && state.browserSelection !== BROWSER_ENTRY
+      && !state.browserEntries.some(entry => state.browserSelection === BROWSER_ENTRY + entry.url)) {
+      state.browserSelection = ''
+    }
     state.loaded = true
-    if (!state.entryPath || !state.entries.some(entry => entry.path === state.entryPath)) state.entryPath = state.entries[0]?.path || ''
     state.loading = false
-    if (state.entryPath) await loadPreview(state)
+    if (state.preview && serializeDesignCss(state.rules) !== state.savedCss) {
+      if (previous && !state.entries.some(entry => entry.path === previous.path)) state.entries.push(previous)
+      state.notice = '当前有未保存样式。请先保存，或使用“放弃草稿并重载”。'
+      return
+    }
+    const draft = state.recoveredDraft
+    const draftEntry = draft && isManagedDesignCss(draft.css) && state.entries.find(entry => entry.path === draft.entryPath)
+    const manual = !automatic && state.entries.find(entry => entry.path === state.manualEntryPath && !isManualEntry(entry))
+    const preferred = state.entries.find(entry => !isManualEntry(entry) &&
+      (!Object.hasOwn(info, 'default_entry_path') || entry.path === info.default_entry_path))
+    const remembered = !automatic && activeFile === state.sourceContextFile && state.sourceViews.find(view => view.id === state.sourceId)
+    const local = remembered || state.sourceViews.find(view => view.id === catalog?.default_id) || state.sourceViews[0]
+    const modulePrefix = local?.path.slice(0, local.path.lastIndexOf('/views/') + 1) || ''
+    const inModule = !!activeFile && !!local && activeFile.startsWith(modulePrefix)
+    const chooseLocal = local && !draftEntry && !manual && (remembered || !preferred || inModule)
+    const nextSourceId = chooseLocal ? local.id : ''
+    if (state.sourceId !== nextSourceId) resetEntryPreview(state)
+    state.sourceId = nextSourceId
+    state.sourceContextFile = activeFile
+    if (automatic || draftEntry || manual || chooseLocal) state.browserSelection = ''
+    const path = draftEntry?.path || manual?.path || (!chooseLocal && !state.browserSelection && preferred?.path) || ''
+    if (path !== state.entryPath) resetEntryPreview(state)
+    state.entryPath = path
+    state.manualEntryPath = manual?.path || ''
+    state.browserError = ''
+    if (state.entryPath) {
+      selectDesignAddress(state)
+      await loadPreview(state, { discoverOnly: true })
+    } else {
+      if (!state.sourceId) state.mode = 'acceptance'
+      persistLocal(state)
+      if (!state.sourceId) await checkService(state)
+    }
   } catch (error) {
-    if (disposed || state.request !== token) return
+    if (!current(state) || state.request !== token) return
     state.loadError = error.message || '无法读取项目页面。'; state.loaded = false
     if (current(state)) emit('error', state.loadError)
   } finally { if (state.request === token) state.loading = false }
 }
-async function loadPreview(state = active.value, { discardDraft = false } = {}) {
+async function loadPreview(state = active.value, { discardDraft = false, discoverOnly = false } = {}) {
   if (!state || state.loading || disposed) return
   if (active.value === state) { cancelWheelZoom(); endPan() }
   cancelTransform(state)
   if (!state.entryPath) { state.notice = '请先选择当前项目的 HTML 入口。若项目使用 Vue 或 React，再填写已运行的前端开发服务地址。'; return }
   if (state.preview && serializeDesignCss(state.rules) !== state.savedCss && !discardDraft) { state.notice = '当前有未保存样式。请先保存，或使用“放弃草稿并重载”。'; return }
-  const token = ++requestSequence, entryPath = state.entryPath, url = state.url.trim(), apiUrl = state.apiUrl.trim()
+  const address = selectDesignAddress(state)
+  const token = ++requestSequence, entryPath = state.entryPath
+  const documentation = isDocumentationEntry(state.entries.find(entry => entry.path === entryPath))
+  const url = documentation || (discoverOnly && !address.urlEdited) ? '' : state.url.trim()
+  const apiUrl = documentation || (discoverOnly && !address.apiEdited) ? '' : state.apiUrl.trim()
   clearBridgeTimeout(state)
   clearAiTimeout(state); state.aiPhase = 'idle'
   state.request = token; state.loading = true; state.loadError = ''; state.notice = ''; state.bridgeError = ''; state.bridgeReady = false
   state.layers = []; state.layersLoading = false; state.layersTruncated = false
   try {
     const response = await boundedRead(signal => api.code.designPreview(state.projectId, { entry_path: entryPath, url, ...(apiUrl ? { api_url: apiUrl } : {}) }, { signal }), url ? '连接前端页面超时，请确认当前项目的页面服务地址正确且可访问后重试。' : '载入项目页面超时，请重试；若持续超时，请检查入口文件及其资源。')
-    if (disposed || state.request !== token) return
+    if (!current(state) || state.request !== token || state.entryPath !== entryPath) return
     const entry = state.entries.find(entry => entry.path === entryPath)
     state.runtime = response.runtime || entry?.runtime || null
     if (entry && response.runtime) entry.runtime = response.runtime
     state.runtimeEntry = entryPath
     state.apiSuggestedUrl = response.api_suggested_url || ''
+    state.discovery = response.discovery || null
+    if (entry) { entry.discovery = state.discovery; entry.api_suggested_url = state.apiSuggestedUrl || entry.api_suggested_url || '' }
+    const discoveredAddress = documentation ? null
+      : applyDesignDiscovery(state, normalizeDesignDiscovery(state.discovery, state.runtime, state.apiSuggestedUrl || entry?.api_suggested_url))
     state.serviceRequired = !url && state.runtime?.requires_dev_server === true
     if (state.serviceRequired) {
       state.preview = null; state.document = ''; state.channel = ''; state.selected = null; state.styleDraft = {}; state.aiProposal = null
       state.pageError = ''; state.pageErrors = []; state.loadedEntryPath = response.entry_path || entryPath; state.loadedUrl = ''; state.stylesheetPath = response.stylesheet?.path || ''
       state.rules = []; state.savedCss = serializeDesignCss([]); state.history = [[]]; state.historyIndex = 0; state.conflict = false; state.stylesheetUnsupported = false
+      persistLocal(state)
+      if (discoveredAddress && claimDesignAutoConnection(discoveredAddress)) {
+        // Only a service already marked ready by project integration can be
+        // connected automatically; a static configuration never starts it.
+        state.loading = false
+        await loadPreview(state)
+      }
       return
     }
     if (typeof response.html !== 'string') throw new Error('预览响应缺少页面内容。')
@@ -229,8 +458,9 @@ async function loadPreview(state = active.value, { discardDraft = false } = {}) 
       nextRules = parseDesignCss(draft.css)
       state.conflict = draft.baseSha1 !== state.sha1 || draft.entrySha1 !== state.entrySha1
       state.notice = state.conflict ? '已恢复本地草稿；页面或样式有外部改动。请对照后重新载入。' : '已恢复尚未保存的本地样式草稿。'
+      state.recoveredDraft = null
     }
-    state.recoveredDraft = null; state.rules = nextRules; state.history = [clone(nextRules)]; state.historyIndex = 0; state.selected = null; state.styleDraft = {}; state.aiProposal = null
+    state.rules = nextRules; state.history = [clone(nextRules)]; state.historyIndex = 0; state.selected = null; state.styleDraft = {}; state.aiProposal = null
     state.channel = `frontend-design-${identifier()}`; state.preview = response
     let initialRoute = '/'
     if (url) { const address = new URL(url); initialRoute = address.hash.startsWith('#/') ? address.hash.slice(1) : address.pathname + address.search + address.hash }
@@ -243,38 +473,149 @@ async function loadPreview(state = active.value, { discardDraft = false } = {}) 
       if (capabilityPath && (['url', 'dev-server'].includes(response.source_kind) || !standalone)) resourceRootUrl = new URL(capabilityPath, base.origin).href
     }
     state.document = createDesignDocument(response.html, { channel: state.channel, baseUrl: response.base_url || '', css: serializeDesignCss(nextRules), mode: state.mode, initialRoute, resourceRootUrl, apiUrl: response.api_url || '', apiProxyUrl: response.api_proxy_url || '' })
-    if (response.api_url) state.apiUrl = response.api_url
+    if (response.api_url && state.apiUrl.trim() === apiUrl) state.apiUrl = response.api_url
     state.pageError = ''; state.pageErrors = []
     persistLocal(state)
   } catch (error) {
-    if (disposed || state.request !== token) return
+    if (!current(state) || state.request !== token || state.entryPath !== entryPath) return
     state.loadError = error.message || '无法载入页面。'
     if (current(state)) emit('error', state.loadError)
   } finally { if (state.request === token) state.loading = false }
+}
+function editAddress(field, value) {
+  const state = active.value
+  if (!state) return
+  editDesignAddress(state, field, value)
+  persistLocal(state)
+}
+function resetEntryPreview(state) {
+  clearBridgeTimeout(state); clearAiTimeout(state)
+  state.loadError = ''; state.notice = ''
+  state.preview = null; state.document = ''; state.channel = ''; state.selected = null; state.bridgeReady = false
+  state.bridgeError = ''; state.pageError = ''; state.pageErrors = []; state.conflict = false; state.stylesheetUnsupported = false
+  state.loadedEntryPath = ''; state.loadedUrl = ''; state.stylesheetPath = ''
+  state.runtime = null; state.runtimeEntry = ''; state.discovery = null; state.serviceRequired = false
+  state.rules = []; state.savedCss = serializeDesignCss([]); state.history = [[]]; state.historyIndex = 0
+  state.layers = []; state.layersLoading = false; state.layersTruncated = false
+  state.styleDraft = {}; state.aiProposal = null; state.aiPhase = 'idle'; state.aiNotice = ''; state.pendingAi = null
+}
+async function changeEntry(choice = active.value?.entryPath, select = null) {
+  const state = active.value
+  if (!state || state.saving || transformInProgress.value) return
+  if (state.sourceId && choice === SOURCE_ENTRY + state.sourceId) return
+  if (state.sourceDirty || state.sourceSaving) {
+    if (select) select.value = entryChoice.value
+    return
+  }
+  if (state.preview && serializeDesignCss(state.rules) !== state.savedCss) {
+    if (!state.preview.nativeId) state.entryPath = state.addressEntry
+    if (select) select.value = entryChoice.value
+    state.notice = '当前有未保存样式。请先保存，或放弃草稿后再切换页面入口。'
+    return
+  }
+  state.request = ++requestSequence; state.loading = false
+  const local = choice?.startsWith(SOURCE_ENTRY) && state.sourceViews.find(view => SOURCE_ENTRY + view.id === choice)
+  state.sourceId = local?.id || ''
+  state.sourceContextFile = props.activeFilePath
+  state.browserSelection = choice?.startsWith(BROWSER_ENTRY) ? choice : ''
+  state.entryPath = state.browserSelection || local ? '' : choice || ''
+  state.manualEntryPath = isManualEntry(state.entries.find(entry => entry.path === choice)) ? '' : state.entryPath
+  if (!local && (!state.entryPath || state.preview?.nativeId)) state.mode = 'acceptance'
+  state.browserError = ''
+  selectDesignAddress(state)
+  resetEntryPreview(state)
+  persistLocal(state)
+  if (state.entryPath) return loadPreview(state, { discoverOnly: true })
+  if (!local) return checkService(state)
+}
+function onSourceSaved(result) {
+  if (sourceView.value?.id === result.view_id) {
+    if (active.value.preview?.nativeId === result.view_id) active.value.entrySha1 = result.revision
+    applySource(result)
+    persistLocal(active.value)
+  }
+  emit('saved', result)
+}
+function bindSourceFrame(frame) {
+  sourceFrame.value = frame
+  if (frame) frameLoaded({ target: frame })
+}
+function hydrateNativeStyles() {
+  const state = active.value, view = sourceView.value, style = sourceVisual.value
+  if (!state || !nativeWorkbench.value || !sourceRevision.value) return
+  const sameView = state.preview?.nativeId === view.id
+  if (sameView && (dirty.value || state.conflict)) {
+    if (state.sha1 !== style.sha1 || state.entrySha1 !== sourceRevision.value) state.conflict = true
+    return
+  }
+  state.stylesheetUnsupported = !!style.protected
+  if (sameView && state.sha1 === (style.sha1 || '')) { state.entrySha1 = sourceRevision.value; return }
+  if (!sameView) {
+    resetEntryPreview(state)
+    state.mode = 'edit'
+    state.channel = `frontend-design-${identifier()}`
+    state.preview = { nativeId: view.id }
+  }
+  state.loadedEntryPath = view.path
+  state.stylesheetPath = style.path
+  state.sha1 = style.sha1 || ''; state.entrySha1 = sourceRevision.value
+  state.stylesheetUnsupported = !!style.protected
+  if (style.protected) state.notice = style.reason
+  state.rules = parseDesignCss(style.css || '')
+  state.savedCss = serializeDesignCss(state.rules)
+  let draft
+  try { draft = JSON.parse(localStorage.getItem(nativeDraftKey(state, view.id))) } catch {}
+  if (draft && draft.entryPath === view.path && isManagedDesignCss(draft.css)) {
+    state.rules = parseDesignCss(draft.css)
+    state.conflict = draft.baseSha1 !== state.sha1 || draft.entrySha1 !== state.entrySha1
+    state.sha1 = draft.baseSha1; state.entrySha1 = draft.entrySha1
+    state.notice = state.conflict ? '外部文件已变化，已保留本地样式草稿。' : '已恢复此视图的本地样式草稿。'
+  }
+  state.history = [clone(state.rules)]; state.historyIndex = 0
+  if (state.bridgeReady) pushStyles()
+}
+watch([sourceVisual, sourceRevision, nativeWorkbench], hydrateNativeStyles)
+function editBrowserAddress(value) {
+  const state = active.value
+  state.browserSelection = BROWSER_ENTRY
+  state.browserAddress = value.slice(0, 4096)
+  state.legacyBrowserAddress = ''
+  state.browserError = ''
+  persistLocal(state)
+}
+async function openBrowser(event) {
+  const state = active.value, url = browserUrl.value
+  if (!url) { event.preventDefault(); return }
+  if (!desktopRuntime.available()) return
+  event.preventDefault()
+  state.browserError = ''
+  try { await desktopRuntime.request('open-local-browser', { url }) }
+  catch { if (current(state) && browserUrl.value === url) state.browserError = '无法启动浏览器。可把服务地址复制到浏览器打开。' }
 }
 function retry() { const state = active.value; if (!state) return; return state.loaded ? loadPreview(state, { discardDraft: !dirty.value }) : loadInfo(state) }
 function connectSuggestedService() {
   const state = active.value, url = suggestedService.value
   if (!state || !url || state.loading || state.saving) return
-  state.url = url
+  editDesignAddress(state, 'url', url)
   return loadPreview(state)
 }
 function connectSuggestedApi() {
   const state = active.value, url = suggestedApi.value
   if (!state || !url || state.loading || state.saving) return
-  state.apiUrl = url
+  editDesignAddress(state, 'apiUrl', url)
   return loadPreview(state)
 }
 function disconnectApi() {
   const state = active.value
   if (!state || state.loading || state.saving) return
-  state.apiUrl = ''
+  editDesignAddress(state, 'apiUrl', '')
+  persistLocal(state)
   return loadPreview(state)
 }
 function post(type, payload = {}) {
   const state = active.value
-  if (!state?.channel || !iframeEl.value?.contentWindow || disposed) return
-  iframeEl.value.contentWindow.postMessage({ channel: state.channel, type, ...payload }, '*')
+  if (!state?.channel || !designFrame.value?.contentWindow || disposed) return
+  designFrame.value.contentWindow.postMessage({ channel: state.channel, type, ...payload }, '*')
 }
 function pushStyles() { post('styles', { rules: clone(rules.value), css: serializeDesignCss(rules.value) }) }
 function syncInteraction() {
@@ -368,6 +709,7 @@ function measureCanvas() {
   if (element?.clientWidth > 0 && element.clientHeight > 0) viewportSize.value = { width: element.offsetWidth || element.clientWidth, height: element.offsetHeight || element.clientHeight }
 }
 function updateViewportMode() {
+  hostViewportWidth.value = window.document?.documentElement?.clientWidth || window.innerWidth
   const narrow = (workspaceEl.value?.clientWidth || window.innerWidth) <= 900
   if (narrow && !narrowViewport.value) { layersOpen.value = false; panelOpen.value = false }
   narrowViewport.value = narrow
@@ -422,7 +764,7 @@ function queueWheelZoom(deltaY, deltaMode, anchor) {
   })
   wheelFrame = frame
 }
-async function setZoom(value, anchor = null, { persist = true, wheel = false } = {}) {
+async function setZoom(value, anchor = null, { persist = true, wheel = false, fit = false } = {}) {
   const state = active.value, element = canvasViewport.value
   if (!state) return
   if (!wheel) cancelWheelZoom()
@@ -434,7 +776,8 @@ async function setZoom(value, anchor = null, { persist = true, wheel = false } =
   const position = element ? zoomScrollPosition({ scrollLeft: element.scrollLeft, scrollTop: element.scrollTop, anchorX, anchorY, previousZoom, nextZoom }) : null
   const stage = element?.querySelector?.('.canvas-stage'), before = stage?.getBoundingClientRect(), viewport = element?.getBoundingClientRect?.()
   const point = before && viewport ? { x: (anchorX - before.left + viewport.left) * 100 / previousZoom, y: (anchorY - before.top + viewport.top) * 100 / previousZoom } : null
-  state.zoom = nextZoom
+  if (nativeDesktop.value) state.nativeDesktopZoom = fit ? null : nextZoom
+  else state.zoom = nextZoom
   if (persist) persistLocal(state)
   await nextTick()
   if (current(state) && token === zoomSequence && state.channel === channel && position && canvasViewport.value === element) {
@@ -443,7 +786,11 @@ async function setZoom(value, anchor = null, { persist = true, wheel = false } =
     element.scrollTop = point && after ? Math.max(0, element.scrollTop + after.top - viewport.top + point.y * nextZoom / 100 - anchorY) : position.scrollTop
   }
 }
-function fitCanvas() { measureCanvas(); return setZoom(fitCanvasZoom({ viewportWidth: viewportSize.value.width, viewportHeight: viewportSize.value.height, frameWidth: frameSize.value.width, frameHeight: frameSize.value.height, padding: 24 })) }
+function fitCanvas() {
+  measureCanvas()
+  if (nativeDesktop.value) return setZoom(desktopFitZoom.value, null, { fit: true })
+  return setZoom(fitCanvasZoom({ viewportWidth: viewportSize.value.width, viewportHeight: viewportSize.value.height, frameWidth: frameSize.value.width, frameHeight: frameSize.value.height, padding: 24 }))
+}
 async function focusSelection() {
   const state = active.value, element = canvasViewport.value, rect = selected.value?.rect
   if (!state || !element || !rect || rect.width <= 0 || rect.height <= 0) return
@@ -451,17 +798,49 @@ async function focusSelection() {
   await setZoom(fitCanvasZoom({ viewportWidth: element.clientWidth, viewportHeight: element.clientHeight, frameWidth: rect.width, frameHeight: rect.height, padding: 64 }))
   if (!current(state) || state.channel !== channel || selected.value?.selector !== selector || canvasViewport.value !== element) return
   const ratio = zoomLevel.value / 100
-  const frame = iframeEl.value?.getBoundingClientRect?.(), viewport = element.getBoundingClientRect?.()
+  const frame = designFrame.value?.getBoundingClientRect?.(), viewport = element.getBoundingClientRect?.()
   const originX = frame && viewport ? element.scrollLeft + frame.left - viewport.left : 24
   const originY = frame && viewport ? element.scrollTop + frame.top - viewport.top : 24 + 30 * ratio
   element.scrollLeft = Math.max(0, originX + rect.left * ratio - (element.clientWidth - rect.width * ratio) / 2)
   element.scrollTop = Math.max(0, originY + rect.top * ratio - (element.clientHeight - rect.height * ratio) / 2)
 }
 function onCanvasWheel(event) {
-  if (!(event.ctrlKey || event.metaKey) || !active.value?.preview || !Number.isFinite(event.deltaY) || !event.deltaY) return
+  if (!active.value?.preview || !props.visible) return
+  if (!(event.ctrlKey || event.metaKey)) {
+    // The hand tool's pointer shield is a sibling of the scroll area.
+    if (!panShieldEl.value || event.target !== panShieldEl.value || !canvasViewport.value) return
+    const viewport = canvasViewport.value
+    let dx = event.deltaX, dy = event.deltaY
+    if (![dx, dy].every(Number.isFinite)) return
+    if (event.shiftKey && !dx) { dx = dy; dy = 0 }
+    const unitX = event.deltaMode === 2 ? viewport.clientWidth : event.deltaMode === 1 ? 16 : 1
+    const unitY = event.deltaMode === 2 ? viewport.clientHeight : event.deltaMode === 1 ? 16 : 1
+    event.preventDefault()
+    scrollCanvas(viewport, dx * unitX, dy * unitY, nativePoint(event))
+    return
+  }
+  if (!Number.isFinite(event.deltaY) || !event.deltaY) return
   event.preventDefault()
   const rect = canvasViewport.value?.getBoundingClientRect()
   if (rect) queueWheelZoom(event.deltaY, event.deltaMode ?? 0, { x: event.clientX - rect.left, y: event.clientY - rect.top })
+}
+function nativePoint(event) {
+  if (!sourceLayoutEl.value || !active.value?.preview?.nativeId) return null
+  const rect = sourceFrame.value?.getBoundingClientRect()
+  if (!rect || event.clientX < rect.left || event.clientX >= rect.right || event.clientY < rect.top || event.clientY >= rect.bottom) return null
+  const scale = zoomLevel.value / 100
+  return { x: (event.clientX - rect.left) / scale, y: (event.clientY - rect.top) / scale }
+}
+function scrollCanvas(viewport, dx, dy, point) {
+  if (!dx && !dy) return
+  const left = viewport.scrollLeft, top = viewport.scrollTop
+  viewport.scrollLeft = left + dx
+  viewport.scrollTop = top + dy
+  if (!point) return
+  const scale = zoomLevel.value / 100
+  const deltaX = (dx - (viewport.scrollLeft - left)) / scale
+  const deltaY = (dy - (viewport.scrollTop - top)) / scale
+  if (deltaX || deltaY) sourceLayoutEl.value?.scrollContent({ ...point, deltaX, deltaY })
 }
 function beginPan(event, source = 'parent') {
   const element = canvasViewport.value
@@ -472,7 +851,7 @@ function beginPan(event, source = 'parent') {
   cancelWheelZoom()
   cancelTransform()
   event.preventDefault()
-  panSession = { state, channel: state.channel, source, pointerId: event.pointerId, x: event.clientX, y: event.clientY, left: element.scrollLeft, top: element.scrollTop, element, capture: event.currentTarget, parentInput: false }
+  panSession = { state, channel: state.channel, source, pointerId: event.pointerId, x: event.clientX, y: event.clientY, nativePoint: nativePoint(event), element, capture: event.currentTarget, parentInput: false }
   panning.value = true
   try { event.currentTarget?.setPointerCapture?.(event.pointerId) } catch { /* Window listeners still finish a released pointer. */ }
 }
@@ -483,8 +862,9 @@ function movePan(event, source = 'parent') {
   if (source === 'parent') panSession.parentInput = true
   if (typeof event.buttons === 'number' && event.buttons === 0) { endPan(event); return }
   event.preventDefault()
-  canvasViewport.value.scrollLeft = panSession.left - event.clientX + panSession.x
-  canvasViewport.value.scrollTop = panSession.top - event.clientY + panSession.y
+  const dx = panSession.x - event.clientX, dy = panSession.y - event.clientY
+  panSession.x = event.clientX; panSession.y = event.clientY
+  scrollCanvas(panSession.element, dx, dy, panSession.nativePoint)
 }
 function endPan(event = null) {
   if (event && Number.isInteger(event.pointerId) && panSession && event.pointerId !== panSession.pointerId) return
@@ -499,7 +879,7 @@ function receiveCanvasPan(message) {
   if (message.phase === 'cancel' || message.phase === 'end') {
     if (panSession?.source === 'frame' && panSession.pointerId === message.pointerId) {
       if (message.phase === 'end') {
-        const frame = iframeEl.value?.getBoundingClientRect?.()
+        const frame = designFrame.value?.getBoundingClientRect?.()
         if (frame) movePan({ pointerId: message.pointerId, clientX: frame.left + message.clientX * zoomLevel.value / 100, clientY: frame.top + message.clientY * zoomLevel.value / 100, preventDefault() {} }, 'frame')
       }
       endPan(message)
@@ -507,7 +887,7 @@ function receiveCanvasPan(message) {
     return
   }
   if (!state || !current(state) || !props.visible || !state.bridgeReady || state.mode !== 'edit' || state.loading || state.saving) return
-  const frame = iframeEl.value?.getBoundingClientRect?.()
+  const frame = designFrame.value?.getBoundingClientRect?.()
   if (!frame) return
   const event = { pointerId: message.pointerId, button: 1, clientX: frame.left + message.clientX * zoomLevel.value / 100, clientY: frame.top + message.clientY * zoomLevel.value / 100, preventDefault() {} }
   if (message.phase === 'move') { movePan(event, 'frame'); return }
@@ -553,7 +933,7 @@ function clearBridgeTimeout(state) {
 }
 function frameLoaded(event) {
   const state = active.value
-  if (!state?.preview || !iframeEl.value || (event?.target && event.target !== iframeEl.value)) return
+  if (!state?.preview || !designFrame.value || (event?.target && event.target !== designFrame.value)) return
   cancelWheelZoom(); endPan()
   cancelTransform(state)
   clearBridgeTimeout(state)
@@ -588,6 +968,7 @@ async function navigatePreview(href) {
     } else {
       if (!/\.html?$/i.test(path)) throw new Error('静态预览只支持跳转到项目内 HTML 页面；应用路由请使用前端开发服务。')
       state.entryPath = path; state.url = ''
+      state.manualEntryPath = path
       if (!state.entries.some(entry => entry.path === path)) state.entries.push({ path, label: path })
     }
     await loadPreview(state)
@@ -596,7 +977,7 @@ async function navigatePreview(href) {
 function receive(event) {
   const state = active.value
   if (!state) return
-  const message = validateBridgeMessage(event, { iframeWindow: iframeEl.value?.contentWindow, channel: state.channel })
+  const message = validateBridgeMessage(event, { iframeWindow: designFrame.value?.contentWindow, channel: state.channel })
   if (!message) return
   if (message.type === 'ready') { clearBridgeTimeout(state); state.bridgeReady = true; state.bridgeError = ''; syncInteraction(); post('mode', { mode: state.mode }); pushStyles(); refreshLayers() }
   else if (message.type === 'transform') receiveTransform(message)
@@ -606,7 +987,7 @@ function receive(event) {
   }
   else if (message.type === 'layers' && state.mode === 'edit' && props.visible) { state.layers = message.nodes; state.layersTruncated = message.truncated; state.layersLoading = false }
   else if (message.type === 'canvas-wheel' && state.mode === 'edit' && props.visible) {
-    const frame = iframeEl.value?.getBoundingClientRect?.(), viewport = canvasViewport.value?.getBoundingClientRect?.()
+    const frame = designFrame.value?.getBoundingClientRect?.(), viewport = canvasViewport.value?.getBoundingClientRect?.()
     if (frame && viewport) queueWheelZoom(message.deltaY, message.deltaMode ?? 0, { x: frame.left - viewport.left + message.clientX * zoomLevel.value / 100, y: frame.top - viewport.top + message.clientY * zoomLevel.value / 100 })
   }
   else if (message.type === 'shortcut' && state.mode === 'edit' && props.visible) {
@@ -692,10 +1073,24 @@ function undo() { const state = active.value; cancelTransform(state); if (!state
 function redo() { const state = active.value; cancelTransform(state); if (!state || state.historyIndex >= state.history.length - 1) return; state.rules = clone(state.history[++state.historyIndex]); state.aiProposal = null; state.notice = serializeDesignCss(state.rules) === state.savedCss ? '已恢复已保存样式。' : '已重做样式，当前预览尚未保存。'; persistLocal(state); pushStyles(); refreshDraft() }
 async function saveStyles() {
   const state = active.value
-  if (!state || !state.preview || state.saving || state.transformGesture || props.readonly || dirtySource.value || state.stylesheetUnsupported || state.conflict || !dirty.value) return
+  if (!state || !state.preview || state.saving || state.sourceSaving || state.sourceDirty || state.transformGesture || props.readonly || dirtySource.value || state.stylesheetUnsupported || state.conflict || !dirty.value) return
   const css = serializeDesignCss(state.rules), projectId = state.projectId, entryPath = state.loadedEntryPath, channel = state.channel
   state.saving = true; state.notice = ''
   try {
+    if (state.preview.nativeId) {
+      const result = await api.code.saveDesignSourceStyles(projectId, {
+        path: entryPath, view_id: state.preview.nativeId, revision: state.entrySha1, css, expected_sha1: state.sha1,
+      })
+      if (disposed || state.channel !== channel) return
+      state.savedCss = css; state.sha1 = result.visualStyle.sha1 || ''; state.entrySha1 = result.revision
+      state.notice = '当前视图的样式已保存到项目。' + (result.warning || '')
+      persistLocal(state)
+      if (current(state)) {
+        applySource(result)
+        emit('saved', { path: result.visualStyle.path, entry_path: entryPath, changed_paths: result.changed_paths })
+      }
+      return
+    }
     const result = await api.code.saveDesignStyles(projectId, { entry_path: entryPath, css, expected_sha1: state.sha1, expected_entry_sha1: state.entrySha1 })
     if (disposed || state.channel !== channel) return
     state.savedCss = css; state.sha1 = result.sha1; state.entrySha1 = result.entry_sha1 || state.entrySha1; state.stylesheetPath = result.path || state.stylesheetPath
@@ -829,14 +1224,25 @@ function removeCheck(id) { const state = active.value; if (!state) return; state
 function discardAndReload() {
   const state = active.value
   if (!state || state.loading || state.saving) return
+  if (state.preview?.nativeId) {
+    if (state.sourceDirty || state.sourceSaving) return
+    localStorage.removeItem(nativeDraftKey(state, state.preview.nativeId))
+    resetEntryPreview(state)
+    retrySource()
+    return
+  }
   state.recoveredDraft = null
   return loadPreview(state, { discardDraft: true })
 }
 watch(() => props.projectId, projectId => activate(projectId), { immediate: true })
+watch(() => props.activeFilePath, path => {
+  const state = active.value
+  if (props.visible && state?.sourceViews.length && state.sourceContextFile !== path) loadInfo(state)
+})
 watch(() => props.visible, visible => {
   if (!visible) { cancelTransform(); syncInteraction(); return }
   if (!active.value) return
-  if (!active.value.loaded && !active.value.loading) loadInfo(active.value)
+  if (needsEntryDiscovery(active.value)) loadInfo(active.value)
   else if (active.value.preview && !active.value.bridgeReady) frameLoaded()
   else if (active.value.bridgeReady) { post('mode', { mode: active.value.mode }); pushStyles() }
 })
@@ -858,33 +1264,53 @@ onBeforeUnmount(() => { cancelWheelZoom(); cancelTransform(); endPan(); disposed
 <template>
   <section ref="workspaceEl" class="frontend-design" aria-label="前端设计" :class="{ 'panel-hidden': !panelOpen }">
     <div class="source-bar" v-if="active">
-      <label class="entry-label"><UiIcon name="file-code" :size="15" /><select v-model="active.entryPath" aria-label="项目页面入口" :disabled="active.loading || active.saving || transformInProgress"><option value="">选择页面入口</option><option v-for="entry in active.entries" :key="entry.path" :value="entry.path">{{ entry.label || entry.path }}{{ entry.runtime?.requires_dev_server ? ' · 源码入口' : '' }}</option></select></label>
-      <label class="url-label"><UiIcon name="globe" :size="15" /><input v-model="active.url" aria-label="前端开发服务地址" placeholder="开发服务地址，例如 http://127.0.0.1:5173" :disabled="active.loading || active.saving || transformInProgress" @keydown.enter.prevent="loadPreview()" /></label>
-      <button type="button" :disabled="active.loading || active.saving || !active.entryPath" @click="loadPreview()"><UiIcon name="refresh" :size="14" />载入</button>
-      <div class="device-switch" role="group" aria-label="预览宽度"><button type="button" :class="{ active: active.device === 'fluid' }" :aria-pressed="active.device === 'fluid'" @click="setDevice('fluid')">自适应</button><button type="button" :class="{ active: active.device === 'tablet' }" :aria-pressed="active.device === 'tablet'" @click="setDevice('tablet')">平板</button><button type="button" :class="{ active: active.device === 'phone' }" :aria-pressed="active.device === 'phone'" @click="setDevice('phone')">手机</button><DesignViewport :key="active.projectId" :width="frameSize.width" :height="frameSize.height" :custom="active.device === 'custom'" :disabled="active.loading || active.saving || transformInProgress" @change="setViewport" /></div>
+      <label class="entry-label"><UiIcon name="file-code" :size="15" /><span class="source-field-name">入口</span><span class="entry-control">
+        <select :value="entryChoice" aria-label="项目页面入口" :title="sourceView?.path || active.entryPath || browserAddressInput || '选择页面入口'" :disabled="active.loading || active.saving || active.sourceSaving || active.sourceDirty || transformInProgress" @change="changeEntry($event.target.value, $event.target)">
+          <option value="" disabled>选择页面入口</option>
+          <optgroup v-for="[moduleName, views] in sourceGroups" :key="moduleName" :label="'本地界面 · ' + moduleName">
+            <option v-for="view in views" :key="view.id" :value="SOURCE_ENTRY + view.id" :title="view.path">{{ view.title }} · {{ view.kind === 'form' ? '表单' : '列表' }}</option>
+          </optgroup>
+          <option v-for="entry in active.entries.filter(item => !isManualEntry(item))" :key="entry.path" :value="entry.path" :title="entry.path">{{ entry.label || entry.path }}{{ entry.runtime?.requires_dev_server ? ' · 源码入口' : '' }}</option>
+          <optgroup v-if="active.entries.some(isManualEntry)" label="说明与示例">
+            <option v-for="entry in active.entries.filter(isManualEntry)" :key="entry.path" :value="entry.path" :title="entry.path">{{ entry.label || entry.path }}{{ isDocumentationEntry(entry) ? ' · 说明页' : ' · 示例' }}</option>
+          </optgroup>
+          <optgroup label="浏览器入口">
+            <option v-for="entry in active.browserEntries" :key="entry.url" :value="BROWSER_ENTRY + entry.url" :title="entry.url">{{ entry.label }}{{ entry.source ? ' · ' + entry.source : '' }}</option>
+            <option :value="BROWSER_ENTRY">手动填写服务地址</option>
+          </optgroup>
+        </select><span class="entry-chevron" aria-hidden="true"><UiIcon name="chevron-down" :size="14" /></span></span></label>
+      <label v-if="applicationEntrySelected" class="url-label"><UiIcon name="globe" :size="15" /><span class="source-field-name">前端</span><input :value="active.url" aria-label="前端开发服务地址" placeholder="自动识别，也可填写开发服务地址" :disabled="active.loading || active.saving || transformInProgress" @input="editAddress('url', $event.target.value)" @keydown.enter.prevent="loadPreview()" /></label>
+      <button v-if="active.entryPath" type="button" :disabled="active.loading || active.saving" @click="loadPreview()"><UiIcon name="refresh" :size="14" />载入</button>
+      <div v-if="hasWorkbench" class="device-switch" role="group" aria-label="预览宽度"><button type="button" :class="{ active: active.device === 'fluid' }" :aria-pressed="active.device === 'fluid'" @click="setDevice('fluid')">自适应</button><button type="button" :class="{ active: active.device === 'tablet' }" :aria-pressed="active.device === 'tablet'" @click="setDevice('tablet')">平板</button><button type="button" :class="{ active: active.device === 'phone' }" :aria-pressed="active.device === 'phone'" @click="setDevice('phone')">手机</button><DesignViewport :key="active.projectId" :width="frameSize.width" :height="frameSize.height" :custom="active.device === 'custom'" :disabled="active.loading || active.saving || transformInProgress" @change="setViewport" /></div>
       <div v-show="visible" class="design-toolbar" role="group" aria-label="页面操作">
+        <button v-if="!applicationEntrySelected" type="button" :disabled="active.loading || active.saving || active.sourceDirty || active.sourceSaving || transformInProgress" @click="loadInfo(active, { automatic: true })"><UiIcon name="refresh" :size="14" />重新识别</button>
         <span class="design-status" role="status" :title="statusLabel" :class="{ dirty, conflict: active?.conflict }">{{ statusLabel }}</span>
-        <div class="header-actions">
+        <div v-if="hasWorkbench" class="header-actions">
           <div class="mode-switch" role="group" aria-label="页面模式"><button type="button" :class="{ active: active?.mode === 'acceptance' }" :aria-pressed="active?.mode === 'acceptance'" @click="setMode('acceptance')"><UiIcon name="audit" :size="15" />验收</button><button type="button" :class="{ active: active?.mode === 'edit' }" :aria-pressed="active?.mode === 'edit'" @click="setMode('edit')"><UiIcon name="edit" :size="15" />编辑</button></div>
           <button type="button" class="icon-button" title="撤销样式" aria-label="撤销样式" :disabled="!undoAvailable || active?.saving" @click="undo"><UiIcon name="undo" :size="17" /></button><button type="button" class="icon-button" title="重做样式" aria-label="重做样式" :disabled="!redoAvailable || active?.saving" @click="redo"><UiIcon name="redo" :size="17" /></button>
-          <button type="button" class="save-button" :disabled="!dirty || readonly || dirtySource || !active?.preview || active?.saving || transformInProgress || active?.conflict || active?.stylesheetUnsupported" @click="saveStyles"><UiIcon name="check" :size="15" />{{ active?.saving ? '保存中…' : '保存样式' }}</button>
+          <button type="button" class="save-button" :title="active.sourceDirty ? '请先保存布局，再保存样式' : '保存当前页面的样式'" :disabled="active.sourceDirty || active.sourceSaving || !dirty || readonly || dirtySource || !active?.preview || active?.saving || transformInProgress || active?.conflict || active?.stylesheetUnsupported" @click="saveStyles"><UiIcon name="check" :size="15" />{{ active?.saving ? '保存中…' : '保存样式' }}</button>
         </div>
       </div>
     </div>
-    <div class="api-bar" v-if="active">
-      <label class="api-url-label"><span>项目接口</span><input v-model="active.apiUrl" aria-label="项目接口服务地址" placeholder="可选，例如 http://127.0.0.1:8080/api/" :disabled="active.loading || active.saving || transformInProgress" @keydown.enter.prevent="loadPreview()" /></label>
+    <div class="api-bar" v-if="active && applicationEntrySelected">
+      <label class="api-url-label"><span>项目接口</span><input :value="active.apiUrl" aria-label="项目接口服务地址" placeholder="自动识别，也可填写后端接口地址" :disabled="active.loading || active.saving || transformInProgress" @input="editAddress('apiUrl', $event.target.value)" @keydown.enter.prevent="loadPreview()" /></label>
       <button type="button" :disabled="active.loading || active.saving || !active.entryPath || !active.apiUrl.trim()" @click="loadPreview()">连接接口</button>
-      <button type="button" v-if="suggestedApi && !active.apiUrl" :disabled="active.loading || active.saving || transformInProgress" :title="suggestedApi" @click="connectSuggestedApi">使用建议接口</button>
+      <button type="button" v-if="suggestedApi && active.apiUrl !== suggestedApi" :disabled="active.loading || active.saving || transformInProgress" :title="suggestedApi" @click="connectSuggestedApi">使用识别接口</button>
       <button type="button" v-if="active.preview?.api_proxy_url" :disabled="active.loading || active.saving || transformInProgress" @click="disconnectApi">断开接口</button>
       <span class="api-help">{{ active.preview?.api_proxy_url ? '已配置项目接口 · 只读 GET/HEAD' : '页面数据需要项目接口；连接后只读 GET/HEAD' }}</span>
     </div>
+    <div v-if="active && applicationEntrySelected" class="address-discovery" role="status" aria-label="项目地址识别结果">
+      <span :title="frontendAddressNote"><UiIcon name="globe" :size="12" />前端：{{ frontendAddressNote }}</span>
+      <span :title="apiAddressNote"><UiIcon name="code" :size="12" />接口：{{ apiAddressNote }}</span>
+      <button type="button" :disabled="active.loading || active.saving || transformInProgress" @click="loadInfo(active, { automatic: true })"><UiIcon name="refresh" :size="12" />重新识别</button>
+    </div>
     <div class="design-body" v-if="active" :class="{ 'editing-workspace': active.mode === 'edit' }">
       <DesignLayers v-if="active.mode === 'edit' && layersOpen" class="layer-tree-panel" :layers="active.layers || []" :selected-selector="selected?.selector || ''" :loading="active.layersLoading" :truncated="active.layersTruncated" :disabled="!active.bridgeReady || active.loading || active.saving || transformInProgress" @select="selectLayer" @refresh="refreshLayers" />
-      <nav v-if="active.mode === 'acceptance'" class="tool-rail" aria-label="设计工具">
+      <nav v-if="(!sourceView || nativeWorkbench) && active.mode === 'acceptance'" class="tool-rail" aria-label="设计工具">
         <button type="button" class="rail-toggle" title="显示或收起属性面板" aria-label="显示或收起属性面板" :aria-expanded="panelOpen" @click="panelOpen = !panelOpen"><UiIcon name="panel-left" :size="19" /></button>
         <button type="button" class="active" title="功能验收" aria-label="功能验收" @click="panelOpen = true"><UiIcon name="audit" :size="20" /></button>
       </nav>
-      <aside class="properties-panel" :class="{ 'acceptance-panel': active.mode === 'acceptance' }" v-show="panelOpen" :aria-label="active.mode === 'edit' ? '元素属性' : '功能验收'">
+      <aside v-if="!sourceView || nativeWorkbench" class="properties-panel" :class="{ 'acceptance-panel': active.mode === 'acceptance' }" v-show="panelOpen" :aria-label="active.mode === 'edit' ? '元素属性' : '功能验收'">
         <template v-if="active.mode === 'acceptance'">
           <DesignAcceptance :key="active.projectId" :checks="active.checks" :disabled="active.loading || active.saving || transformInProgress" @add="addCheck" @add-batch="addChecks" @update="updateCheck" @state="changeCheckState" @remove="removeCheck" @export-report="exportChecks" />
         </template>
@@ -904,9 +1330,10 @@ onBeforeUnmount(() => { cancelWheelZoom(); cancelTransform(); endPan(); disposed
         </template>
       </aside>
       <main class="design-canvas" aria-label="前端页面画布">
-        <div class="canvas-caption">
+        <div v-if="!sourceView || nativeWorkbench" class="canvas-caption">
           <div v-if="active.mode === 'edit'" class="canvas-selection-tools" role="group" aria-label="画布工具"><button type="button" :aria-pressed="layersOpen" title="显示或收起图层" @click="toggleLayers"><UiIcon name="layers" :size="14" />图层</button><button type="button" :aria-pressed="active.canvasTool === 'select'" :class="{ active: active.canvasTool === 'select' }" title="选择工具 · V" @click="active.canvasTool = 'select'">选择</button><button type="button" :aria-pressed="active.canvasTool === 'pan'" :class="{ active: active.canvasTool === 'pan' }" title="平移工具 · H，或按住空格拖动" @click="active.canvasTool = 'pan'">平移</button><button type="button" :aria-pressed="panelOpen" @click="toggleProperties">属性</button></div>
-          <span v-else>验收模式 · 页面可交互</span>
+          <span v-else-if="isDocumentationEntry(selectedEntry)">验收模式 · 说明页</span>
+          <span v-else>{{ active.preview && !browserEntrySelected ? '验收模式 · 页面可交互' : '验收模式' }}</span>
           <div v-if="active.preview" class="canvas-zoom" role="group" aria-label="画布缩放"><button type="button" :disabled="zoomLevel <= 25" aria-label="缩小画布" @click="setZoom(stepZoom(zoomLevel, -1))">缩小</button><select :value="zoomLevel" aria-label="画布缩放比例" @change="setZoom(Number($event.target.value))"><option v-if="!zoomPresets.includes(zoomLevel)" :value="zoomLevel">{{ Math.round(zoomLevel) }}%</option><option v-for="value in zoomPresets" :key="value" :value="value">{{ value }}%</option></select><button type="button" :disabled="zoomLevel >= 200" aria-label="放大画布" @click="setZoom(stepZoom(zoomLevel, 1))">放大</button><button type="button" title="适应画布 · Shift+1" @click="fitCanvas">适应</button><button type="button" title="实际尺寸" @click="setZoom(100)">1:1</button><button v-if="active.mode === 'edit'" type="button" :disabled="!selected" title="聚焦选中元素 · Shift+2" @click="focusSelection">选中</button></div>
           <details v-if="active.mode === 'edit'" class="canvas-help" @keydown.esc.prevent.stop="$event.currentTarget.open = false; endPan(); cancelTransform()">
             <summary>快捷键</summary>
@@ -917,18 +1344,39 @@ onBeforeUnmount(() => { cancelWheelZoom(); cancelTransform(); endPan(); disposed
             </div>
           </details>
         </div>
-        <div v-if="active.notice || active.conflict || active.stylesheetUnsupported || readonly || dirtySource" class="design-notice" role="status"><span>{{ dirtySource ? '入口或设计样式文件在编辑器中有未保存修改，请先保存编辑器草稿。' : active.stylesheetUnsupported ? '现有设计样式文件含非受控内容，为保护原样式暂不能覆盖保存。' : active.notice || (readonly ? '当前只读，可预览样式；保存需要可写权限。' : '') }}</span><button v-if="dirty || active.conflict" type="button" :disabled="active.loading || active.saving || transformInProgress" @click="discardAndReload">放弃草稿并重载</button></div>
-        <div v-if="active.loadError" class="canvas-state error-state" role="alert"><UiIcon name="warning" :size="30" /><strong>页面载入失败</strong><p>{{ active.loadError }}</p><button type="button" :disabled="active.loading" @click="retry">重试</button></div>
-        <div v-else-if="active.serviceRequired" class="canvas-state service-state" role="status"><UiIcon name="globe" :size="30" /><strong>此页面需要前端开发服务</strong><p>{{ entryRuntime?.reason || '所选页面引用未编译源码，需要由项目的前端服务编译后预览。' }}</p><dl v-if="entryRuntime?.source_entry || entryRuntime?.command"><template v-if="entryRuntime?.source_entry"><dt>源码入口</dt><dd><code>{{ entryRuntime.source_entry }}</code></dd></template><template v-if="entryRuntime?.command"><dt>运行目录</dt><dd><code>{{ entryRuntime.working_dir || '.' }}</code></dd><dt>启动命令</dt><dd><code>{{ entryRuntime.command }}</code></dd></template></dl><p>在联调面板启动前后端服务，或填写已启动的前端地址并载入。</p><button type="button" class="primary" @click="emit('integration')">配置前后端联调</button><button v-if="suggestedService" type="button" class="primary" :disabled="active.loading || active.saving || transformInProgress" @click="connectSuggestedService">连接开发服务</button><code v-if="suggestedService" class="service-address">{{ suggestedService }}</code><p v-if="suggestedService" class="service-footnote">地址来自项目配置，连接时会检查服务是否可用。</p></div>
-        <div v-else-if="active.loading && !active.preview" class="canvas-state" role="status"><span class="design-spinner" /><strong>正在读取项目页面…</strong></div>
-        <div v-else-if="!active.preview" class="canvas-state"><UiIcon name="code" :size="32" /><strong>{{ active.loaded && !active.entries.length ? '当前项目没有 HTML 入口' : '载入你的前端页面' }}</strong><p>{{ active.loaded && !active.entries.length ? '请先在项目中创建或加入前端 index.html，再重新读取入口。' : '选择项目 HTML 入口；Vue、React 等项目还需填写已运行的前端服务地址。' }}</p><p>画布展示实际页面，保存样式会关联到所选 HTML 入口。</p><button type="button" @click="loadInfo()">重新读取页面入口</button></div>
-        <div v-else class="canvas-viewport" @wheel="onCanvasWheel"><div ref="canvasViewport" class="canvas-scroll" :class="{ 'hand-tool': panToolActive, 'is-panning': panning }" tabindex="0" aria-label="可缩放画布" @pointerdown="beginPan" @pointermove="movePan" @pointerup="endPan" @pointercancel="endPan" @lostpointercapture="endPan"><div class="canvas-stage" :style="canvasStageStyle"><div class="page-frame" :class="active.device" :style="canvasStyle"><div class="page-frame-heading"><span class="window-dots"><i /><i /><i /></span><span>{{ sourceLabel }} · {{ active.loadedEntryPath || active.loadedUrl }}</span><span>{{ active.mode === 'edit' ? '选择元素' : '交互测试' }}</span></div><iframe ref="iframeEl" :key="active.channel" :srcdoc="active.document" sandbox="allow-scripts allow-forms allow-modals" referrerpolicy="no-referrer" title="前端设计预览" @load="frameLoaded" /></div></div></div><div v-if="panToolActive || panning" ref="panShieldEl" class="canvas-pan-shield" :class="{ dragging: panning }" aria-label="拖动画布平移" @pointerdown="beginPan" @pointermove="movePan" @pointerup="endPan" @pointercancel="endPan" @lostpointercapture="endPan" /></div>
+        <div v-if="(!sourceView || nativeWorkbench) && (active.notice || (active.sourceDirty && dirty) || active.conflict || active.stylesheetUnsupported || (hasWorkbench && readonly) || dirtySource)" class="design-notice" role="status"><span>{{ dirtySource ? '入口或设计样式文件在编辑器中有未保存修改，请先保存编辑器草稿。' : active.sourceDirty && dirty ? '布局和样式均有修改，请先保存布局，再保存样式。' : active.stylesheetUnsupported ? '现有设计样式文件含非受控内容，为保护原样式暂不能覆盖保存。' : active.notice || (readonly ? '当前只读，可预览样式；保存需要可写权限。' : '') }}</span><button v-if="dirty || active.conflict" type="button" :disabled="active.sourceDirty || active.sourceSaving || active.loading || active.saving || transformInProgress" @click="discardAndReload">放弃草稿并重载</button></div>
+        <div v-if="active.sourceCatalogError" class="design-notice" role="status">{{ active.sourceCatalogError }} 可重新识别。</div>
+        <div v-if="sourceView" ref="sourceToolsEl" class="source-layout-tools" />
+        <div v-if="!sourceView && active.loadError" class="canvas-state error-state" role="alert"><UiIcon name="warning" :size="30" /><strong>页面载入失败</strong><p>{{ active.loadError }}</p><button type="button" :disabled="active.loading" @click="retry">重试</button></div>
+        <div v-else-if="!sourceView && active.serviceRequired" class="canvas-state service-state" role="status"><UiIcon name="globe" :size="30" /><strong>此页面需要前端开发服务</strong><p>{{ entryRuntime?.reason || '所选页面引用未编译源码，需要由项目的前端服务编译后预览。' }}</p><dl v-if="entryRuntime?.source_entry || entryRuntime?.command"><template v-if="entryRuntime?.source_entry"><dt>源码入口</dt><dd><code>{{ entryRuntime.source_entry }}</code></dd></template><template v-if="entryRuntime?.command"><dt>运行目录</dt><dd><code>{{ entryRuntime.working_dir || '.' }}</code></dd><dt>启动命令</dt><dd><code>{{ entryRuntime.command }}</code></dd></template></dl><p>在联调面板启动前后端服务，或填写已启动的前端地址并载入。</p><button type="button" class="primary" @click="emit('integration')">配置前后端联调</button><button v-if="suggestedService" type="button" class="primary" :disabled="active.loading || active.saving || transformInProgress" @click="connectSuggestedService">连接开发服务</button><code v-if="suggestedService" class="service-address">{{ suggestedService }}</code><p v-if="suggestedService" class="service-footnote">地址来自项目配置，连接时会检查服务是否可用。</p></div>
+        <div v-else-if="!sourceView && active.loading && !active.preview" class="canvas-state" role="status"><span class="design-spinner" /><strong>正在读取项目页面…</strong></div>
+        <template v-else-if="browserEntrySelected">
+          <div class="canvas-state service-state browser-service-state" :class="{ 'embedded-service-header': canEmbedService }">
+            <UiIcon name="globe" :size="canEmbedService ? 18 : 30" />
+            <h2>{{ chosenBrowserEntry ? '已识别项目入口' : '在浏览器打开项目页面' }}</h2>
+            <label for="design-browser-address">本机服务地址</label>
+            <input id="design-browser-address" type="url" :value="browserAddressInput" placeholder="http://localhost:3000/" maxlength="4096" :aria-invalid="!!browserAddressInput && !browserUrl" aria-describedby="design-browser-hint" @input="editBrowserAddress($event.target.value)" />
+            <p id="design-browser-hint" role="status">{{ browserHint }}</p>
+            <p v-if="chosenBrowserEntry?.source">地址来源 · {{ chosenBrowserEntry.source }}</p>
+            <p v-if="active.browserError" role="alert">{{ active.browserError }}</p>
+            <div class="browser-service-actions">
+              <a class="browser-open-action" role="link" :href="browserUrl || undefined" :aria-disabled="!browserUrl" target="_blank" rel="noopener noreferrer" @click="openBrowser">在浏览器打开</a>
+              <button type="button" @click="emit('integration')">打开联调</button>
+            </div>
+          </div>
+          <iframe v-if="canEmbedService" :key="browserUrl" class="project-service-preview" :src="browserUrl" title="项目服务预览" sandbox="allow-scripts" referrerpolicy="no-referrer" />
+        </template>
+        <div v-else-if="!sourceView && !active.preview" class="canvas-state"><UiIcon name="code" :size="32" /><strong>选择项目页面入口</strong><p>{{ active.browserEntries.length > 1 ? '识别到多个本机服务，请在上方选择要打开的入口。' : active.entries.some(isManualEntry) ? '当前只找到说明或示例页面。可以从入口列表查看，或填写项目的运行地址。' : '从上方选择 HTML 页面，或填写已运行的本机服务地址。' }}</p><button type="button" @click="changeEntry(BROWSER_ENTRY)">填写服务地址</button></div>
+        <div v-else class="canvas-viewport" @wheel="onCanvasWheel"><div ref="canvasViewport" class="canvas-scroll" :class="{ 'hand-tool': panToolActive, 'is-panning': panning }" tabindex="0" aria-label="可缩放画布" @pointerdown="beginPan" @pointermove="movePan" @pointerup="endPan" @pointercancel="endPan" @lostpointercapture="endPan"><div class="canvas-stage" :style="canvasStageStyle"><div class="page-frame" :class="[active.device, { 'native-frame': nativeWorkbench }]" :style="canvasStyle">
+          <DesignSourceLayout ref="sourceLayoutEl" v-if="sourceView" :key="active.projectId" :project-id="active.projectId" :views="active.sourceViews" :selected-id="sourceView.id" :revision="sourceRevision" :nodes="sourceNodes" :native="sourceNative" :loading="sourceLoading" :error="sourceError" :readonly="readonly || active.saving" :mode="nativeWorkbench ? active.mode : 'edit'" :design-channel="active.channel" :scope-class="sourceVisual?.scope || ''" :toolbar-target="sourceToolsEl" @design-frame="bindSourceFrame" :dirty-source="dirtyLayoutFile" :visible="visible" :show-selector="false" @dirty-change="active.sourceDirty = $event" @saving-change="active.sourceSaving = $event" @saved="onSourceSaved" @retry="retrySource" />
+          <template v-else><div class="page-frame-heading"><span class="window-dots"><i /><i /><i /></span><span>{{ sourceLabel }} · {{ active.loadedEntryPath || active.loadedUrl }}</span><span>{{ active.mode === 'edit' ? '选择元素' : '交互测试' }}</span></div><iframe ref="iframeEl" :key="active.channel" :srcdoc="active.document" sandbox="allow-scripts allow-forms allow-modals" referrerpolicy="no-referrer" title="前端设计预览" @load="frameLoaded" /></template>
+        </div></div></div><div v-if="panToolActive || panning" ref="panShieldEl" class="canvas-pan-shield" :class="{ dragging: panning }" aria-label="拖动画布平移" @pointerdown="beginPan" @pointermove="movePan" @pointerup="endPan" @pointercancel="endPan" @lostpointercapture="endPan" /></div>
         <div v-if="active.loading && active.preview" class="canvas-loading" role="status"><span class="design-spinner" />正在重新载入页面…</div>
         <div v-if="active.pageError || active.bridgeError" class="bridge-notice" role="alert"><span>{{ active.pageError || active.bridgeError }}</span><details v-if="active.pageErrors.length > 1"><summary>查看 {{ active.pageErrors.length }} 项页面错误</summary><ul><li v-for="item in active.pageErrors" :key="item.key">{{ item.message }}<code v-if="item.kind === 'runtime' && item.location">（{{ item.location }}）</code></li></ul></details></div>
       </main>
     </div>
     <div v-else class="canvas-state"><p>打开项目后可使用前端设计。</p></div>
-    <footer class="design-footer"><span><i :class="{ connected: active?.bridgeReady }" />{{ active?.bridgeReady ? '画布已连接' : '画布未连接' }}</span><span>{{ rules.length }} 组样式修改</span><span v-if="active?.mode === 'edit'">{{ (active.layers || []).length }} 图层 · {{ frameSize.width }} × {{ frameSize.height }} · {{ Math.round(zoomLevel) }}%</span><span v-if="active?.mode === 'edit'" class="canvas-key-hint" title="V 选择 · H/空格平移 · Esc 取消调整">拖动移动 · 边角缩放 · Esc 取消</span><code v-if="active?.stylesheetPath" :title="active.stylesheetPath">{{ active.stylesheetPath }}</code></footer>
+    <footer v-if="hasWorkbench" class="design-footer"><span><i :class="{ connected: active?.bridgeReady }" />{{ active?.bridgeReady ? '画布已连接' : '画布未连接' }}</span><span>{{ rules.length }} 组样式修改</span><span v-if="active?.mode === 'edit'">{{ (active.layers || []).length }} 图层 · {{ frameSize.width }} × {{ frameSize.height }} · {{ Math.round(zoomLevel) }}%</span><span v-if="active?.mode === 'edit'" class="canvas-key-hint" title="V 选择 · H/空格平移 · Esc 取消调整">拖动移动 · 边角缩放 · Esc 取消</span><code v-if="active?.stylesheetPath" :title="active.stylesheetPath">{{ active.stylesheetPath }}</code></footer>
   </section>
 </template>
 
@@ -947,6 +1395,36 @@ onBeforeUnmount(() => { cancelWheelZoom(); cancelTransform(); endPan(); disposed
 .api-url-label > span { color: var(--muted); flex: none; }
 .api-url-label input { min-width: 0; width: 100%; border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px; background: var(--panel); color: var(--text); font: inherit; }
 .api-help { color: var(--muted); overflow-wrap: anywhere; font-size: var(--fs-2xs, 11px); }
+.canvas-state.service-state { min-height: 0; justify-content: flex-start; justify-content: safe center; overscroll-behavior: contain; }
+.canvas-state.service-state > * { flex-shrink: 0; max-width: 100%; }
+.browser-service-state h2 { margin: 0; color: var(--text); font-size: var(--fs-md, 14px); }
+.browser-service-state label { color: var(--text); font-weight: 600; }
+.browser-service-state input { width: min(340px, 100%); min-width: 0; font-size: inherit; }
+.browser-service-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.browser-service-state.embedded-service-header { flex: none; flex-flow: row wrap; justify-content: flex-start; gap: 6px 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--panel); font-size: var(--fs-xs, 12px); }
+.embedded-service-header input { width: min(230px, 100%); }
+.project-service-preview { flex: 1; min-height: 0; width: 100%; border: 0; background: var(--panel); }
+.browser-open-action { display: inline-flex; align-items: center; min-height: 28px; padding: 4px 10px; border: 1px solid var(--accent); border-radius: 5px; background: var(--accent); color: var(--on-accent); text-decoration: none; }
+.browser-open-action:hover:not([aria-disabled="true"]) { background: var(--accent-hover); border-color: var(--accent-hover); }
+.browser-open-action[aria-disabled="true"] { opacity: .5; cursor: default; }
+.source-bar,.api-bar { background: var(--panel); gap: 8px 12px; }
+.source-bar .entry-label { flex: 0 1 290px; max-width: min(100%, 380px); }
+.source-bar .url-label { flex: 1 1 320px; max-width: 560px; }
+.source-field-name { flex: none; color: var(--muted); }
+.source-bar input,.source-bar select,.api-url-label input { flex: 1 1 0; width: 0; min-height: 32px; height: 32px; }
+/* base-select exposes the selected text as layout content. Constrain the closed
+   control independently from its wrapping, fully readable picker options. */
+.entry-control { display: block; position: relative; flex: 1 1 0; min-width: 0; }
+.source-bar .entry-label select { display: block; width: 100%; padding-right: 28px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.source-bar .entry-label select::picker-icon { display: none; }
+.entry-chevron { position: absolute; inset: 1px 1px 1px auto; display: flex; align-items: center; justify-content: center; width: 27px; border-radius: 0 4px 4px 0; background: var(--panel); color: var(--muted); pointer-events: none; }
+.entry-control:has(select:open) .entry-chevron { color: var(--accent); }
+.entry-control:has(select:open) .entry-chevron svg { transform: rotate(180deg); }
+.source-bar > button,.api-bar > button { min-height: 32px; }
+.address-discovery { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 18px; min-width: 0; padding: 5px 12px; background: var(--panel); border-bottom: 1px solid var(--border); color: var(--muted); font-size: var(--fs-2xs, 11px); }
+.address-discovery > span { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.address-discovery svg { flex: none; }
+.address-discovery button { margin-left: auto; min-height: 24px; padding: 2px 5px; font-size: inherit; border-color: transparent; }
 @keyframes design-spin { to { transform: rotate(360deg); } }
 .design-toolbar { display: flex; align-items: center; gap: 10px; flex: 0 1 auto; min-width: 0; max-width: 100%; margin-left: auto; padding-left: 10px; border-left: 1px solid var(--border); }
 .design-toolbar .design-status { flex: none; max-width: 140px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -988,6 +1466,7 @@ onBeforeUnmount(() => { cancelWheelZoom(); cancelTransform(); endPan(); disposed
 .canvas-scroll { position: absolute; inset: 0; display: block; padding: 24px; overflow: auto; overscroll-behavior: contain; }
 .canvas-stage { position: relative; min-height: 0; margin: 0 auto; }
 .canvas-stage .page-frame { position: absolute; left: 0; top: 0; min-height: 0; min-width: 0; margin: 0; box-sizing: border-box; }
+.page-frame.native-frame, .native-frame :deep(.source-sheet) { border-inline-width: 0; }
 .canvas-stage .page-frame iframe { min-height: 0; }
 .canvas-scroll.hand-tool,.canvas-pan-shield { cursor: grab; }
 .canvas-scroll.is-panning,.canvas-pan-shield.dragging { cursor: grabbing; }
@@ -1005,5 +1484,13 @@ onBeforeUnmount(() => { cancelWheelZoom(); cancelTransform(); endPan(); disposed
   .canvas-zoom { margin-left: 0; }
   .source-bar .design-toolbar { margin-left: 0; padding-left: 0; border-left: 0; flex-wrap: wrap; }
   .api-help { display: none; }
+  .source-bar .entry-label,.source-bar .url-label { flex: 1 1 100%; max-width: none; }
+  .source-bar .device-switch { max-width: 100%; flex-wrap: wrap; }
+  .source-bar .design-toolbar { width: 100%; gap: 6px; }
+  .source-bar .header-actions { flex-wrap: wrap; min-width: 0; }
+  .api-url-label { flex: 1 1 100%; }
+  .address-discovery { gap: 5px 10px; }
+  .address-discovery > span { flex: 1 1 100%; }
+  .address-discovery button { margin-left: 0; }
 }
 </style>

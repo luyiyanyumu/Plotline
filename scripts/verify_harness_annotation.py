@@ -24,11 +24,7 @@ import time
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-SOURCE = "backend/src/main/java/org/dyh/learnhub/ai/AgentChatProgress.java"
-DEFAULT_PROJECT = Path("C:/Users/dyh/WorkBuddy/2026-09-07-15-46-17/learn-hub")
-DEFAULT_TRANSCRIPT = Path.home() / ".code-agent/transcripts/s_aa7ea443353c1664.jsonl"
 COMPILE = "cd backend && mvn -o -q compile -DskipTests"
-JAVA21 = Path("C:/Users/dyh/dev/tools/jdk-21.0.12.1+1")
 READ_NAMES = {"read_file", "grep", "glob", "list_dir", "code_map", "code_search", "code_symbols", "git_diff", "git_status"}
 WRITE_NAMES = {"edit_file", "edit_many", "write_file"}
 
@@ -41,10 +37,32 @@ def source_manifest(workspace):
     return {p.relative_to(workspace).as_posix(): sha(p) for p in sorted((workspace / "backend/src/main/java").rglob("*.java"))} | {"backend/pom.xml": sha(workspace / "backend/pom.xml")}
 
 
-def setup_java():
-    if (JAVA21 / "bin/java.exe").is_file():
-        os.environ["JAVA_HOME"] = str(JAVA21)
-        os.environ["PATH"] = str(JAVA21 / "bin") + os.pathsep + os.environ.get("PATH", "")
+def configure_toolchain(java_home):
+    from code_agent.sandbox.executor import find_bash
+
+    if java_home:
+        home = java_home.expanduser().resolve()
+        compiler = "javac.exe" if os.name == "nt" else "javac"
+        if not (home / "bin" / compiler).is_file():
+            raise ValueError("--java-home / JAVA_HOME must point to a JDK directory containing bin/javac")
+        os.environ["JAVA_HOME"] = str(home)
+        os.environ["PATH"] = str(home / "bin") + os.pathsep + os.environ.get("PATH", "")
+    if not shutil.which("javac"):
+        raise ValueError("JDK not found. Install the JDK required by backend/pom.xml and set JAVA_HOME.")
+    if not shutil.which("mvn"):
+        raise ValueError("Maven not found. Install Maven, add mvn to PATH and cache the project's dependencies for offline compilation.")
+    if not shutil.which(find_bash() or ""):
+        raise ValueError("Bash not found. Install Bash (Git Bash on Windows) or set CODE_AGENT_BASH to its executable.")
+
+
+def target_source(project, source):
+    if not source or Path(source).is_absolute():
+        raise ValueError("--source must be a path relative to the project")
+    file = (project / source).resolve()
+    allowed = project / "backend/src/main/java"
+    if file.suffix != ".java" or not file.is_relative_to(allowed) or not file.is_file():
+        raise ValueError("--source must identify an existing Java file under backend/src/main/java")
+    return file.relative_to(project).as_posix()
 
 
 def compile_project(workspace, output):
@@ -60,11 +78,14 @@ def compile_project(workspace, output):
         return {"exit_code": None, "timeout": True, "seconds": round(time.monotonic() - started, 3)}
 
 
-def original_task(transcript):
+def original_task(transcript, source_seq):
     events = [json.loads(line) for line in transcript.read_text(encoding="utf-8").splitlines() if line.strip()]
-    user = next(row for row in events if row["type"] == "user_message")
-    result = next(row for row in events if row["seq"] == 6 and row["type"] == "tool_result")
-    done = next(row for row in events if row["type"] == "done")
+    try:
+        user = next(row for row in events if row["type"] == "user_message")
+        result = next(row for row in events if row["seq"] == source_seq and row["type"] == "tool_result")
+        done = next(row for row in events if row["type"] == "done")
+    except StopIteration:
+        raise ValueError("Transcript needs a user_message, a done event and a tool_result with the original Java text at --source-seq") from None
     return result["payload"]["result"], user["payload"], {
         "session_id": transcript.stem, "source_chars": len(result["payload"]["result"]),
         "turns": done["payload"]["turns"], "tool_calls": sum(row["type"] == "tool_use" for row in events),
@@ -72,7 +93,8 @@ def original_task(transcript):
     }
 
 
-def prepare(project, transcript, output_dir):
+def prepare(project, transcript, source, source_seq, output_dir):
+    original, task, baseline = original_task(transcript, source_seq)
     output_dir.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("annotation-%Y%m%d-%H%M%S-"), dir=output_dir)).resolve()
     workspace = root / "workspace"
@@ -82,12 +104,11 @@ def prepare(project, transcript, output_dir):
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, destination)
     shutil.copy2(project / "backend/pom.xml", workspace / "backend/pom.xml")
-    original, task, baseline = original_task(transcript)
     actual_before = source_manifest(project)
     (root / "original.java").write_text(original, encoding="utf-8", newline="")
-    (workspace / SOURCE).write_text(original, encoding="utf-8", newline="")
+    (workspace / source).write_text(original, encoding="utf-8", newline="")
     initial = source_manifest(workspace)
-    report = {"root": str(root), "project": str(project), "source": SOURCE,
+    report = {"root": str(root), "project": str(project), "source": source,
               "original_task": task, "recorded_baseline": baseline,
               "initial": initial, "original_project_manifest": actual_before,
               "copied_java_files": len(initial) - 1,
@@ -105,7 +126,7 @@ def java_tokens(text):
     return [m[0] for m in pattern.finditer(text) if not re.match(r"\s|//|/\*", m[0])]
 
 
-def chinese_coverage(original, current):
+def chinese_coverage(original, current, class_name):
     declaration = re.compile(r"^    (?:(?:public|private|protected|static|final|synchronized|abstract)\s+)*(?:[\w$][\w$<>,\[\].? ]*\s+)?([\w$]+)\s*\(", re.M)
     expected = [(m[1], original[m.start():original.find("\n", m.start())]) for m in declaration.finditer(original)]
     missing = []
@@ -115,7 +136,10 @@ def chinese_coverage(original, current):
         comment = prefix[prefix.rfind("/*"):] if prefix.endswith("*/") else (re.search(r"(?:^|\n)((?:[ \t]*//[^\n]*\n?)+)$", prefix) or [None, ""])[1]
         if not re.search(r"[\u4e00-\u9fff]", comment):
             missing.append(name)
-    class_prefix = current[:current.find("final class AgentChatProgress")].rstrip()
+    declared_class = re.search(
+        r"(?m)^\s*(?:(?:public|protected|private|abstract|final|static|strictfp|sealed|non-sealed)\s+)*class\s+"
+        + re.escape(class_name) + r"\b", current)
+    class_prefix = current[:declared_class.start()].rstrip() if declared_class else ""
     class_comment = class_prefix[class_prefix.rfind("/*"):] if class_prefix.endswith("*/") else ""
     return {"methods": len(expected), "missing_methods": missing, "class_has_chinese": bool(re.search(r"[\u4e00-\u9fff]", class_comment))}
 
@@ -163,6 +187,7 @@ async def run_live(root, timeout, max_turns):
 
     prepared = json.loads((root / "prepared.json").read_text(encoding="utf-8"))
     workspace = root / "workspace"
+    source = target_source(workspace, prepared["source"])
     if prepared["baseline_compile"]["exit_code"] != 0 or source_manifest(workspace) != prepared["initial"]:
         raise ValueError("A successful unchanged preparation is required; prepare a fresh run")
     router, delegate, model = resolve_probe_provider(workspace, live=True)
@@ -192,7 +217,7 @@ async def run_live(root, timeout, max_turns):
     class ScopePolicy:
         def evaluate(self, arguments, ctx):
             entries = arguments.get("edits", [arguments])
-            allowed = bool(entries) and all((Path(ctx.workspace) / e.get("path", "")).resolve() == (workspace / SOURCE).resolve() for e in entries)
+            allowed = bool(entries) and all((Path(ctx.workspace) / e.get("path", "")).resolve() == (workspace / source).resolve() for e in entries)
             return PolicyResult(Decision.allow if allowed else Decision.deny, "仅允许修改原任务目标文件")
 
     class ShellPolicy:
@@ -221,7 +246,7 @@ async def run_live(root, timeout, max_turns):
     manager = SessionManager(transcript, sessions, ApprovalRepo(database), router, registry,
                              workspaces_root=root / "workspaces", project_repo=projects, code_intel=intel,
                              extra_policies={**{name: ScopePolicy() for name in WRITE_NAMES}, "bash": ShellPolicy()},
-                             system_suffix=f"当前是隔离验证副本。只修改 {SOURCE} 的注释，不改逻辑；其他文件只读。验证命令为 `{COMPILE}`，前台执行，timeout=180；工具返回编译真实退出码，不需要额外 echo。")
+                             system_suffix=f"当前是隔离验证副本。只修改 {source} 的注释，不改逻辑；其他文件只读。验证命令为 `{COMPILE}`，前台执行，timeout=180；工具返回编译真实退出码，不需要额外 echo。")
     team = ProjectTeam(manager)
     manager.agent_team = team
     register_agent_team_tools(registry, team)
@@ -230,7 +255,7 @@ async def run_live(root, timeout, max_turns):
     started = time.monotonic()
     steps = []
     pending = {}
-    before_version = sha(workspace / SOURCE)
+    before_version = sha(workspace / source)
     model_verified_version = None
     first_write = None
     broadcast = runtime.broadcast
@@ -242,13 +267,13 @@ async def run_live(root, timeout, max_turns):
             pending[p["call"]["id"]] = p["call"]
         if event.type.value == "tool_result":
             call = pending.get(p["call_id"], {})
-            version = sha(workspace / SOURCE)
+            version = sha(workspace / source)
             changed = version != before_version
             if changed and first_write is None:
                 first_write = {"turn": provider.calls, "previous_tools": len(steps), "seconds": round(time.monotonic()-started, 3)}
             text = str(p.get("result") or "")
             args = call.get("arguments", {})
-            if call.get("name") == "read_file" and args.get("path") == SOURCE and not args.get("offset") and not args.get("limit") and not text.startswith("[tool error]"):
+            if call.get("name") == "read_file" and args.get("path") == source and not args.get("offset") and not args.get("limit") and not text.startswith("[tool error]"):
                 source_receipts.append((p["call_id"], text))
             if call.get("name") == "bash" and args.get("command", "").strip() == COMPILE and text.startswith("exit_code=0"):
                 model_verified_version = version
@@ -260,7 +285,7 @@ async def run_live(root, timeout, max_turns):
     runtime.broadcast = observe
     result = error = None
     try:
-        result = await asyncio.wait_for(runtime.submit(prepared["original_task"]["text"], code_context=prepared["original_task"]["code_context"]), timeout)
+        result = await asyncio.wait_for(runtime.submit(prepared["original_task"]["text"], code_context=prepared["original_task"].get("code_context")), timeout)
     except Exception as exc:
         error = {"type": type(exc).__name__, "message": transcript.redact(str(exc))}
     finally:
@@ -275,11 +300,11 @@ async def run_live(root, timeout, max_turns):
             os.environ.pop("CODE_AGENT_HOME", None)
         else:
             os.environ["CODE_AGENT_HOME"] = previous_home
-    current = (workspace / SOURCE).read_text(encoding="utf-8")
+    current = (workspace / source).read_text(encoding="utf-8")
     final = compile_project(workspace, root / "final-compile.log")
     manifest = source_manifest(workspace)
     changed_paths = sorted(path for path, version in manifest.items() if prepared["initial"].get(path) != version)
-    coverage = chinese_coverage(original, current)
+    coverage = chinese_coverage(original, current, Path(source).stem)
     tokens_equal = java_tokens(original) == java_tokens(current)
     original_intact = source_manifest(Path(prepared["project"])) == prepared["original_project_manifest"]
     report = {"mode": "live", **model, "run_dir": str(root), "session_id": meta["id"],
@@ -291,9 +316,9 @@ async def run_live(root, timeout, max_turns):
               "usage": result.usage.model_dump() if result else None,
               "tokens_unchanged": tokens_equal, "coverage": coverage, "changed_paths": changed_paths,
               "original_project_unchanged": original_intact, "final_compile": final,
-              "model_compiled_final_version": model_verified_version == sha(workspace / SOURCE)}
+              "model_compiled_final_version": model_verified_version == sha(workspace / source)}
     report["passed"] = bool(result and result.stop_reason == "end_turn" and not error and final["exit_code"] == 0
-                            and changed_paths == [SOURCE] and original_intact and tokens_equal
+                            and changed_paths == [source] and original_intact and tokens_equal
                             and not coverage["missing_methods"] and coverage["class_has_chinese"])
     (root / "summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     (root / "tool-steps.json").write_text(json.dumps(steps, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -303,20 +328,36 @@ async def run_live(root, timeout, max_turns):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live", action="store_true")
-    parser.add_argument("--run-dir", type=Path)
-    parser.add_argument("--project", type=Path, default=DEFAULT_PROJECT)
-    parser.add_argument("--transcript", type=Path, default=DEFAULT_TRANSCRIPT)
-    parser.add_argument("--output-dir", type=Path, default=REPO / ".tmp/harness-source-fix")
+    parser.add_argument("--live", action="store_true", help="run the prepared task using the configured model")
+    parser.add_argument("--run-dir", type=Path, help="prepared run directory for --live")
+    parser.add_argument("--project", type=Path, help="project containing backend/pom.xml and backend/src/main/java")
+    parser.add_argument("--transcript", type=Path, help="local JSONL recording of the Java annotation task")
+    parser.add_argument("--source", help="project-relative target .java file under backend/src/main/java")
+    parser.add_argument("--source-seq", type=int, default=6, help="tool_result sequence containing the original Java text (default: 6)")
+    parser.add_argument("--java-home", type=Path, default=os.environ.get("JAVA_HOME"),
+                        help="JDK directory; defaults to JAVA_HOME or javac on PATH")
+    parser.add_argument("--output-dir", type=Path, default=REPO / ".tmp/harness-source-fix", help="parent directory for isolated runs")
     parser.add_argument("--timeout", type=float, default=600)
     parser.add_argument("--max-turns", type=int, default=20)
     args = parser.parse_args()
-    setup_java()
-    if args.live:
-        if not args.run_dir:
-            parser.error("--live requires --run-dir")
-        return asyncio.run(run_live(args.run_dir.resolve(), args.timeout, args.max_turns))
-    return prepare(args.project.resolve(), args.transcript, args.output_dir)
+    try:
+        if args.live:
+            if not args.run_dir or not (args.run_dir / "prepared.json").is_file():
+                parser.error("--live requires --run-dir pointing to a successful prepared run")
+            configure_toolchain(args.java_home)
+            return asyncio.run(run_live(args.run_dir.resolve(), args.timeout, args.max_turns))
+        if not args.project or not args.transcript or not args.source:
+            parser.error("preparation requires --project, --transcript and --source")
+        project = args.project.expanduser().resolve()
+        if not (project / "backend/pom.xml").is_file():
+            parser.error("--project must contain backend/pom.xml")
+        if not args.transcript.is_file():
+            parser.error("--transcript must point to an existing local JSONL recording")
+        source = target_source(project, args.source)
+        configure_toolchain(args.java_home)
+        return prepare(project, args.transcript, source, args.source_seq, args.output_dir)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

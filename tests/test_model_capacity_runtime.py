@@ -19,7 +19,8 @@ from code_agent.storage.jsonl import TranscriptStore
 
 
 @pytest.mark.parametrize("model,window", [
-    ("deepseek-chat", 131_072), ("deepseek-v4-pro", 1_000_000),
+    ("deepseek-chat", 131_072), ("deepseek-v4-pro", 1_048_576),
+    ("deepseek-flash", 1_048_576), ("deepseek-v4-flash-vision-exp", 1_048_576),
     ("qwen3:8b", 32_768), ("custom-local-model", 131_072),
 ])
 def test_automatic_capacity_retains_compatibility_estimates(model, window):
@@ -143,6 +144,7 @@ def test_loop_budget_and_context_report_use_same_model_capacity_and_actual_tools
     assert loop.history_max_chars == expected
     context = manager.context_usage(meta["id"], user["id"])
     assert context["window"] == 65_536
+    assert context["capacity_known"] is True
     assert context["max_output_tokens"] == 40_000
     assert context["input_limit"] == 25_536
     assert context["budget_tokens"] == int(expected / 2.2)

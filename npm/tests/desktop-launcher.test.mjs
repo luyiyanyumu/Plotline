@@ -283,6 +283,29 @@ test('IDE exit refuses a busy backend and never stops its frontend afterwards', 
   assert.deepEqual(calls, [['restart', 'backend'], ['stop', 'backend']])
 })
 
+test('a concurrent start by another window never transfers shutdown ownership', async t => {
+  const { service, manager, calls } = await fixture(t)
+  manager.children = new Map()
+  let started = false
+  manager.identities = async () => Object.fromEntries(manager.services.map((item, i) => [
+    item.id, { owned: started, pid: started ? 100 + i : null, created: started ? 'now' : null },
+  ]))
+  manager.action = async (action, target) => {
+    calls.push([action, target])
+    if (action === 'start') {
+      started = true
+      // The backend listener was created by the concurrent controller.
+      manager.children.set('frontend', { pid: 101, child: { exitCode: null, signalCode: null } })
+    }
+  }
+  const startedState = await (await rpc(service, 'action', { action: 'start', target: 'all' })).json()
+  assert.deepEqual(startedState.desktop.managedServices, ['frontend'])
+  const exit = await (await rpc(service, 'exit')).json()
+  assert.deepEqual(exit.stopped, ['frontend'])
+  assert.deepEqual(exit.preserved, ['backend'])
+  assert.deepEqual(calls, [['start', 'all'], ['stop', 'frontend']])
+})
+
 test('IDE startup remains unsettled until service ownership has been captured', async t => {
   const { service, manager } = await fixture(t)
   let phase = 0, release
@@ -334,4 +357,26 @@ test('a failed pre-action identity check cannot adopt pre-existing services as o
   assert.deepEqual(exited.stopped, [])
   assert.deepEqual(exited.preserved, ['backend'])
   assert.deepEqual(calls, [])
+})
+
+test('desktop stays unsettled after the RPC deadline until the actual operation finishes', { timeout: 3000 }, async t => {
+  let release
+  const blocked = new Promise(done => { release = done })
+  const { service, manager } = await fixture(t, {
+    actionTimeoutMs: 30, beforeClose: () => release(),
+    manager: { action: async () => blocked },
+  })
+  const response = await rpc(service, 'action', { action: 'start', target: 'backend' })
+  assert.equal(response.status, 400)
+  assert.match((await response.json()).error, /操作尚未完成/)
+  const waiting = await (await rpc(service, 'status')).json()
+  assert.equal(waiting.operation.state, 'running')
+  assert.equal(waiting.desktop.ready, false, 'an expired RPC does not mean the lifecycle operation has settled')
+  assert.equal((await rpc(service, 'exit')).status, 409)
+  assert.equal((await rpc(service, 'action', { action: 'start', target: 'backend' })).status, 409)
+  release()
+  assert.equal((await waitOperation(service)).state, 'succeeded')
+  assert.equal((await (await rpc(service, 'status')).json()).desktop.ready, true)
+  manager.action = async () => {}
+  assert.equal((await rpc(service, 'action', { action: 'start', target: 'backend' })).status, 200)
 })

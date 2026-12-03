@@ -9,6 +9,7 @@ export const PREFERENCE_DEFAULTS = Object.freeze({
   editorMinimap: false,
   editorLineNumbers: 'on',
   editorWhitespace: 'none',
+  editorAiCompletion: false,
   sendKey: 'enter',
   defaultView: 'code',
   reducedMotion: false,
@@ -28,7 +29,7 @@ let disposeEffects = null
 function valid(key, value) {
   if (!Object.hasOwn(PREFERENCE_DEFAULTS, key)) return false
   if (key === 'editorFontSize') return Number.isInteger(value) && value >= 12 && value <= 24
-  if (key === 'editorMinimap' || key === 'reducedMotion') return typeof value === 'boolean'
+  if (key === 'editorMinimap' || key === 'editorAiCompletion' || key === 'reducedMotion') return typeof value === 'boolean'
   return choices[key]?.includes(value) || false
 }
 

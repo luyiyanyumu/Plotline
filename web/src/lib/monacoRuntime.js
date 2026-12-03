@@ -27,6 +27,7 @@ import 'monaco-editor/editor/standalone/browser/referenceSearch/standaloneRefere
 import 'monaco-editor/editor/contrib/hover/browser/hoverContribution'
 import 'monaco-editor/editor/contrib/indentation/browser/indentation'
 import 'monaco-editor/editor/contrib/inlayHints/browser/inlayHintsContribution'
+import 'monaco-editor/editor/contrib/inlineCompletions/browser/inlineCompletions.contribution'
 import 'monaco-editor/editor/contrib/linesOperations/browser/linesOperations'
 import 'monaco-editor/editor/contrib/links/browser/links'
 import 'monaco-editor/editor/contrib/multicursor/browser/multicursor'

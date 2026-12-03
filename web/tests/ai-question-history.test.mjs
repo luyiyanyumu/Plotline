@@ -73,7 +73,7 @@ async function setup(t) {
   }
   source = source.replace('export default', 'return')
   const Subject = new Function(...Object.keys(bindings), source)(...Object.values(bindings))
-  const node = (type, text = '') => Vue.markRaw({ type, text, props: {}, children: [], parent: null })
+  const node = (type, text = '') => Vue.markRaw({ type, text, props: {}, style: {}, children: [], parent: null })
   const remove = child => { if (child.parent) child.parent.children.splice(child.parent.children.indexOf(child), 1); child.parent = null }
   const insert = (child, parent, anchor) => { remove(child); const index = anchor ? parent.children.indexOf(anchor) : -1; parent.children.splice(index < 0 ? parent.children.length : index, 0, child); child.parent = parent }
   const renderer = Vue.createRenderer({

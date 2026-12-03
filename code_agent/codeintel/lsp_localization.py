@@ -10,7 +10,7 @@ import asyncio
 import copy
 import json
 import re
-from typing import Any
+from typing import Any, Callable
 
 from code_agent.codeintel.documentation_translation import needs_translation
 
@@ -208,10 +208,26 @@ def _symbols(fields: _Fields, symbols: Any) -> None:
         _symbols(fields, symbol.get("children"))
 
 
+def _project_hover(output: dict, translated: Any, *, keep_original: bool) -> dict:
+    if not isinstance(translated, dict) or "contents" not in output or "contents" not in translated:
+        return output
+    if translated["contents"] != output["contents"] or keep_original:
+        _remember(output, "contents", output["contents"])
+        output["contents"] = copy.deepcopy(translated["contents"])
+    if "documentation_translation" in translated:
+        if "documentation_translation" in output:
+            _remember(output, "documentation_translation", output["documentation_translation"])
+        else:
+            _metadata(output)[_ADDED] = ["documentation_translation"]
+        output["documentation_translation"] = copy.deepcopy(translated["documentation_translation"])
+    return output
+
+
 async def localize_result(translator: Any, method: str, result: Any, *, scope: str = "",
                           completion_cache_only: bool = False,
                           completion_timeout: float | None = None,
-                          hover_mode: str | None = None, hover_retry: bool = False) -> Any:
+                          hover_mode: str | None = None, hover_retry: bool = False,
+                          hover_progress: Callable[[dict], None] | None = None) -> Any:
     """Translate only the known display fields of one LSP result."""
     output = copy.deepcopy(result)
     if method == "textDocument/hover" and isinstance(output, dict):
@@ -223,24 +239,21 @@ async def localize_result(translator: Any, method: str, result: Any, *, scope: s
             if hover_mode == "background":
                 translated = await translator.project_hover(copy.deepcopy(output), scope=scope, retry=hover_retry)
             elif hover_mode == "wait":
-                translated = await translator.translate_hover_state(copy.deepcopy(output), scope=scope)
+                if hover_progress is None:
+                    translated = await translator.translate_hover_state(copy.deepcopy(output), scope=scope)
+                else:
+                    def progress(partial):
+                        hover_progress(_project_hover(copy.deepcopy(output), partial, keep_original=True))
+
+                    translated = await translator.translate_hover_state(copy.deepcopy(output), scope=scope,
+                        on_progress=progress, retry=hover_retry)
             else:
                 translated = await translator.translate_hover(copy.deepcopy(output), scope=scope)
         except asyncio.CancelledError:
             raise
         except Exception:
             return output
-        if isinstance(translated, dict) and "contents" in output and "contents" in translated:
-            if translated["contents"] != output["contents"] or hover_mode is not None:
-                _remember(output, "contents", output["contents"])
-                output["contents"] = copy.deepcopy(translated["contents"])
-            if "documentation_translation" in translated:
-                if "documentation_translation" in output:
-                    _remember(output, "documentation_translation", output["documentation_translation"])
-                else:
-                    _metadata(output)[_ADDED] = ["documentation_translation"]
-                output["documentation_translation"] = copy.deepcopy(translated["documentation_translation"])
-        return output
+        return _project_hover(output, translated, keep_original=hover_mode is not None)
 
     fields = _Fields()
     if method in {"textDocument/completion", "completionItem/resolve"}:

@@ -9,8 +9,9 @@ from .runtime import prepare_runtime
 def main():
     if sys.argv[1:] != ["--prepare"]:
         raise SystemExit("usage: python -m code_agent.harness --prepare")
-    asyncio.run(prepare_runtime())
-    print("[code-agent] DeepSeek Harness 本地源码内核已校验，无需下载运行依赖。")
+    command = asyncio.run(prepare_runtime())
+    label = "Rust" if len(command) == 1 else "DeepSeek Harness"
+    print(f"[code-agent] {label} 本地内核已校验，无需下载运行依赖。")
 
 
 if __name__ == "__main__":

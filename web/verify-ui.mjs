@@ -4,7 +4,7 @@
 // authoring 另外要求 CODE_AGENT_TEST_HOME / CODE_AGENT_HOME 指向仓库 .tmp 内同一测试目录。
 //   only = tools 时只跑到「工具与扩展」面板（M10）就收工——该面板与模型无关，
 //   不必为了看它去消耗真实 API 配额。
-// 说明：playwright-core 装在 WorkBuddy 托管 node 工作区，这里用绝对路径导入（ESM 不认 NODE_PATH）。
+// 默认加载本地 playwright-core；可用 PLAYWRIGHT_CORE_PATH 指向另一个 ESM 导入地址。
 
 import fs from 'node:fs'
 import assert from 'node:assert/strict'
@@ -12,7 +12,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const PW = process.env.PLAYWRIGHT_CORE_PATH
-  || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js'
+  || 'playwright-core'
 const pw = await import(PW)
 // playwright-core 是 CJS：命名导出可能探测不到，回退到 default
 const chromium = pw.chromium || pw.default?.chromium
@@ -44,7 +44,7 @@ if (only === 'authoring') {
 
 const errors = []
 const browser = await chromium.launch({
-  executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe',
+  executablePath: process.env.CHROME_PATH || undefined,
   headless: true,
 })
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })

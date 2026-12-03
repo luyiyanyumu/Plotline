@@ -25,7 +25,7 @@ namespace CodeAgent.Installer
 
     internal static class SetupProgram
     {
-        internal static string DefaultTarget { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Code-agent"); } }
+        internal static string DefaultTarget { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", InstallCommon.ProgramFolder); } }
 
         [STAThread]
         private static int Main(string[] args)
@@ -41,7 +41,7 @@ namespace CodeAgent.Installer
                 if (silent)
                 {
                     InstallResult result = Install(target, delegate { });
-                    InstallCommon.Result(resultFile, true, "Code-agent 已安装：" + result.Root);
+                    InstallCommon.Result(resultFile, true, InstallCommon.DisplayName + " 已安装：" + result.Root);
                     return 0;
                 }
                 Application.EnableVisualStyles();
@@ -55,7 +55,7 @@ namespace CodeAgent.Installer
             catch (Exception error)
             {
                 InstallCommon.Result(resultFile, false, error.Message);
-                if (!silent) MessageBox.Show(error.Message, "Code-agent 安装失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (!silent) MessageBox.Show(error.Message, InstallCommon.DisplayName + " 安装失败", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
         }
@@ -69,34 +69,26 @@ namespace CodeAgent.Installer
             }
         }
 
-        private static string RootKey(string root)
-        {
-            using (SHA256 hash = SHA256.Create())
-                return BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(root.ToLowerInvariant()))).Replace("-", "").ToLowerInvariant().Substring(0, 32);
-        }
-
         internal static InstallResult Install(string selected, Action<int, string> progress)
         {
             string target = InstallCommon.ValidateTarget(selected);
-            string registered = ExistingTarget();
-            if (!String.IsNullOrEmpty(registered) && Directory.Exists(registered) && !InstallCommon.Equal(registered, target))
-                throw new InvalidOperationException("Code-agent 已安装在其他目录。请选择原安装目录升级，或先卸载旧安装。\r\n" + registered);
-            Dictionary<string, object> previous = null;
-            if (Directory.Exists(target) && Directory.GetFileSystemEntries(target).Length != 0) previous = InstallCommon.ReadManifest(target);
             string parent = Path.GetDirectoryName(target);
             if (String.IsNullOrEmpty(parent)) throw new InvalidOperationException("安装路径无效。");
             InstallCommon.NoLinks(parent);
             Directory.CreateDirectory(parent);
-            string stage = Path.Combine(parent, ".Code-agent-install-" + Guid.NewGuid().ToString("N"));
+            string stage = Path.Combine(parent, "." + InstallCommon.ProgramFolder + "-install-" + Guid.NewGuid().ToString("N"));
             string backup = null;
             List<string> files = new List<string>();
-            bool moved = false, owns = false;
-            using (Mutex mutex = new Mutex(false, "Local\\CodeAgentDesktopLauncher-" + RootKey(target)))
+            bool moved = false;
+            using (MaintenanceLock scope = MaintenanceLock.Acquire(target))
             {
+                string registered = ExistingTarget();
+                if (!String.IsNullOrEmpty(registered) && Directory.Exists(registered) && !InstallCommon.Equal(registered, target))
+                    throw new InvalidOperationException(InstallCommon.DisplayName + " 已安装在其他目录。请选择原安装目录升级，或先卸载旧安装。\r\n" + registered);
+                Dictionary<string, object> previous = null;
+                if (Directory.Exists(target) && Directory.GetFileSystemEntries(target).Length != 0) previous = InstallCommon.ReadManifest(target);
                 try
                 {
-                    try { owns = mutex.WaitOne(0); } catch (AbandonedMutexException) { owns = true; }
-                    if (!owns) throw new RunningApplicationException(target, "检测到 Code-agent 窗口仍在运行。可点击“停止后台并重试”；窗口内的未保存内容和运行中任务仍会受到保护。");
                     InstallCommon.EnsureIdle(target);
                     Directory.CreateDirectory(stage);
                     long totalBytes = 0;
@@ -108,6 +100,7 @@ namespace CodeAgent.Installer
                             long total = archive.Entries.Sum(entry => entry.Length);
                             long completed = 0;
                             HashSet<string> unique = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            byte[] buffer = new byte[128 * 1024];
                             foreach (ZipArchiveEntry entry in archive.Entries)
                             {
                                 string relative = entry.FullName.Replace('\\', '/').TrimEnd('/');
@@ -123,7 +116,6 @@ namespace CodeAgent.Installer
                                 using (Stream input = entry.Open())
                                 using (FileStream output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                                 {
-                                    byte[] buffer = new byte[128 * 1024];
                                     int read;
                                     while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
                                     {
@@ -137,13 +129,19 @@ namespace CodeAgent.Installer
                         }
                     }
                     string runtimeManifest = Path.Combine(stage, "desktop-runtime.json");
-                    if (!File.Exists(runtimeManifest) || !File.Exists(InstallCommon.MainExecutable(stage)) || !File.Exists(Path.Combine(stage, "Code-agent Uninstall.exe")))
+                    if (!File.Exists(runtimeManifest) || !File.Exists(InstallCommon.MainExecutable(stage)) || !File.Exists(Path.Combine(stage, InstallCommon.UninstallExe)))
                         throw new InvalidOperationException("安装包缺少运行环境或应用文件，请重新下载。");
                     Dictionary<string, object> runtime = InstallCommon.Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(runtimeManifest, Encoding.UTF8));
                     object schema, versionValue;
                     if (!runtime.TryGetValue("schemaVersion", out schema) || Convert.ToInt32(schema) != 1 || !runtime.TryGetValue("version", out versionValue))
                         throw new InvalidOperationException("安装包运行环境清单无效。");
                     string version = Convert.ToString(versionValue);
+#if PLOTLINE_RUST_INSTALLER
+                    object engine;
+                    if (!runtime.TryGetValue("rustHarness", out engine) || !String.Equals(Convert.ToString(engine), "rust-agent/plotline-engine.exe", StringComparison.Ordinal)
+                        || !File.Exists(InstallCommon.FilePath(stage, Convert.ToString(engine))))
+                        throw new InvalidOperationException("安装包缺少 Rust 执行内核，请重新下载安装包。");
+#endif
                     foreach (string key in new string[] { "node", "python", "webview2" })
                     {
                         object value;
@@ -167,10 +165,18 @@ namespace CodeAgent.Installer
                         else { backup = target + ".backup-" + DateTime.Now.ToString("yyyyMMddHHmmss") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6); Directory.Move(target, backup); }
                     }
                     Directory.Move(stage, target); moved = true;
+                    string previousName = null;
+                    bool registrationStarted = false;
                     try
                     {
-                        InstallCommon.CreateShortcuts(target);
+                        if (previous != null)
+                        {
+                            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(InstallCommon.RegistryPath))
+                                if (key != null) previousName = Convert.ToString(key.GetValue("DisplayName", InstallCommon.LegacyDisplayName));
+                        }
+                        registrationStarted = true;
                         InstallCommon.Register(target, version, totalBytes);
+                        InstallCommon.CreateShortcuts(target);
                     }
                     catch
                     {
@@ -178,14 +184,30 @@ namespace CodeAgent.Installer
                         // restore registration. User data is outside both folders.
                         Directory.Move(target, stage); moved = false;
                         if (backup != null) { Directory.Move(backup, target); backup = null; }
-                        if (previous != null)
+                        if (registrationStarted)
                         {
-                            InstallCommon.CreateShortcuts(target);
-                            InstallCommon.Register(target, Convert.ToString(previous["version"]), 0);
+                            if (previous != null) InstallCommon.Register(target, Convert.ToString(previous["version"]), 0, previousName ?? InstallCommon.LegacyDisplayName);
+                            else InstallCommon.RemoveRegistration(target);
                         }
-                        else InstallCommon.RemoveRegistration(target);
                         throw;
                     }
+                    InstallCommon.RemoveLegacyShortcuts(target);
+#if PLOTLINE_RUST_INSTALLER
+                    if (backup != null)
+                    {
+                        progress(98, "正在清理旧版程序文件…");
+                        // The committed app is already usable. Unknown user files
+                        // or locked files remain in the backup for recovery.
+                        try
+                        {
+                            InstallCommon.RemoveOwnedFiles(backup, previous);
+                            if (!Directory.Exists(backup)) backup = null;
+                        }
+                        catch (IOException) { }
+                        catch (UnauthorizedAccessException) { }
+                        catch (InvalidOperationException) { }
+                    }
+#endif
                     progress(100, "安装完成");
                     return new InstallResult { Root = target, Version = version, Backup = backup, Files = files.Count };
                 }
@@ -206,13 +228,17 @@ namespace CodeAgent.Installer
                         // Unknown files and any links cause preservation/refusal.
                         try { InstallCommon.RemoveOwnedFiles(stage, new Dictionary<string, object> { { "files", files } }); } catch { }
                     }
-                    if (owns) mutex.ReleaseMutex();
                 }
             }
         }
 
         internal static void StopForUpgrade(string selected)
         {
+#if PLOTLINE_RUST_INSTALLER
+            // Rust portable and installed windows share their workspace by data
+            // directory. Let the user finish active work in the owning window.
+            throw new InvalidOperationException(InstallCommon.BusyMessage);
+#else
             string target = InstallCommon.ValidateTarget(selected);
             InstallCommon.ReadManifest(target);
             string node = Path.Combine(target, "runtimes", "node", "node.exe");
@@ -223,14 +249,14 @@ namespace CodeAgent.Installer
                 try
                 {
                     string executable = app.MainModule.FileName;
-                    if (InstallCommon.Equal(executable, Path.Combine(target, "Code-agent.exe")) || InstallCommon.Equal(executable, Path.Combine(target, "Code-agent Launcher.exe")))
+                    if (InstallCommon.OwnExecutable(executable, target))
                         if (app.MainWindowHandle != IntPtr.Zero) app.CloseMainWindow();
                 }
                 catch (System.ComponentModel.Win32Exception) { }
                 catch (InvalidOperationException) { }
                 finally { app.Dispose(); }
             }
-            using (Mutex mutex = new Mutex(false, "Local\\CodeAgentDesktopLauncher-" + RootKey(target)))
+            using (Mutex mutex = new Mutex(false, MaintenanceLock.LauncherMutexName(target)))
             {
                 bool owns = false;
                 try
@@ -275,6 +301,7 @@ namespace CodeAgent.Installer
                 }
                 finally { if (owns) mutex.ReleaseMutex(); }
             }
+#endif
         }
 
         private static void GrantBrowserReadAccess(string directory)
@@ -322,7 +349,7 @@ namespace CodeAgent.Installer
         {
             SuspendLayout();
             this.resultFile = resultFile;
-            Text = "Code-agent 安装程序";
+            Text = InstallCommon.DisplayName + " 安装程序";
             Name = "code-agent-setup";
             Font = SetupFonts.Create(9.5F, FontStyle.Regular);
             ForeColor = Color.FromArgb(31, 42, 61);
@@ -346,8 +373,8 @@ namespace CodeAgent.Installer
             brand.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             brand.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             brand.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            brand.Controls.Add(new SetupGlyph { Kind = "brand", Size = new Size(28, 28), Anchor = AnchorStyles.None, Margin = Padding.Empty }, 0, 0);
-            brand.Controls.Add(new Label { Text = "Code-agent", AutoSize = true, Anchor = AnchorStyles.Left, Font = SetupFonts.Create(10.5F, FontStyle.Bold), Margin = new Padding(10, 0, 0, 0) }, 1, 0);
+            brand.Controls.Add(new SetupGlyph { BrandIcon = Icon, Size = new Size(28, 28), Anchor = AnchorStyles.None, Margin = Padding.Empty }, 0, 0);
+            brand.Controls.Add(new Label { Text = InstallCommon.DisplayName, AutoSize = true, Anchor = AnchorStyles.Left, Font = SetupFonts.Create(10.5F, FontStyle.Bold), Margin = new Padding(10, 0, 0, 0) }, 1, 0);
             string version = FileVersionInfo.GetVersionInfo(Assembly.GetExecutingAssembly().Location).ProductVersion;
             if (version == "0.0.0.0") version = null;
             brand.Controls.Add(new Label { Text = "Windows x64" + (String.IsNullOrEmpty(version) ? "" : "  ·  v" + version), AutoSize = true, Anchor = AnchorStyles.Right, ForeColor = Color.FromArgb(112, 124, 143), Font = SetupFonts.Create(8.5F, FontStyle.Regular), Margin = Padding.Empty }, 3, 0);
@@ -360,8 +387,8 @@ namespace CodeAgent.Installer
             for (int row = 0; row < 4; row++) body.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             TableLayoutPanel intro = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, RowCount = 2, Margin = new Padding(0, 0, 0, 13) };
             intro.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            statusGlyph = new SetupGlyph { Kind = "success", Size = new Size(27, 27), Visible = false, Margin = new Padding(0, 0, 9, 0) };
-            title = new Label { Name = "setup-title", Text = "安装 Code-agent", AutoSize = true, Font = SetupFonts.Create(15F, FontStyle.Bold), Margin = new Padding(0, 0, 0, 5) };
+            statusGlyph = new SetupGlyph { Size = new Size(27, 27), Visible = false, Margin = new Padding(0, 0, 9, 0) };
+            title = new Label { Name = "setup-title", Text = "安装 " + InstallCommon.DisplayName, AutoSize = true, Font = SetupFonts.Create(15F, FontStyle.Bold), Margin = new Padding(0, 0, 0, 5) };
             summary = new Label { Text = "将完整编码工作台安装到此电脑，准备好即可开始。", AutoSize = true, ForeColor = Color.FromArgb(102, 115, 135), Margin = Padding.Empty };
             FlowLayoutPanel titleRow = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, WrapContents = false, Margin = Padding.Empty, Padding = Padding.Empty };
             titleRow.Controls.Add(statusGlyph); titleRow.Controls.Add(title); intro.Controls.Add(titleRow, 0, 0); intro.Controls.Add(summary, 0, 1);
@@ -404,12 +431,12 @@ namespace CodeAgent.Installer
             SetupSurface footer = new SetupSurface { Dock = DockStyle.Fill, FillColor = Color.White, BorderColor = Color.FromArgb(226, 232, 241), BorderTopOnly = true, Padding = new Padding(28, 20, 28, 20), Margin = Padding.Empty };
             TableLayoutPanel actions = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1, Margin = Padding.Empty };
             actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 83)); actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 9)); actions.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 148));
-            launch = new CheckBox { Name = "launch-after-install", Text = "完成后打开 Code-agent", Checked = shouldLaunch, AutoSize = true, Anchor = AnchorStyles.Left, Margin = Padding.Empty, Font = SetupFonts.Create(9F, FontStyle.Regular) };
+            launch = new CheckBox { Name = "launch-after-install", Text = "完成后打开 " + InstallCommon.DisplayName, Checked = shouldLaunch, AutoSize = true, Anchor = AnchorStyles.Left, Margin = Padding.Empty, Font = SetupFonts.Create(9F, FontStyle.Regular) };
             cancel = new SetupButton { Name = "cancel-install", Text = "取消", Dock = DockStyle.Fill, Margin = Padding.Empty };
             install = new SetupButton { Name = "start-install", Primary = true, Text = "开始安装", Dock = DockStyle.Fill, Margin = Padding.Empty };
             actions.Controls.Add(launch, 0, 0); actions.Controls.Add(cancel, 1, 0); actions.Controls.Add(install, 3, 0); footer.Controls.Add(actions); shell.Controls.Add(footer, 0, 2); Controls.Add(shell);
 
-            browse.Click += delegate { using (FolderBrowserDialog dialog = new FolderBrowserDialog { Description = "选择 Code-agent 安装文件夹", SelectedPath = directory.Text }) if (dialog.ShowDialog(this) == DialogResult.OK) directory.Text = dialog.SelectedPath; };
+            browse.Click += delegate { using (FolderBrowserDialog dialog = new FolderBrowserDialog { Description = "选择 " + InstallCommon.DisplayName + " 安装文件夹", SelectedPath = directory.Text }) if (dialog.ShowDialog(this) == DialogResult.OK) directory.Text = dialog.SelectedPath; };
             directory.Enter += delegate { pathBorder.BorderColor = Color.FromArgb(80, 115, 248); pathBorder.Invalidate(); };
             directory.Leave += delegate { pathBorder.BorderColor = Color.FromArgb(215, 223, 237); pathBorder.Invalidate(); };
             directory.TextChanged += delegate
@@ -425,7 +452,7 @@ namespace CodeAgent.Installer
             cancel.Click += delegate { Close(); };
             install.Click += OnInstall;
             refresh.Tick += PollInstallation;
-            launch.CheckedChanged += delegate { if (installed != null) install.Text = launch.Checked ? "打开 Code-agent" : "完成"; };
+            launch.CheckedChanged += delegate { if (installed != null) install.Text = launch.Checked ? "打开 " + InstallCommon.DisplayName : "完成"; };
             FormClosing += delegate(object sender, FormClosingEventArgs args) { if (running) args.Cancel = true; };
             AcceptButton = install; CancelButton = cancel;
             Shown += delegate
@@ -498,7 +525,10 @@ namespace CodeAgent.Installer
                     stopRequiredRoot = null;
                     ExitCode = 0;
                     ShowState("success", 100, "桌面和开始菜单已创建快捷方式，可以开始使用。");
-                    InstallCommon.Result(resultFile, true, "Code-agent 已安装：" + installed.Root);
+#if PLOTLINE_RUST_INSTALLER
+                    if (installed.Backup != null) ShowState("success", 100, "旧安装目录另有保留文件：" + installed.Backup);
+#endif
+                    InstallCommon.Result(resultFile, true, InstallCommon.DisplayName + " 已安装：" + installed.Root);
                 }
                 catch (Exception error)
                 {
@@ -526,12 +556,14 @@ namespace CodeAgent.Installer
 
         private void ShowFailure(Exception error)
         {
+#if !PLOTLINE_RUST_INSTALLER
             RunningApplicationException occupied = error as RunningApplicationException;
             if (occupied != null)
             {
                 try { stopRequiredRoot = InstallCommon.Equal(occupied.Root, directory.Text) ? occupied.Root : null; }
                 catch { stopRequiredRoot = null; }
             }
+#endif
             ExitCode = 1;
             ShowState("error", 0, error.Message);
         }
@@ -539,13 +571,13 @@ namespace CodeAgent.Installer
         private void ShowState(string state, int value, string message)
         {
             bool busy = state == "running", success = state == "success", error = state == "error";
-            title.Text = success ? "安装完成" : busy ? "正在安装 Code-agent" : "安装 Code-agent";
-            summary.Text = success ? "Code-agent 已准备就绪。" : "将完整编码工作台安装到此电脑，准备好即可开始。";
-            statusGlyph.Kind = "success"; statusGlyph.Visible = success;
+            title.Text = success ? "安装完成" : busy ? "正在安装 " + InstallCommon.DisplayName : "安装 " + InstallCommon.DisplayName;
+            summary.Text = success ? InstallCommon.DisplayName + " 已准备就绪。" : "将完整编码工作台安装到此电脑，准备好即可开始。";
+            statusGlyph.Visible = success;
             directory.Enabled = !busy && !success; browse.Enabled = !busy && !success;
             launch.Enabled = !busy; cancel.Enabled = !busy; install.Enabled = !busy;
             cancel.Text = success ? "关闭" : "取消";
-            install.Text = success ? (launch.Checked ? "打开 Code-agent" : "完成") : busy ? "正在安装…" : error ? (stopRequiredRoot != null ? "停止后台并重试" : "重试安装") : "开始安装";
+            install.Text = success ? (launch.Checked ? "打开 " + InstallCommon.DisplayName : "完成") : busy ? "正在安装…" : error ? (stopRequiredRoot != null ? "停止后台并重试" : "重试安装") : "开始安装";
             feedback.Visible = busy || success || error;
             feedback.FillColor = error ? Color.FromArgb(255, 245, 246) : success ? Color.FromArgb(238, 249, 243) : Color.FromArgb(237, 242, 255);
             feedback.BorderColor = error ? Color.FromArgb(244, 211, 216) : success ? Color.FromArgb(204, 233, 218) : Color.FromArgb(211, 221, 250);
@@ -674,24 +706,18 @@ namespace CodeAgent.Installer
 
     internal sealed class SetupGlyph : Control
     {
-        internal string Kind = "brand";
+        internal Icon BrandIcon;
         internal SetupGlyph() { SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true); BackColor = Color.Transparent; }
         protected override void OnPaint(PaintEventArgs args)
         {
-            args.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            if (Kind == "success")
+            if (BrandIcon != null)
             {
-                using (Brush brush = new SolidBrush(Color.FromArgb(224, 243, 233))) args.Graphics.FillEllipse(brush, 0, 0, Width - 1, Height - 1);
-                using (Pen pen = new Pen(Color.FromArgb(26, 136, 88), Math.Max(2, Width / 13F))) args.Graphics.DrawLines(pen, new PointF[] { new PointF(Width * .27F, Height * .51F), new PointF(Width * .43F, Height * .67F), new PointF(Width * .74F, Height * .34F) });
+                args.Graphics.DrawIcon(BrandIcon, ClientRectangle);
                 return;
             }
-            args.Graphics.ScaleTransform(Width / 40F, Height / 40F);
-            using (Brush brush = new SolidBrush(Color.FromArgb(53, 93, 251))) args.Graphics.FillPolygon(brush, new PointF[] { new PointF(20, 2), new PointF(36, 11), new PointF(36, 29), new PointF(20, 38), new PointF(4, 29), new PointF(4, 11) });
-            using (Brush white = new SolidBrush(Color.White))
-            {
-                args.Graphics.FillPolygon(white, new PointF[] { new PointF(18, 10), new PointF(9, 15), new PointF(9, 25), new PointF(18, 30), new PointF(18, 24), new PointF(14, 22), new PointF(14, 18), new PointF(18, 16) });
-                args.Graphics.FillPolygon(white, new PointF[] { new PointF(22, 10), new PointF(22, 16), new PointF(26, 18), new PointF(26, 22), new PointF(22, 24), new PointF(22, 30), new PointF(31, 25), new PointF(31, 15) });
-            }
+            args.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            using (Brush brush = new SolidBrush(Color.FromArgb(224, 243, 233))) args.Graphics.FillEllipse(brush, 0, 0, Width - 1, Height - 1);
+            using (Pen pen = new Pen(Color.FromArgb(26, 136, 88), Math.Max(2, Width / 13F))) args.Graphics.DrawLines(pen, new PointF[] { new PointF(Width * .27F, Height * .51F), new PointF(Width * .43F, Height * .67F), new PointF(Width * .74F, Height * .34F) });
         }
     }
 

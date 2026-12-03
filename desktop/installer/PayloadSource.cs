@@ -19,10 +19,15 @@ namespace CodeAgent.Installer
             Assembly assembly = Assembly.GetExecutingAssembly();
             Stream embedded = assembly.GetManifestResourceStream("CodeAgent.Payload.zip");
             if (embedded != null) return embedded;
-            FileStream source = new FileStream(assembly.Location, FileMode.Open, FileAccess.Read, FileShare.Read);
+            return OpenAppendedFile(null);
+        }
+
+        internal static Stream OpenAppendedFile(string expectedSha256)
+        {
+            FileStream source = new FileStream(Assembly.GetExecutingAssembly().Location, FileMode.Open, FileAccess.Read, FileShare.Read);
             try
             {
-                Stream payload = OpenAppended(source, false);
+                Stream payload = OpenAppended(source, false, expectedSha256);
                 if (payload == null) throw new InvalidDataException(InvalidPayload);
                 return payload;
             }
@@ -31,7 +36,7 @@ namespace CodeAgent.Installer
 
         // The caller retains ownership when no footer is present. On success
         // the returned stream owns source unless leaveOpen was requested.
-        internal static Stream OpenAppended(Stream source, bool leaveOpen)
+        internal static Stream OpenAppended(Stream source, bool leaveOpen, string expectedSha256 = null)
         {
             if (source == null) throw new ArgumentNullException("source");
             if (!source.CanRead || !source.CanSeek) throw new ArgumentException("A readable seekable stream is required.", "source");
@@ -59,7 +64,9 @@ namespace CodeAgent.Installer
                 using (SHA256 hasher = SHA256.Create()) digest = hasher.ComputeHash(window);
                 int difference = 0;
                 for (int index = 0; index < digest.Length; index++) difference |= digest[index] ^ footer[32 + index];
-                if (difference != 0) throw new InvalidDataException(InvalidPayload);
+                if (difference != 0 || (expectedSha256 != null &&
+                    !String.Equals(BitConverter.ToString(digest).Replace("-", ""), expectedSha256, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException(InvalidPayload);
                 window.Position = 0;
                 return window;
             }

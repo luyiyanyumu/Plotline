@@ -373,6 +373,8 @@ class _Visitor(ast.NodeVisitor):
 
 def parse(rel_path: str, source: str) -> dict[str, Any]:
     """解析单个 Python 文件。返回归一化结果（symbols/imports/entrypoint/error）。"""
+    # A UTF-8 BOM is an encoding signature only at the very start of a file.
+    source = source.removeprefix("\ufeff")
     result: dict[str, Any] = {
         "symbols": [], "imports": [], "entrypoint": False, "error": "", "module_doc": "",
     }

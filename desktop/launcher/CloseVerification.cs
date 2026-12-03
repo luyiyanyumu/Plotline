@@ -41,7 +41,8 @@ namespace CodeAgent.DesktopLauncher
                     if (await NativeAsyncDeadline.Run(Task.FromResult(7), 100, "deadline", null, CancellationToken.None) != 7) throw new Exception("Normal result changed.");
                 }).GetAwaiter().GetResult();
                 rows.Add(new { scenario = "bounded-deadline-and-normal-result", passed = true });
-                foreach (string scenario in new string[] { "normal", "dirty-cancel-retry", "web-dialog-cancel", "web-dialog-allow", "script-never-completes", "cancel-before-exit", "repeated-close", "rpc-never-completes", "unexpected-error-retry", "actual-http-deadline" }) Run(scenario);
+                VerifyNativePolling();
+                foreach (string scenario in new string[] { "normal", "dirty-cancel-retry", "web-dialog-cancel", "web-dialog-allow", "script-never-completes", "cancel-before-exit", "startup-close-declined", "repeated-close", "rpc-never-completes", "unexpected-error-retry", "actual-http-deadline", "blocking-shutdown-action" }) Run(scenario);
             }
             catch (Exception error) { failures++; rows.Add(new { scenario = "fixture", passed = false, error = error.ToString() }); }
             finished = true;
@@ -51,6 +52,64 @@ namespace CodeAgent.DesktopLauncher
 
         private static bool Flag(LauncherWindow form, string name) { return (bool)typeof(LauncherWindow).GetField(name, Hidden).GetValue(form); }
         private static void Set(LauncherWindow form, string name, object value) { typeof(LauncherWindow).GetField(name, Hidden).SetValue(form, value); }
+
+        private sealed class RejectManagedWaitContext : SynchronizationContext
+        {
+            internal RejectManagedWaitContext() { SetWaitNotificationRequired(); }
+            public override int Wait(IntPtr[] handles, bool waitAll, int timeout)
+            {
+                throw new Exception("A UI liveness probe entered a managed wait/STA message pump.");
+            }
+        }
+
+        private static void VerifyNativePolling()
+        {
+            using (EventWaitHandle signal = new EventWaitHandle(false, EventResetMode.AutoReset))
+            using (Process previous = new Process())
+            using (Process replacement = new Process())
+            using (LauncherWindow form = new LauncherWindow(output, "poll-fixture", signal, null, null, 0, false))
+            {
+                NativeProcessLifetime oldLifetime = new NativeProcessLifetime(previous);
+                oldLifetime.MarkStarted();
+                NativeProcessLifetime nextLifetime = new NativeProcessLifetime(replacement);
+                Set(form, "controller", replacement); Set(form, "controllerLifetime", nextLifetime);
+                if (form.ControllerIsRunning(replacement)) throw new Exception("A process was running before Start succeeded.");
+                nextLifetime.MarkStarted();
+                oldLifetime.MarkExited();
+                // Neither object has an OS process. Any accidental HasExited
+                // call throws, independently of synchronization-context hooks.
+                SynchronizationContext prior = SynchronizationContext.Current;
+                try
+                {
+                    SynchronizationContext.SetSynchronizationContext(new RejectManagedWaitContext());
+                    for (int index = 0; index < 1000; index++)
+                    {
+                        if (!form.ControllerIsRunning(replacement) || form.ControllerIsRunning(previous)) throw new Exception("A stale exit affected the replacement process.");
+                        if (NativeActivationSignal.TryConsume(signal)) throw new Exception("An unsignaled activation was consumed.");
+                    }
+                    signal.Set();
+                    if (!NativeActivationSignal.TryConsume(signal) || NativeActivationSignal.TryConsume(signal)) throw new Exception("Activation auto-reset semantics changed.");
+                    nextLifetime.MarkExited();
+                    if (form.ControllerIsRunning(replacement)) throw new Exception("Exit did not invalidate UI liveness.");
+                }
+                finally { SynchronizationContext.SetSynchronizationContext(prior); Set(form, "controller", null); Set(form, "controllerLifetime", null); }
+            }
+            rows.Add(new { scenario = "ui-liveness-and-activation-do-not-enter-managed-waits", passed = true });
+            for (int index = 0; index < 100; index++)
+            {
+                NativeProcessLifetime lifetime = new NativeProcessLifetime(null);
+                Task.WhenAll(Task.Run((Action)lifetime.MarkStarted), Task.Run((Action)lifetime.MarkExited)).GetAwaiter().GetResult();
+                if (lifetime.IsRunning) throw new Exception("A start/exit race resurrected an exited process.");
+                lifetime.MarkStarted();
+                if (lifetime.IsRunning) throw new Exception("A late Start reset the terminal exit state.");
+            }
+            rows.Add(new { scenario = "process-start-exit-races-remain-terminal", passed = true });
+            EventWaitHandle disposed = new EventWaitHandle(false, EventResetMode.AutoReset);
+            disposed.Dispose();
+            try { NativeActivationSignal.TryConsume(disposed); throw new Exception("A disposed activation handle was accepted."); }
+            catch (ObjectDisposedException) { }
+            rows.Add(new { scenario = "activation-handle-disposal-is-safe", passed = true });
+        }
 
         private static void Run(string scenario)
         {
@@ -95,7 +154,10 @@ namespace CodeAgent.DesktopLauncher
                             form.Close(); // A repeated close cannot add a native strip over the web dialog.
                             if (status.Visible) throw new Exception("Repeated close showed a duplicate native bar.");
                             webDialogResolved = true;
-                            ((TaskCompletionSource<bool>)typeof(LauncherWindow).GetField("closeReply", Hidden).GetValue(form)).TrySetResult(scenario == "web-dialog-allow");
+                            TaskCompletionSource<bool> reply = (TaskCompletionSource<bool>)typeof(LauncherWindow).GetField("closeReply", Hidden).GetValue(form);
+                            Task continuation = reply.Task.ContinueWith(delegate { }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.FromCurrentSynchronizationContext());
+                            reply.TrySetResult(scenario == "web-dialog-allow");
+                            if (continuation.IsCompleted) throw new Exception("The close reply dispatched its UI continuation inside the WebView callback.");
                             if (scenario == "web-dialog-allow") verified = true;
                             return;
                         }
@@ -105,7 +167,7 @@ namespace CodeAgent.DesktopLauncher
                             if (++repeats <= 3) { form.Close(); if (exits != 1) throw new Exception("Repeated close duplicated exit RPC."); return; }
                             verified = exits == 1 && sawProgress; release.TrySetResult(new Dictionary<string, object>()); return;
                         }
-                        if (!Flag(form, "closing") && !Flag(form, "permitClose") && scenario != "normal" && scenario != "actual-http-deadline" && scenario != "repeated-close")
+                        if (!Flag(form, "closing") && !Flag(form, "permitClose") && scenario != "normal" && scenario != "startup-close-declined" && scenario != "actual-http-deadline" && scenario != "blocking-shutdown-action" && scenario != "repeated-close")
                         {
                             if (scenario == "rpc-never-completes" && (exits != 1 || elapsed.ElapsedMilliseconds < 150)) throw new Exception("Exit RPC did not obey the injected deadline.");
                             if (scenario == "script-never-completes" && (decisions != 1 || exits != 0 || elapsed.ElapsedMilliseconds < 4500)) throw new Exception("Unresponsive JavaScript bypassed dirty protection.");
@@ -125,18 +187,81 @@ namespace CodeAgent.DesktopLauncher
                 form.Shown += delegate {
                     form.BeginInvoke((Action)(async delegate {
                         elapsed.Restart(); initialContentHeight = form.Controls[0].Height; inspect.Start();
+                        if (scenario == "startup-close-declined")
+                        {
+                            TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+                            listener.Start();
+                            try
+                            {
+                                Set(form, "workbenchReady", false);
+                                Process current = Process.GetCurrentProcess();
+                                NativeProcessLifetime lifetime = new NativeProcessLifetime(current); lifetime.MarkStarted();
+                                Set(form, "controller", current); Set(form, "controllerLifetime", lifetime);
+                                Set(form, "controllerUrl", new Uri("http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port + "/"));
+                                form.CloseExitOverride = delegate { exits++; return release.Task; };
+                                form.Close();
+                                Task ready = (Task)typeof(LauncherWindow).GetMethod("WaitForWorkspaceAsync", Hidden).Invoke(form, null);
+                                if (!Flag(form, "closing") || ready.IsCompleted) throw new Exception("Startup did not wait for the close decision.");
+                                release.SetException(new InvalidOperationException("The startup operation is running."));
+                                using (TcpClient client = await NativeAsyncDeadline.Run(listener.AcceptTcpClientAsync(), 2500, "No readiness request after declining close.", null, CancellationToken.None))
+                                using (NetworkStream stream = client.GetStream())
+                                using (StreamReader reader = new StreamReader(stream))
+                                {
+                                    string request = await reader.ReadLineAsync();
+                                    if (request != "POST /api/desktop/rpc HTTP/1.1" || decisions != 1 || Flag(form, "closing"))
+                                        throw new Exception("Startup resumed outside the accepted close decision.");
+                                    string body = "{\"desktop\":{\"ready\":true},\"services\":[{\"id\":\"backend\",\"state\":\"healthy\"},{\"id\":\"frontend\",\"state\":\"healthy\"}]}";
+                                    string http = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n" + body;
+                                    byte[] bytes = System.Text.Encoding.ASCII.GetBytes(http);
+                                    await stream.WriteAsync(bytes, 0, bytes.Length);
+                                    await ready;
+                                }
+                                verified = true;
+                            }
+                            catch (Exception failure) { error = failure; }
+                            finally { listener.Stop(); Set(form, "controller", null); Set(form, "controllerLifetime", null); }
+                            form.CloseExitOverride = delegate { exits++; return Task.FromResult(new Dictionary<string, object>()); };
+                        }
+                        if (scenario == "blocking-shutdown-action")
+                        {
+                            ManualResetEventSlim unblock = new ManualResetEventSlim(false);
+                            TaskCompletionSource<bool> backgroundFinished = new TaskCompletionSource<bool>();
+                            try
+                            {
+                                int uiThread = Thread.CurrentThread.ManagedThreadId;
+                                bool sameThread = false, timedOut = false;
+                                try
+                                {
+                                    await NativeAsyncDeadline.RunBackground(delegate
+                                    {
+                                        try { sameThread = Thread.CurrentThread.ManagedThreadId == uiThread; unblock.Wait(); throw new IOException("late pipe failure"); }
+                                        finally { backgroundFinished.TrySetResult(true); }
+                                    }, 300, "pipe deadline");
+                                }
+                                catch (TimeoutException) { timedOut = true; }
+                                if (!timedOut || sameThread || heartbeats < 2 || elapsed.ElapsedMilliseconds > 2000)
+                                    throw new Exception("Blocked controller pipe prevented UI heartbeats or missed its deadline.");
+                                verified = true;
+                            }
+                            catch (Exception failure) { error = failure; }
+                            finally { unblock.Set(); }
+                            await backgroundFinished.Task;
+                            unblock.Dispose();
+                        }
                         if (scenario == "actual-http-deadline")
                         {
                             TcpListener listener = new TcpListener(IPAddress.Loopback, 0); listener.Start();
                             Task<TcpClient> accept = listener.AcceptTcpClientAsync();
                             try
                             {
-                                Set(form, "controller", Process.GetCurrentProcess()); Set(form, "controllerUrl", new Uri("http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port + "/")); Set(form, "nonce", "test-only-nonce");
+                                Process current = Process.GetCurrentProcess();
+                                NativeProcessLifetime lifetime = new NativeProcessLifetime(current); lifetime.MarkStarted();
+                                Set(form, "controller", current); Set(form, "controllerLifetime", lifetime); Set(form, "controllerUrl", new Uri("http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port + "/")); Set(form, "nonce", "test-only-nonce");
                                 Task<Dictionary<string, object>> rpc = (Task<Dictionary<string, object>>)typeof(LauncherWindow).GetMethod("DesktopRpcAsync", Hidden).Invoke(form, new object[] { "status", null, 150, CancellationToken.None });
                                 try { await rpc; throw new Exception("Hanging HTTP unexpectedly completed."); } catch (TimeoutException) { verified = true; }
                             }
                             catch (Exception failure) { error = failure; }
-                            finally { if (accept.IsCompleted && accept.Status == TaskStatus.RanToCompletion) accept.Result.Dispose(); listener.Stop(); Set(form, "controller", null); }
+                            finally { if (accept.IsCompleted && accept.Status == TaskStatus.RanToCompletion) accept.Result.Dispose(); listener.Stop(); Set(form, "controller", null); Set(form, "controllerLifetime", null); }
                         }
                         form.Close();
                     }));

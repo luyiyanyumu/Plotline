@@ -4,18 +4,20 @@ import {mkdir,writeFile} from 'node:fs/promises'
 import {resolve,join} from 'node:path'
 const base=process.argv[2]||'http://127.0.0.1:62485',out=resolve(process.argv[3]||'.tmp/model-selector-browser')
 await mkdir(out,{recursive:true})
-const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'playwright-core')
 const {chromium}=pw.default||pw
 const source=await(await fetch(base+'/src/components/code/ModelSelector.vue')).text(),vue=source.match(/from ["']([^"']*vue\.js[^"']*)["']/)?.[1]
 assert.ok(vue,'Run the source Vite server')
 const groups=[{id:'default',name:'Default provider',configured:true,models:[{id:'alpha-chat',name:'Alpha Chat'},{id:'alpha-code',name:'Alpha Code'},{id:'alpha-long',name:'Alpha Long'}]},
  {id:'profile-b',name:'Beta provider',configured:true,models:[{id:'beta-one',name:'Beta One'},{id:'beta-two',name:'Beta Two'},
+ {id:'beta-three',name:'Beta Three'},
  {id:'beta-thinking',name:'Beta Thinking',reasoning:{efforts:[{id:'off',name:'关闭'},{id:'low',name:'低'},{id:'high',name:'高'},{id:'max',name:'最高'}],defaultEffort:'high'}},
- {id:'beta-provider-default',name:'Provider Default',reasoning:{efforts:[{id:'custom',name:'自定强度'}]}}]}]
+ {id:'beta-provider-default',name:'Provider Default',reasoning:{efforts:[{id:'custom',name:'自定强度'}]}}]},
+ {id:'unconfigured',name:'Missing credentials',configured:false,models:[{id:'unavailable-model',name:'Unavailable Model'}]}]
 const current={a:{provider:'default',model:'alpha-chat'},b:{provider:'profile-b',model:'beta-one'}},calls=[],checks=[],errors=[],unexpected=[]
 const directory=id=>({groups,current:current[id],default:{provider:'default',model:'alpha-chat'},available:true,inherited:false})
 let rejectSelection=false,held=null,holdA=false,heldWrite=null,holdWrite=false
-const browser=await chromium.launch({executablePath:process.env.CHROME_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true})
+const browser=await chromium.launch({executablePath:process.env.CHROME_PATH || undefined,headless:true})
 const page=await browser.newPage({viewport:{width:1024,height:760}})
 page.on('pageerror',error=>errors.push(error.message))
 await page.route('**/api/**',async route=>{
@@ -33,18 +35,40 @@ await page.route('**/api/**',async route=>{
 })
 await page.route('**/__selector-fixture',route=>route.fulfill({contentType:'text/html',body:`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="app"></div><script type="module">import{createApp,h,ref}from'${vue}';import View from'/src/components/code/ModelSelector.vue';import'/src/style.css';createApp({setup(){const id=ref('a'),visible=ref(true);window.switchModelSession=value=>id.value=value;window.toggleModelVisible=value=>visible.value=value;return()=>h('div',{style:'position:fixed;bottom:24px;right:24px;max-width:calc(100% - 48px)'},[h(View,{sessionId:id.value,visible:visible.value,onOpenSettings:section=>window.settingsSection=section})])}}).mount('#app')</script></html>`}))
 const trigger=page.getByRole('button',{name:/选择会话模型/}),dialog=page.getByRole('dialog',{name:'会话模型选择'})
-async function modelList(){await trigger.click();await dialog.getByRole('button',{name:/^模型/}).click();await page.getByRole('listbox',{name:'可用模型'}).waitFor()}
+const rootRow=pane=>dialog.locator(`[data-pane="${pane}"]`)
+const providers=dialog.getByRole('listbox',{name:'模型提供方',exact:true})
+const models=dialog.getByRole('listbox',{name:'可用模型',exact:true})
+async function providerList(){await trigger.click();await rootRow('providers').click();await providers.waitFor()}
+async function modelList(provider){
+ await trigger.click()
+ if(provider){await rootRow('providers').click();await providers.getByRole('option',{name:provider,exact:true}).click()}
+ else await rootRow('models').click()
+ await models.waitFor()
+}
 async function bounds(label){const box=await dialog.boundingBox(),size=page.viewportSize();assert.ok(box.x>=0&&box.x+box.width<=size.width+1&&box.y>=0&&box.y+box.height<=size.height+1,JSON.stringify(box));checks.push(label)}
 const report={passed:false,checks}
 try{
  await page.goto(base+'/__selector-fixture');await page.getByRole('button',{name:'选择会话模型：Alpha Chat'}).waitFor()
  await trigger.click();assert.equal(await dialog.getByText('推理强度',{exact:true}).count(),0);await bounds('root menu stays anchored and shows only supported controls')
- await page.screenshot({path:join(out,'model-menu-root.png')});await dialog.getByRole('button',{name:/^模型/}).click()
+ assert.match(await rootRow('providers').innerText(),/Default provider/)
+ await page.screenshot({path:join(out,'model-menu-root.png')});await rootRow('models').click();await models.waitFor()
+ assert.equal(await models.getByRole('option').count(),3);assert.equal(await models.getByRole('option',{name:'Beta Two',exact:true}).count(),0)
+ await page.keyboard.press('Escape');await rootRow('providers').click();await providers.waitFor()
+ assert.equal(await providers.getByRole('option',{name:'Default provider',exact:true}).getAttribute('aria-selected'),'true')
+ assert.equal(await providers.getByRole('option',{name:/Missing credentials/}).isDisabled(),true)
+ assert.equal(await providers.getByRole('option',{name:'Default provider',exact:true}).evaluate(el=>el===document.activeElement),true)
+ await page.screenshot({path:join(out,'provider-list.png')});await page.keyboard.press('ArrowDown');await page.keyboard.press('Enter');await models.waitFor()
+ assert.equal(calls.length,0,'Provider navigation must wait for a concrete model before saving')
+ assert.equal(await models.getByRole('option',{name:'Alpha Chat',exact:true}).count(),0)
+ assert.deepEqual(current.a,{provider:'default',model:'alpha-chat'})
+ checks.push('provider row shows the selected connection; model lists are scoped; unavailable providers are disabled; keyboard provider navigation performs no save')
  await page.getByRole('searchbox',{name:'搜索模型'}).fill('btw');await page.getByRole('option',{name:'Beta Two',exact:true}).waitFor();assert.equal(await page.getByRole('option').count(),1)
  await page.keyboard.press('Enter');await dialog.waitFor({state:'detached'});assert.deepEqual(calls.at(-1),{id:'a',body:{provider:'profile-b',model:'beta-two'}})
- await page.getByRole('button',{name:'选择会话模型：Beta Two'}).waitFor();checks.push('grouped fuzzy search and Enter save only the addressed session selection')
- await modelList();await page.keyboard.press('Escape');assert.equal(await dialog.getByRole('button',{name:/^模型/}).count(),1);await page.keyboard.press('Escape');await dialog.waitFor({state:'detached'});assert.equal(await trigger.evaluate(el=>el===document.activeElement),true);checks.push('Escape returns through the menu and restores trigger focus')
- rejectSelection=true;await modelList();await page.getByRole('option',{name:'Alpha Code',exact:true}).click();await page.getByRole('alert').filter({hasText:'Fixture selection refused'}).waitFor();assert.equal(await trigger.innerText(),'Beta Two\n⌄');await page.screenshot({path:join(out,'model-selection-error.png')});checks.push('rejected selection leaves the previous model and a recoverable error')
+ await page.getByRole('button',{name:'选择会话模型：Beta Two'}).waitFor();assert.deepEqual(current.b,{provider:'profile-b',model:'beta-one'});assert.deepEqual(directory('a').default,{provider:'default',model:'alpha-chat'});checks.push('provider-scoped fuzzy search and Enter save only the addressed session selection')
+ await page.reload();await page.getByRole('button',{name:'选择会话模型：Beta Two'}).waitFor();assert.equal(calls.length,1)
+ await trigger.click();assert.match(await rootRow('providers').innerText(),/Beta provider/);await page.keyboard.press('Escape');checks.push('reloading the component restores the saved provider and model without modifying another session or the global default')
+ await modelList();await page.keyboard.press('Escape');assert.equal(await rootRow('models').count(),1);await page.keyboard.press('Escape');await dialog.waitFor({state:'detached'});assert.equal(await trigger.evaluate(el=>el===document.activeElement),true);checks.push('Escape returns through the menu and restores trigger focus')
+ rejectSelection=true;await modelList('Default provider');await page.getByRole('option',{name:'Alpha Code',exact:true}).click();await page.getByRole('alert').filter({hasText:'Fixture selection refused'}).waitFor();assert.equal(await trigger.innerText(),'Beta Two');await page.screenshot({path:join(out,'model-selection-error.png')});checks.push('rejected provider/model selection leaves the previous model and a recoverable error')
  rejectSelection=false;await dialog.getByRole('button',{name:'返回模型菜单'}).click();await dialog.getByRole('button',{name:/管理模型提供方/}).click();assert.equal(await page.evaluate(()=>window.settingsSection),'models');checks.push('manage providers opens the actual model settings section')
  await modelList();await page.getByRole('searchbox',{name:'搜索模型'}).fill('Beta Thinking');await page.getByRole('option',{name:'Beta Thinking',exact:true}).click()
  assert.deepEqual(calls.at(-1).body,{provider:'profile-b',model:'beta-thinking'})
@@ -72,9 +96,11 @@ try{
  holdWrite=false;await heldWrite.fulfill({contentType:'application/json',body:JSON.stringify(directory('a'))})
  await page.getByRole('button',{name:'选择会话模型：Beta Two',exact:true}).waitFor();assert.equal(await trigger.isEnabled(),true)
  await trigger.click();assert.equal(await dialog.getByText('推理强度',{exact:true}).count(),0);await page.keyboard.press('Escape');checks.push('switching to unsupported models clears effort; visibility refresh cannot strand an in-flight selection in saving state')
- await page.setViewportSize({width:320,height:700});await modelList();await bounds('320px model list remains within the viewport');await page.screenshot({path:join(out,'model-list-320.png')});await page.keyboard.press('Escape');await page.keyboard.press('Escape')
+ await page.setViewportSize({width:320,height:700});await providerList();await bounds('320px provider list remains within the viewport');await page.screenshot({path:join(out,'provider-list-320.png')})
+ await page.keyboard.press('Escape');assert.equal(await rootRow('providers').evaluate(el=>el===document.activeElement),true);await page.keyboard.press('Escape');await modelList();await bounds('320px model list remains within the viewport');await page.screenshot({path:join(out,'model-list-320.png')});await page.keyboard.press('Escape');await page.keyboard.press('Escape')
  holdA=true;await trigger.click();await page.waitForFunction(()=>document.querySelector('.model-trigger')?.innerText.includes('…'))
  await page.evaluate(()=>window.switchModelSession('b'));await page.getByRole('button',{name:'选择会话模型：Beta One'}).waitFor();assert.ok(held);holdA=false;await held.fulfill({contentType:'application/json',body:JSON.stringify(directory('a'))});await new Promise(done=>setTimeout(done,100));assert.equal(await page.getByRole('button',{name:'选择会话模型：Beta One'}).count(),1);checks.push('late catalog response from another session cannot overwrite current selection')
+ assert.deepEqual(current.b,{provider:'profile-b',model:'beta-one'});assert.deepEqual(directory('a').default,{provider:'default',model:'alpha-chat'})
  assert.deepEqual(errors,[]);assert.deepEqual(unexpected,[]);report.passed=true;report.mutations=calls
 }catch(error){report.error=error.stack;throw error}
 finally{await writeFile(join(out,'report.json'),JSON.stringify(report,null,2));await browser.close();console.log(JSON.stringify(report))}

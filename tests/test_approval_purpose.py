@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from code_agent.agent.loop import AgentLoop, DEFAULT_SYSTEM_PROMPT
-from code_agent.models.approval import approval_details
+from code_agent.models.approval import approval_details, execution_explanation
 from code_agent.models.events import EventType, ModelTurn, ToolCall
 from code_agent.permissions.hooks import ApprovalRequest, PermissionManager
 from code_agent.permissions.policy import Decision, PolicyResult
@@ -23,6 +23,8 @@ from code_agent.tools.registry import FilteredToolRegistry, ToolRegistry
 
 PURPOSE = "延长临时浏览器检查的等待时间，并核查页面资源是否正常加载，以定位检查卡顿。"
 EFFECTS = ["修改临时目录中的检查脚本，不修改项目源代码。", "访问本地前端资源并读取临时开发日志。"]
+REPAIR_PURPOSE = "核对缺说明调用对应的本地合成文件。"
+REPAIR_EFFECTS = ["仅操作冻结调用中指定的测试文件，不改变其业务参数。"]
 
 
 class SpyTool(Tool):
@@ -62,6 +64,13 @@ def make_loop(workspace, script, approver):
 
 def action(path="fixture.txt", *, purpose=PURPOSE, effects=EFFECTS):
     return ToolCall(name=SpyTool.name, arguments={"path": path, "_approval": {"purpose": purpose, "effects": effects}})
+
+
+def model_repair(*calls):
+    """A model-authored metadata-only response for these frozen call IDs."""
+    return OfflineProvider.text_turn(json.dumps({"explanations": [
+        {"call_id": call.id, "purpose": REPAIR_PURPOSE, "effects": REPAIR_EFFECTS} for call in calls
+    ]}, ensure_ascii=False))
 
 
 def test_tool_schema_declares_metadata_without_mutating_original_parameters():
@@ -124,22 +133,27 @@ def test_parallel_calls_keep_their_own_purpose(workspace):
     assert all("_approval" not in call for call in tool.calls)
 
 
-def test_missing_explanation_never_opens_approval_or_copies_command_or_permission_reason(workspace):
+def test_missing_explanation_is_model_repaired_before_ordinary_permission_approval(workspace):
     requests = []
 
     async def decide(req):
         requests.append(req)
         return False
 
-    loop, tool, _ = make_loop(workspace, [OfflineProvider.tool_call_turn(SpyTool.name, {"path": "legacy.txt"}),
+    invalid = ToolCall(name=SpyTool.name, arguments={"path": "legacy.txt"})
+    loop, tool, _ = make_loop(workspace, [ModelTurn(tool_calls=[invalid]), model_repair(invalid),
                                         OfflineProvider.text_turn("done")], decide)
     asyncio.run(loop.run("legacy request"))
     events = loop.transcript.replay(loop.session_id)
-    assert requests == [] and tool.calls == [] and loop.permissions.history == []
-    assert not any(event.type in (EventType.approval_request, EventType.approval_decided) for event in events)
+    expected = execution_explanation(tool.name, {"path": "legacy.txt", "_approval": {
+        "purpose": REPAIR_PURPOSE, "effects": REPAIR_EFFECTS}})
+    assert len(requests) == 1 and tool.calls == []
+    assert requests[0].purpose == expected["purpose"] and requests[0].effects == expected["effects"]
+    assert requests[0].purpose_source == "agent" and loop.provider.calls == 3
+    assert "fixture policy requires approval" not in expected["purpose"]
+    assert any(event.type == EventType.approval_request for event in events)
     result = next(event.payload["result"] for event in events if event.type == EventType.tool_result)
-    assert result.startswith("[tool error]") and "purpose" in result and "effects" in result
-    assert "尚未发起审批，也未执行" in result
+    assert result.startswith("[permission denied]") and "执行说明不完整" not in result
 
 
 @pytest.mark.parametrize("metadata", [
@@ -150,7 +164,7 @@ def test_missing_explanation_never_opens_approval_or_copies_command_or_permissio
     {"purpose": {"bad": "type"}, "effects": EFFECTS},
     {"thinking_delta": "PRIVATE-FIXTURE", "reasoning_content": "PRIVATE-FIXTURE"},
 ])
-def test_incomplete_public_explanation_cannot_reach_human_or_take_write_lease(workspace, metadata):
+def test_incomplete_public_explanation_cannot_dispatch_or_request_single_use_approval(workspace, metadata):
     requests, leases = [], []
 
     async def decide(req):
@@ -165,15 +179,12 @@ def test_incomplete_public_explanation_cannot_reach_human_or_take_write_lease(wo
     result = asyncio.run(loop._execute_tool(ToolCall(name=tool.name, arguments={
         "path": "fixture.txt", "_approval": metadata,
     }), ToolContext(loop.session_id, workspace)))
-    assert result.startswith("[tool error]") and "审批说明不完整" in result
+    assert result.startswith("[tool error]") and "本次调用尚未执行" in result
     assert "PRIVATE-FIXTURE" not in result
-    assert requests == tool.calls == leases == loop.permissions.history == []
-    assert policy.calls == [{"path": "fixture.txt"}]
-    assert not any(event.type in (EventType.approval_request, EventType.approval_decided)
-                   for event in loop.transcript.replay(loop.session_id))
+    assert requests == tool.calls == leases == policy.calls == loop.permissions.history == []
 
 
-def test_model_can_correct_missing_metadata_then_request_exactly_one_approval(workspace):
+def test_missing_metadata_requires_model_correction_before_approval(workspace):
     requests = []
 
     async def decide(req):
@@ -181,13 +192,16 @@ def test_model_can_correct_missing_metadata_then_request_exactly_one_approval(wo
         return True
 
     invalid = ToolCall(name=SpyTool.name, arguments={"path": "fixture.txt"})
-    loop, tool, _ = make_loop(workspace, [ModelTurn(tool_calls=[invalid]), ModelTurn(tool_calls=[action()]),
+    loop, tool, _ = make_loop(workspace, [ModelTurn(tool_calls=[invalid]), model_repair(invalid),
                                         OfflineProvider.text_turn("done")], decide)
     assert asyncio.run(loop.run("correct synthetic request")).text == "done"
     events = loop.transcript.replay(loop.session_id)
     results = [event.payload["result"] for event in events if event.type == EventType.tool_result]
-    assert results[0].startswith("[tool error]") and results[1] == "fixture finished"
-    assert len(requests) == 1 and requests[0].purpose == PURPOSE and requests[0].effects == EFFECTS
+    assert results == ["fixture finished"] and loop.provider.calls == 3
+    expected = execution_explanation(tool.name, {"path": "fixture.txt", "_approval": {
+        "purpose": REPAIR_PURPOSE, "effects": REPAIR_EFFECTS}})
+    assert len(requests) == 1 and requests[0].purpose == expected["purpose"] and requests[0].effects == expected["effects"]
+    assert requests[0].purpose_source == "agent"
     assert len([event for event in events if event.type == EventType.approval_request]) == 1
     assert tool.calls == [{"path": "fixture.txt"}]
     assert loop.permissions.mode == "workspace-write"
@@ -203,18 +217,21 @@ def test_parallel_missing_call_does_not_borrow_sibling_explanation(workspace):
     invalid = ToolCall(name=SpyTool.name, arguments={"path": "missing.txt"})
     valid = action("explained.txt")
     loop, tool, _ = make_loop(workspace, [ModelTurn(tool_calls=[invalid, valid]),
-                                        OfflineProvider.text_turn("done")], decide)
+                                        model_repair(invalid), OfflineProvider.text_turn("done")], decide)
     asyncio.run(loop.run("parallel synthetic requests"))
     results = {event.payload["call_id"]: event.payload["result"]
                for event in loop.transcript.replay(loop.session_id) if event.type == EventType.tool_result}
-    assert results[invalid.id].startswith("[tool error]")
+    assert results[invalid.id] == "fixture finished"
     assert results[valid.id] == "fixture finished"
-    assert len(requests) == 1 and json.loads(requests[0].command) == {"path": "explained.txt"}
-    assert tool.calls == [{"path": "explained.txt"}]
+    by_path = {json.loads(request.command)["path"]: request for request in requests}
+    assert set(by_path) == {"missing.txt", "explained.txt"}
+    assert by_path["missing.txt"].purpose_source == "agent" and by_path["missing.txt"].purpose == REPAIR_PURPOSE
+    assert by_path["explained.txt"].purpose == PURPOSE and by_path["explained.txt"].purpose_source == "agent"
+    assert {call["path"] for call in tool.calls} == {"missing.txt", "explained.txt"}
 
 
 @pytest.mark.parametrize("boundary", ["deny", "unavailable", "allow", "no_approver"])
-def test_missing_explanation_preserves_existing_availability_and_policy_priorities(workspace, boundary):
+def test_missing_explanation_is_rejected_before_any_availability_policy_or_approval(workspace, boundary):
     requests = []
 
     async def decide(req):
@@ -231,12 +248,96 @@ def test_missing_explanation_preserves_existing_availability_and_policy_prioriti
                     arguments={"path": "fixture.txt"})
     result = asyncio.run(loop._execute_tool(call, ToolContext(loop.session_id, workspace)))
     assert requests == []
-    if boundary == "allow":
-        assert result == "fixture finished" and tool.calls == [{"path": "fixture.txt"}]
-    elif boundary == "unavailable":
-        assert "tool not available" in result and "审批说明不完整" not in result and tool.calls == []
+    assert result.startswith("[tool error]") and "本次调用尚未执行" in result and tool.calls == []
+
+
+@pytest.mark.parametrize("access", ["full-access", "allow"])
+@pytest.mark.parametrize("with_approver", [True, False])
+@pytest.mark.parametrize("metadata", [
+    None, "malformed", {},
+    {"purpose": "   ", "effects": EFFECTS},
+    {"purpose": PURPOSE, "effects": []},
+    {"purpose": PURPOSE, "effects": [None, 123, "  "]},
+    {"purpose": {"bad": "type"}, "effects": EFFECTS},
+    {"thinking_delta": "PRIVATE-FIXTURE", "reasoning_content": "PRIVATE-FIXTURE"},
+])
+def test_approval_free_calls_still_require_a_model_authored_public_explanation(
+    workspace, access, with_approver, metadata,
+):
+    requests, leases, evaluated = [], [], []
+
+    async def approve(request):
+        requests.append(request)
+        return True
+
+    loop, tool, _ = make_loop(workspace, [], approve if with_approver else None)
+    if access == "full-access":
+        loop.permissions.mode = access
     else:
-        assert result.startswith("[permission denied]") and "审批说明不完整" not in result and tool.calls == []
+        class Allow:
+            def evaluate(self, arguments, ctx):
+                evaluated.append(dict(arguments))
+                return PolicyResult(Decision.allow, "fixture allow policy")
+        loop.permissions.register_policy(tool.name, Allow())
+    original_lease = loop.registry.write_lease
+    loop.registry.write_lease = lambda name, args, ctx: (leases.append(dict(args)), original_lease(name, args, ctx))[1]
+    result = asyncio.run(loop._execute_tool(ToolCall(name=tool.name, arguments={
+        "path": "fixture.txt", "_approval": metadata,
+    }), ToolContext(loop.session_id, workspace)))
+
+    assert result.startswith("[tool error]") and "本次调用尚未执行" in result and "PRIVATE-FIXTURE" not in result
+    assert tool.calls == leases == []
+    assert requests == loop.permissions.history == []
+    assert evaluated == []
+    assert not any(event.type in (EventType.approval_request, EventType.approval_decided)
+                   for event in loop.transcript.replay(loop.session_id))
+
+
+@pytest.mark.parametrize("with_approver", [True, False])
+def test_full_access_missing_explanation_executes_once_after_model_metadata_repair(workspace, with_approver):
+    requests, leases = [], []
+
+    async def approve(request):
+        requests.append(request)
+        return True
+
+    invalid = ToolCall(name=SpyTool.name, arguments={"path": "fixture.txt"})
+    loop, tool, _ = make_loop(workspace, [ModelTurn(tool_calls=[invalid]), model_repair(invalid),
+                                        OfflineProvider.text_turn("done")], approve if with_approver else None)
+    loop.permissions.mode = "full-access"
+    original_lease = loop.registry.write_lease
+    loop.registry.write_lease = lambda name, args, ctx: (leases.append(dict(args)), original_lease(name, args, ctx))[1]
+
+    result = asyncio.run(loop.run("supply an execution explanation before the fixture"))
+    events = loop.transcript.replay(loop.session_id)
+    receipts = [event.payload["result"] for event in events if event.type == EventType.tool_result]
+    assert result.text == "done" and result.turns == 3 and loop.provider.calls == 3
+    assert receipts == ["fixture finished"]
+    assert tool.calls == leases == [{"path": "fixture.txt"}]
+    assert requests == loop.permissions.history == []
+    assert not any(event.type in (EventType.approval_request, EventType.approval_decided) for event in events)
+    completed = next(event for event in events if event.type == EventType.tool_use and event.payload["call"]["id"] == invalid.id)
+    assert completed.payload["explanation"] == execution_explanation(tool.name, {"path": "fixture.txt", "_approval": {
+        "purpose": REPAIR_PURPOSE, "effects": REPAIR_EFFECTS}})
+    assert completed.payload["explanation"]["source"] == "agent"
+
+
+def test_full_access_mixed_calls_cannot_borrow_a_sibling_public_explanation(workspace):
+    invalid = ToolCall(name=SpyTool.name, arguments={"path": "missing.txt"})
+    valid = action("explained.txt")
+    loop, tool, _ = make_loop(workspace, [ModelTurn(tool_calls=[invalid, valid]),
+                                        model_repair(invalid), OfflineProvider.text_turn("done")], None)
+    loop.permissions.mode = "full-access"
+    asyncio.run(loop.run("mixed automatic fixture calls"))
+    events = loop.transcript.replay(loop.session_id)
+    results = {event.payload["call_id"]: event.payload["result"] for event in events if event.type == EventType.tool_result}
+    assert results[invalid.id] == results[valid.id] == "fixture finished"
+    assert {arguments["path"] for arguments in tool.calls} == {"missing.txt", "explained.txt"}
+    uses = {event.payload["call"]["id"]: event.payload["explanation"] for event in events if event.type == EventType.tool_use}
+    assert uses[invalid.id]["source"] == "agent" and uses[invalid.id]["purpose"] == REPAIR_PURPOSE
+    assert uses[valid.id]["source"] == "agent" and uses[valid.id]["purpose"] == PURPOSE
+    assert loop.permissions.history == []
+    assert not any(event.type in (EventType.approval_request, EventType.approval_decided) for event in events)
 
 
 def test_direct_dispatch_strips_metadata_even_when_malformed(workspace):
@@ -341,6 +442,23 @@ def test_approval_repo_persists_and_recovers_explanation_after_reopen(tmp_path):
         db.close()
 
 
+@pytest.mark.parametrize("purpose_source", ["system", "mixed"])
+def test_generated_approval_provenance_survives_database_reopen(tmp_path, purpose_source):
+    path = tmp_path / "generated-purpose.db"
+    db = Database(path)
+    aid = ApprovalRepo(db).create("s-fixture", "u-fixture", "read_file", "{}", "grant required",
+                                  purpose=PURPOSE, effects=EFFECTS, purpose_source=purpose_source)
+    db.close()
+    db = Database(path)
+    try:
+        row = ApprovalRepo(db).get(aid)
+        assert row["purpose"] == PURPOSE and row["effects"] == EFFECTS
+        assert row["purpose_source"] == purpose_source
+        assert ApprovalRepo(db).pending_for_session("s-fixture")[0] == row
+    finally:
+        db.close()
+
+
 def test_old_database_migration_retains_command_and_marks_missing_purpose(tmp_path):
     path = tmp_path / "legacy.db"
     with sqlite3.connect(path) as connection:
@@ -367,7 +485,8 @@ def client(agent_home, monkeypatch):
         yield client
 
 
-def test_pending_get_and_ws_reconnect_keep_purpose_without_executing_or_approving(client):
+@pytest.mark.parametrize("purpose_source", ["agent", "system", "mixed"])
+def test_pending_get_and_ws_reconnect_keep_purpose_without_executing_or_approving(client, purpose_source):
     token = client.post("/api/v1/auth/login", json={"username": "admin", "password": "admin123"}).json()["token"]
     headers = {"Authorization": f"Bearer {token}"}
     sid = client.post("/api/v1/sessions", json={"permission_mode": "read-only"}, headers=headers).json()["id"]
@@ -375,7 +494,7 @@ def test_pending_get_and_ws_reconnect_keep_purpose_without_executing_or_approvin
     runtime = manager.get_runtime(sid, manager.session_repo.get(sid)["user_id"])
 
     async def begin():
-        runtime._task = asyncio.create_task(runtime._server_approver(ApprovalRequest(tool_name="fixture_action", command='{"path":"fixture.txt"}', reason="grant required", purpose=PURPOSE, effects=EFFECTS)))
+        runtime._task = asyncio.create_task(runtime._server_approver(ApprovalRequest(tool_name="fixture_action", command='{"path":"fixture.txt"}', reason="grant required", purpose=PURPOSE, effects=EFFECTS, purpose_source=purpose_source)))
         async with asyncio.timeout(3):
             while runtime.pending_approval() is None:
                 await asyncio.sleep(0.005)
@@ -383,6 +502,7 @@ def test_pending_get_and_ws_reconnect_keep_purpose_without_executing_or_approvin
     client.portal.call(begin)
     row = client.get(f"/api/v1/sessions/{sid}/approvals/pending", headers=headers).json()
     assert row["purpose"] == PURPOSE and row["effects"] == EFFECTS and row["scope"] == "once"
+    assert row["purpose_source"] == purpose_source
     assert client.get(f"/api/v1/sessions/{sid}/approvals/pending").status_code == 401
     for _ in range(2):
         with client.websocket_connect(f"/api/v1/sessions/{sid}/stream?token={token}") as socket:
@@ -396,3 +516,4 @@ def test_pending_get_and_ws_reconnect_keep_purpose_without_executing_or_approvin
     assert runtime.permission_mode == "read-only"
     assert client.get(f"/api/v1/sessions/{sid}/approvals/pending", headers=headers).json() == {}
     assert client.app.state.approvals.get(row["approval_id"])["purpose"] == PURPOSE
+    assert client.app.state.approvals.get(row["approval_id"])["purpose_source"] == purpose_source

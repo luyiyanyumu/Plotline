@@ -144,9 +144,66 @@ def test_upload_same_name_gets_dedup_suffix(client) -> None:
     r2 = client.post(f"/api/v1/sessions/{sid}/files", json=payload, headers=h).json()
     assert r1["name"] == "doc.txt"
     assert r2["name"] == "doc-1.txt"
+    uploads = client.app.state.sessions.workspaces_root / sid / "uploads"
+    (uploads / "doc-2.txt").mkdir()
+    r3 = client.post(f"/api/v1/sessions/{sid}/files", json=payload, headers=h).json()
+    assert r3["name"] == "doc-3.txt"
 
     files = client.get(f"/api/v1/sessions/{sid}/files", headers=h).json()
-    assert {f["name"] for f in files} == {"doc.txt", "doc-1.txt"}
+    assert {f["name"] for f in files} == {"doc.txt", "doc-1.txt", "doc-3.txt"}
+
+
+def test_upload_name_exhaustion_preserves_existing_files(client, monkeypatch) -> None:
+    from code_agent.api import app as app_module
+
+    h = _login(client)
+    sid = client.post("/api/v1/sessions", json={}, headers=h).json()["id"]
+    files = f"/api/v1/sessions/{sid}/files"
+    monkeypatch.setattr(app_module, "MAX_UPLOAD_NAME_ATTEMPTS", 2)
+    for data in (b"first", b"second"):
+        assert client.post(files, json={"name": "doc.txt", "content_b64": base64.b64encode(data).decode()}, headers=h).status_code == 200
+
+    result = client.post(files, json={"name": "doc.txt", "content_b64": PNG_MAGIC}, headers=h)
+    assert result.status_code == 409
+    uploads = client.app.state.sessions.workspaces_root / sid / "uploads"
+    assert {path.name: path.read_bytes() for path in uploads.iterdir()} == {"doc.txt": b"first", "doc-1.txt": b"second"}
+
+
+@pytest.mark.parametrize("inside_workspace", [True, False])
+def test_attachment_directory_cannot_be_a_link(client, tmp_path, inside_workspace) -> None:
+    h = _login(client)
+    sid = client.post("/api/v1/sessions", json={}, headers=h).json()["id"]
+    client.app.state.sessions.get_runtime(sid, client.app.state.sessions_repo.get(sid)["user_id"])
+    workspace = client.app.state.sessions.workspaces_root / sid
+    target = (workspace if inside_workspace else tmp_path) / "files-target"
+    target.mkdir()
+    (target / "existing.txt").write_bytes(b"existing")
+    try:
+        (workspace / "uploads").symlink_to(target, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory links unavailable")
+
+    files = f"/api/v1/sessions/{sid}/files"
+    assert client.get(files, headers=h).status_code == 409
+    assert client.post(files, json={"name": "capture.png", "content_b64": PNG_MAGIC}, headers=h).status_code == 409
+    assert {path.name: path.read_bytes() for path in target.iterdir()} == {"existing.txt": b"existing"}
+
+
+def test_attachment_list_ignores_non_regular_files(client, tmp_path) -> None:
+    h = _login(client)
+    sid = client.post("/api/v1/sessions", json={}, headers=h).json()["id"]
+    files = f"/api/v1/sessions/{sid}/files"
+    assert client.post(files, json={"name": "capture.png", "content_b64": PNG_MAGIC}, headers=h).status_code == 200
+    uploads = client.app.state.sessions.workspaces_root / sid / "uploads"
+    (uploads / "folder").mkdir()
+    try:
+        (uploads / "dangling.txt").symlink_to(tmp_path / "missing.txt")
+    except OSError:
+        pytest.skip("File links unavailable")
+
+    result = client.get(files, headers=h)
+    assert result.status_code == 200
+    assert result.json() == [{"name": "capture.png", "path": "uploads/capture.png", "size": 72}]
 
 
 def test_upload_rejects_bad_base64_and_empty(client) -> None:

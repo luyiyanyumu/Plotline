@@ -250,6 +250,154 @@ def test_existing_loop_reads_changed_runtime_permission_mode(runtime_factory):
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("from_worker_thread", [False, True])
+def test_full_access_upgrade_resumes_pending_operation_without_a_click(runtime_factory, from_worker_thread):
+    runtime, manager = runtime_factory([
+        write_turn("upgraded.txt"), OfflineProvider.text_turn("finished"),
+    ])
+    queue, events = runtime.subscribe(), []
+
+    async def scenario():
+        task = asyncio.create_task(runtime.submit("write a file"))
+        try:
+            request = await next_request(queue, events)
+            assert not (runtime.workspace / "upgraded.txt").exists()
+            if from_worker_thread:
+                await asyncio.to_thread(
+                    manager.set_permission_mode, runtime.session_id, runtime.user_id, "full-access",
+                )
+            else:
+                manager.set_permission_mode(runtime.session_id, runtime.user_id, "full-access")
+            assert (await asyncio.wait_for(task, 3)).text == "finished"
+        finally:
+            await cleanup(task)
+        drain(queue, events)
+        assert (runtime.workspace / "upgraded.txt").read_text(encoding="utf-8") == "approved content"
+        assert runtime.permission_mode == "full-access"
+        assert runtime.pending_approval() is None
+        assert not runtime.approval_repo.pending_for_session(runtime.session_id)
+        assert runtime.approval_repo.get(request["approval_id"])["status"] == "approved"
+        assert decisions(events, request["approval_id"])[-1]["approved"] is True
+        assert len([event for event in events if event.type == EventType.approval_request
+                    and event.payload.get("approval_id")]) == 1
+        assert not runtime.busy and runtime.phase == ""
+
+    asyncio.run(scenario(), debug=from_worker_thread)
+
+
+def test_full_access_upgrade_does_not_publish_queued_parallel_approvals(runtime_factory):
+    runtime, manager = runtime_factory([
+        ModelTurn(tool_calls=[
+            write_turn("upgrade-parallel-a.txt", "A").tool_calls[0],
+            write_turn("upgrade-parallel-b.txt", "B").tool_calls[0],
+        ], stop_reason="tool_use"),
+        OfflineProvider.text_turn("finished"),
+    ])
+    queue, events = runtime.subscribe(), []
+
+    async def scenario():
+        task = asyncio.create_task(runtime.submit("write both files"))
+        try:
+            request = await next_request(queue, events)
+            await asyncio.sleep(0)
+            assert len(runtime.approval_repo.pending_for_session(runtime.session_id)) == 1
+            manager.set_permission_mode(runtime.session_id, runtime.user_id, "full-access")
+            assert (await asyncio.wait_for(task, 3)).text == "finished"
+        finally:
+            await cleanup(task)
+        drain(queue, events)
+        assert (runtime.workspace / "upgrade-parallel-a.txt").read_text(encoding="utf-8") == "A"
+        assert (runtime.workspace / "upgrade-parallel-b.txt").read_text(encoding="utf-8") == "B"
+        assert len([event for event in events if event.type == EventType.approval_request
+                    and event.payload.get("approval_id")]) == 1
+        assert decisions(events, request["approval_id"])[-1]["approved"] is True
+        assert runtime.pending_approval() is None
+        assert not runtime.approval_repo.pending_for_session(runtime.session_id)
+        assert not runtime.busy and runtime.phase == ""
+
+    asyncio.run(scenario())
+
+
+def test_withdrawn_full_access_does_not_release_a_pending_operation(runtime_factory):
+    runtime, manager = runtime_factory([
+        write_turn("withdrawn.txt"), OfflineProvider.text_turn("finished"),
+    ])
+    queue, events = runtime.subscribe(), []
+
+    async def scenario():
+        task = asyncio.create_task(runtime.submit("write one file"))
+        try:
+            request = await next_request(queue, events)
+            manager.set_permission_mode(runtime.session_id, runtime.user_id, "full-access")
+            manager.set_permission_mode(runtime.session_id, runtime.user_id, "read-only")
+            # The grant changed back before the waiter's loop could apply it.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert runtime.pending_approval()["approval_id"] == request["approval_id"]
+            assert not task.done()
+            assert not (runtime.workspace / "withdrawn.txt").exists()
+            assert runtime.decide_approval(request["approval_id"], False)
+            await asyncio.wait_for(task, 3)
+        finally:
+            await cleanup(task)
+        drain(queue, events)
+        assert decisions(events, request["approval_id"])[-1]["approved"] is False
+        assert not (runtime.workspace / "withdrawn.txt").exists()
+        assert runtime.permission_mode == "read-only"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("human_approval", [False, True])
+def test_downgrade_after_approval_before_dispatch_preserves_only_human_once_grant(runtime_factory, human_approval):
+    runtime, manager = runtime_factory([
+        write_turn("dispatch-downgrade.txt"), OfflineProvider.text_turn("finished"),
+    ])
+    queue, events = runtime.subscribe(), []
+
+    async def scenario():
+        entered, release = asyncio.Event(), asyncio.Event()
+        original_before = runtime.before_tool_dispatch
+
+        async def pause_before_dispatch():
+            await original_before()
+            entered.set()
+            await release.wait()
+
+        runtime.before_tool_dispatch = pause_before_dispatch
+        task = asyncio.create_task(runtime.submit("write one file"))
+        try:
+            request = await next_request(queue, events)
+            if human_approval:
+                assert runtime.decide_approval(request["approval_id"], True)
+            else:
+                manager.set_permission_mode(runtime.session_id, runtime.user_id, "full-access")
+            await asyncio.wait_for(entered.wait(), 3)
+            # The approval has already completed, but its operation has not
+            # crossed the final policy check or reached the file dispatcher.
+            drain(queue, events)
+            assert runtime.pending_approval() is None
+            assert decisions(events, request["approval_id"])[-1]["approved"] is True
+            assert runtime.approval_repo.get(request["approval_id"])["status"] == "approved"
+            assert not (runtime.workspace / "dispatch-downgrade.txt").exists()
+            manager.set_permission_mode(runtime.session_id, runtime.user_id, "read-only")
+            release.set()
+            assert (await asyncio.wait_for(task, 3)).text == "finished"
+        finally:
+            release.set()
+            await cleanup(task)
+        drain(queue, events)
+        assert (runtime.workspace / "dispatch-downgrade.txt").exists() is human_approval
+        results = [event.payload["result"] for event in events if event.type == EventType.tool_result]
+        assert len(results) == 1
+        assert results[0].startswith("[permission denied]") is (not human_approval)
+        assert runtime.permission_mode == "read-only"
+        assert runtime.pending_approval() is None
+        assert not runtime.approval_repo.pending_for_session(runtime.session_id)
+
+    asyncio.run(scenario())
+
+
 def test_strict_read_only_runtime_declines_without_waiting(runtime_factory):
     runtime, _ = runtime_factory([write_turn("strict.txt"), OfflineProvider.text_turn("finished")], strict=True)
     queue, events = runtime.subscribe(), []

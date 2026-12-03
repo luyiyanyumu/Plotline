@@ -115,7 +115,7 @@ def test_read_only_denies_tools_that_are_not_read_only(tmp_path) -> None:
     """反向：名单外的工具在只读档必须被拒（含无策略的扩展工具，fail closed）。"""
     pm = PermissionManager(workspace_root=tmp_path, mode="read-only")
     for tool in ("write_file", "edit_file", "bash", "skill_install", "save_memory",
-                 "deliver_file", "kb_write", "acceptance_set", "mcp__fs__write_file", "未知工具"):
+                 "kb_write", "acceptance_set", "mcp__fs__write_file", "未知工具"):
         res = asyncio.run(pm.evaluate(tool, {}, _ctx(tmp_path)))
         assert res.decision is Decision.deny, f"{tool} 在只读档下应被拒，实际 {res.decision}"
 

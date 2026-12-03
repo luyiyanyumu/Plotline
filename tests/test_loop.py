@@ -33,7 +33,9 @@ def test_full_loop_with_tool_call(workspace):
     """提问 -> tool_use -> tool_result -> 最终回答，事件全部落轨迹。"""
     provider = OfflineProvider(
         script=[
-            OfflineProvider.tool_call_turn("bash", {"command": "echo smoke-test"}),
+            OfflineProvider.tool_call_turn("bash", {"command": "echo smoke-test", "_approval": {
+                "purpose": "验证命令执行和结果回传。", "effects": ["输出测试标记。"],
+            }}),
             OfflineProvider.text_turn("任务完成"),
         ]
     )
@@ -62,7 +64,9 @@ def test_denied_tool_does_not_execute(workspace):
 
     provider = OfflineProvider(
         script=[
-            OfflineProvider.tool_call_turn("bash", {"command": "sudo rm -rf /"}),
+            OfflineProvider.tool_call_turn("bash", {"command": "sudo rm -rf /", "_approval": {
+                "purpose": "验证权限策略拦截被禁止的请求。", "effects": ["请求删除根目录文件。"],
+            }}),
             OfflineProvider.text_turn("被拒绝了，我换个方式"),
         ]
     )
@@ -121,7 +125,9 @@ def test_tool_error_does_not_crash_loop(workspace):
     """工具抛异常 -> 错误文本回传模型，循环继续。"""
     provider = OfflineProvider(
         script=[
-            OfflineProvider.tool_call_turn("read_file", {"path": "not-exist.txt"}),
+            OfflineProvider.tool_call_turn("read_file", {"path": "not-exist.txt", "_approval": {
+                "purpose": "检查缺失文件的错误回执。", "effects": ["尝试读取测试工作区里的指定文件。"],
+            }}),
             OfflineProvider.text_turn("文件确实不存在"),
         ]
     )
@@ -154,7 +160,9 @@ def test_max_turns_guard(workspace):
     # 构造一个永远 tool_use 的脚本 provider
     class LoopProvider(OfflineProvider):
         async def chat(self, messages, tools):
-            return OfflineProvider.tool_call_turn("bash", {"command": "echo loop"})
+            return OfflineProvider.tool_call_turn("bash", {"command": "echo loop", "_approval": {
+                "purpose": "验证循环会在配置的轮数停下。", "effects": ["向测试输出写一行文字。"],
+            }})
 
     loop = _make_loop(LoopProvider(), workspace, max_turns=3)
     result = asyncio.run(loop.run("无限循环测试"))

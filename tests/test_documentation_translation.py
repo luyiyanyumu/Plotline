@@ -418,6 +418,93 @@ def test_standalone_documentation_heading_is_translated_without_a_word_dictionar
     assert result["contents"] == ["**参数：**", "返回该元素。"]
 
 
+@pytest.mark.parametrize("before,after", [
+    ("# Panics\n\n# Examples\n", "# 异常条件\n\n# 示例\n"),
+    ("### **Examples** ###  \r\n", "### **示例** ###  \r\n"),
+    ("Examples\n--------\n\nReturns\n=======\n", "示例\n--------\n\n返回值\n=======\n"),
+    ("> ## Examples ##\n", "> ## 示例 ##\n"),
+    ("> Examples\n> --------\n", "> 示例\n> --------\n"),
+])
+def test_explicit_single_word_markdown_headings_translate_with_layout_kept_locally(before, after):
+    def translate(text):
+        return text.replace("Panics", "异常条件").replace("Examples", "示例").replace("Returns", "返回值")
+
+    provider = FakeProvider(translate)
+    source = hover(before)
+    assert needs_translation(source["contents"])
+    result = asyncio.run(DocumentationTranslator(lambda: provider).translate_hover(source))
+    assert result["contents"]["value"] == after
+    assert len(provider.calls) == 1
+    sent = json.loads(provider.calls[0][-1]["content"])["texts"]
+    assert all(not any(marker in text for marker in ("#", "\r", "\n", "---", "===", "**")) for text in sent)
+
+
+def test_rustdoc_single_word_headings_translate_without_touching_code_examples():
+    source = hover("# Panics\n\nPanics if the slice is empty.\n\n# Examples\n\n"
+                   "```rust\n// Examples and Panics belong to this code.\nlet value = 3;\n```\n")
+
+    def translate(text):
+        return (text.replace("Panics if the slice is empty.", "切片为空时触发异常。")
+                .replace("Panics", "异常条件").replace("Examples", "示例"))
+
+    provider = FakeProvider(translate)
+    result = asyncio.run(DocumentationTranslator(lambda: provider).translate_hover(source))
+    assert result["contents"]["value"] == ("# 异常条件\n\n切片为空时触发异常。\n\n# 示例\n\n"
+        "```rust\n// Examples and Panics belong to this code.\nlet value = 3;\n```\n")
+    # Example source and comments stay completely outside the model request.
+    texts = json.loads(provider.calls[0][-1]["content"])["texts"]
+    assert texts == ["Panics", "Panics if the slice is empty.", "Examples"]
+
+
+def test_explicit_identifier_hints_remain_protected_inside_markdown_headings():
+    source = {"contents": [{"language": "typescript", "value": "class Examples {}"}, "# Examples\n"]}
+
+    def forbidden():
+        raise AssertionError("an explicit code identifier cannot become translated prose")
+
+    assert not needs_translation(source["contents"])
+    assert asyncio.run(DocumentationTranslator(forbidden).translate_hover(source)) is source
+
+
+@pytest.mark.parametrize("text", [
+    "Examples", "String", "returns", "####### Examples", "#Examples",
+    "    # Examples\n", "```rust\n# Examples\n```", "~~~\nExamples\n---\n~~~",
+    "# `Examples`\n", "`Examples`\n---\n", "fn examples()\n---\n",
+])
+def test_heading_support_does_not_translate_ordinary_identifiers_or_code(text):
+    def forbidden():
+        raise AssertionError("ordinary identifiers and code cannot resolve a model")
+
+    assert not needs_translation(text)
+    source = hover(text)
+    assert asyncio.run(DocumentationTranslator(forbidden).translate_hover(source)) is source
+
+
+def test_single_word_heading_preserves_json_placeholders_and_closing_marker():
+    provider = FakeProvider(lambda text: text.replace("Examples", "示例"))
+    source = hover("## `read_value` Examples ##\n")
+    result = asyncio.run(DocumentationTranslator(lambda: provider).translate_hover(source))
+    assert result["contents"]["value"] == "## `read_value` 示例 ##\n"
+    assert json.loads(provider.calls[0][-1]["content"])["texts"] == ["⟦0⟧ Examples"]
+
+
+@pytest.mark.parametrize("change", ["drop", "duplicate", "invent", "markup"])
+def test_single_word_heading_rejects_invalid_model_placeholder_or_structure(change):
+    def invalid(text):
+        text = text.replace("Examples", "示例")
+        if change == "drop":
+            return text.replace("⟦0⟧", "")
+        if change == "duplicate":
+            return text + "⟦0⟧"
+        if change == "invent":
+            return text + "⟦99⟧"
+        return text + "**"
+
+    source = hover("## `read_value` Examples ##\n")
+    result = asyncio.run(DocumentationTranslator(lambda: FakeProvider(invalid)).translate_hover(source))
+    assert result is source and "documentation_translation" not in result
+
+
 def test_success_cache_ignores_scope_provider_identity_and_keeps_current_range():
     async def run():
         provider = FakeProvider()
@@ -680,3 +767,120 @@ def test_bad_protocol_and_oversized_input_are_not_marked_translated():
         assert await DocumentationTranslator(lambda: provider).translate_hover(large) is large
         assert not provider.calls
     asyncio.run(run())
+
+
+def test_long_hover_publishes_intro_before_remaining_batches_and_reuses_complete_cache():
+    async def run():
+        release = asyncio.Event()
+        later_started = asyncio.Event()
+
+        class Provider(FakeProvider):
+            async def chat(self, messages, tools):
+                if self.calls:
+                    later_started.set()
+                    await release.wait()
+                return await super().chat(messages, tools)
+
+        provider = Provider()
+        translator = DocumentationTranslator(lambda: provider)
+        prose = "\n\n".join(f"Returns element number {number}." for number in range(141))
+        code = {"language": "java", "value": "class BigDecimal"}
+        source = {"contents": [code, {"kind": "markdown", "value": prose}]}
+        original = copy.deepcopy(source)
+        pending = await translator.project_hover(source)
+        assert pending["contents"] == source["contents"] and not provider.calls
+        assert pending["documentation_translation"] == {
+            "language": "zh-CN", "source": "configured-model", "status": "pending", "required": True,
+            "progressive": True, "translated_parts": 0, "total_parts": 141,
+        }
+        updates = []
+        job = asyncio.create_task(translator.translate_hover_state(source, on_progress=updates.append))
+        try:
+            await asyncio.wait_for(later_started.wait(), 2)
+            assert len(updates) == 1 and not job.done()
+            intro = updates[0]
+            assert intro["documentation_translation"]["translated_parts"] == 3
+            assert "返回编号为0." in intro["contents"][1]["value"]
+            assert "Returns element number 140." in intro["contents"][1]["value"]
+            assert (await translator.project_hover(source))["contents"] == intro["contents"]
+            release.set()
+            result = await asyncio.wait_for(job, 2)
+            assert result["documentation_translation"]["status"] == "ready"
+            assert result["documentation_translation"]["translated_parts"] == 141
+            assert result["contents"][0] == code
+            assert result["contents"][1]["value"] == "\n\n".join(f"返回编号为{i}." for i in range(141))
+            assert source == original
+            sizes = [len(json.loads(call[-1]["content"])["texts"]) for call in provider.calls]
+            assert sizes == [3, 24, 24, 24, 24, 24, 18]
+            calls = len(provider.calls)
+            assert (await translator.project_hover(source))["contents"] == result["contents"]
+            assert len(provider.calls) == calls
+        finally:
+            release.set()
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+            await translator.close()
+
+    asyncio.run(run())
+
+
+def test_oversized_prose_line_splits_without_losing_identifiers_or_code():
+    async def run():
+        provider = FakeProvider(lambda text: re.sub(r"[A-Za-z]+", "译", text))
+        translator = DocumentationTranslator(lambda: provider)
+        prose = " ".join(f"Returns element number `{i}`." for i in range(1200))
+        code = "```java\r\nBigDecimal n = new BigDecimal(123);\r\n```"
+        source = hover(prose + "\r\n\r\n" + code)
+        assert len(json.dumps(source["contents"])) > 32_000
+        translated = await translator.translate_hover_state(source)
+        assert translated["documentation_translation"]["status"] == "ready"
+        assert len(provider.calls) > 1
+        assert all(len(call[-1]["content"]) <= 8000 for call in provider.calls)
+        result = translated["contents"]["value"]
+        assert re.findall(r"`(\d+)`", result) == [str(i) for i in range(1200)]
+        assert result.endswith("\r\n\r\n" + code)
+
+    asyncio.run(run())
+
+
+def test_long_hover_failed_batch_retains_intro_and_retry_only_translates_missing_parts():
+    async def run():
+        class Provider(FakeProvider):
+            fail_next_batch = True
+
+            async def chat(self, messages, tools):
+                if self.calls and self.fail_next_batch:
+                    self.fail_next_batch = False
+                    self.calls.append(copy.deepcopy(messages))
+                    raise OSError("simulated network error")
+                return await super().chat(messages, tools)
+
+        provider = Provider()
+        translator = DocumentationTranslator(lambda: provider)
+        source = hover("\n".join(f"Returns element number {i}." for i in range(141)))
+        result = await translator.translate_hover_state(source)
+        assert result["documentation_translation"]["status"] == "failed"
+        assert result["documentation_translation"]["error_code"] == "provider_error"
+        assert result["documentation_translation"]["translated_parts"] == 3
+        assert result["contents"]["value"].startswith("返回编号为0.")
+        assert "Returns element number 140." in result["contents"]["value"]
+        first_parts = json.loads(provider.calls[0][-1]["content"])["texts"]
+        assert len(provider.calls) == 2 and len(first_parts) == 3
+        await translator.translate_hover_state(source)
+        assert len(provider.calls) == 2
+        retried = await translator.translate_hover_state(source, retry=True)
+        assert retried["documentation_translation"]["status"] == "ready"
+        assert retried["contents"]["value"].startswith("返回编号为0.")
+        assert retried["contents"]["value"].endswith("返回编号为140.")
+        assert sum(len(json.loads(call[-1]["content"])["texts"]) for call in provider.calls[2:]) == 138
+
+    asyncio.run(run())
+
+
+def test_javadoc_nested_list_prose_translates_while_its_indented_code_remains_verbatim():
+    code = '        return "Returns the element.";'
+    source = hover("* **API Note:**\n  * Returns the set.\n\n    Returns the element.\n\n" + code)
+    provider = FakeProvider(lambda text: chinese(text).replace(" Note:", " 说明："))
+    result = asyncio.run(DocumentationTranslator(lambda: provider).translate_hover(source))
+    assert "\n\n    返回该元素。\n\n" in result["contents"]["value"]
+    assert result["contents"]["value"].endswith(code)

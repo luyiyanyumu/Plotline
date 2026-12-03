@@ -36,7 +36,7 @@ onBeforeUnmount(() => { document.removeEventListener('pointerdown', outside); wi
 </script>
 <template>
   <div ref="root" class="editor-command-menu" @keydown="keydown" @focusout="event => { if (!root?.contains(event.relatedTarget)) close() }">
-    <button type="button" class="command-trigger" :class="{ active: open }" :aria-expanded="open" aria-haspopup="menu" @click="toggle" @keydown.down.prevent="toggle">{{ label }}<UiIcon name="chevron-down" :size="12" /></button>
+    <button type="button" class="command-trigger" :class="{ active: open }" :aria-expanded="open" aria-haspopup="menu" @click="toggle" @keydown.down.stop.prevent="toggle">{{ label }}<UiIcon name="chevron-down" :size="12" /></button>
     <div v-if="open" class="command-popup" :style="popupStyle" role="menu" :aria-label="label">
       <button v-for="item in items" :key="item.id" type="button" role="menuitem" :disabled="item.disabled" :title="item.reason || item.label" @click="select(item)">
         <span>{{ item.label }}</span><kbd v-if="item.shortcut">{{ item.shortcut }}</kbd>
@@ -48,9 +48,12 @@ onBeforeUnmount(() => { document.removeEventListener('pointerdown', outside); wi
 .editor-command-menu { position: relative; flex: none; }
 .command-trigger { display: flex; align-items: center; gap: 5px; border: 0; border-radius: 5px; padding: 5px 8px; background: transparent; color: var(--text-2); font-size: var(--fs-xs); }
 .command-trigger:hover, .command-trigger.active { color: var(--accent); background: var(--hover); }
-.command-popup { position: fixed; z-index: 2000; box-sizing: border-box; overflow-y: auto; padding: 5px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); box-shadow: var(--shadow-pop); }
-.command-popup button { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 7px 9px; border: 0; border-radius: 4px; background: transparent; color: var(--text); white-space: nowrap; font-size: 12px; text-align: start; }
-.command-popup button:hover:not(:disabled), .command-popup button:focus-visible { background: var(--accent-soft); color: var(--accent); outline: 1px solid var(--accent); }
+.command-trigger > .ui-icon { transition: transform .15s ease; }
+.command-trigger.active > .ui-icon { transform: rotate(180deg); }
+.command-popup { position: fixed; z-index: 2000; box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain; padding: 5px; border: 1px solid var(--border-strong); border-radius: var(--dropdown-radius); background: var(--panel); box-shadow: var(--dropdown-shadow); }
+.command-popup button { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 7px 9px; border: 0; border-radius: var(--dropdown-option-radius); background: transparent; color: var(--text); white-space: nowrap; font-size: 12px; text-align: start; }
+.command-popup button:hover:not(:disabled) { background: var(--hover); }
+.command-popup button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .command-popup button:disabled { opacity: .45; }
 kbd { font: 10px ui-monospace, Consolas, monospace; color: var(--muted); }
 </style>

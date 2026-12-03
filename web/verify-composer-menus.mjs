@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const { chromium } = pw.default || pw
 const base = process.env.CHAT_BASE_URL || process.argv[2] || 'http://127.0.0.1:5174'
 const output = path.resolve(process.argv[3] || '.tmp/composer-menus')
@@ -18,7 +18,7 @@ const permissions = [
   { id: 'workspace-write', label: '工作区写入', desc: '允许在当前工作区内修改代码和创建文件；访问工作区之外的目录或执行额外命令时需要审批。' },
   { id: 'full-access', label: '完全权限', desc: '允许直接修改文件并执行命令，操作不会逐项请求确认；请仅在信任项目与任务内容时使用此权限。' },
 ]
-const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, serviceWorkers: 'block' })
 const page = await context.newPage()
 page.setDefaultTimeout(10000)

@@ -214,16 +214,13 @@ def _calls_in(code: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # 主体：给一个函数符号产出一串有序步骤
 # ---------------------------------------------------------------------------
-def brace_logic(index: Any, *, read_text: Callable[[str], str], symbol_id: str) -> dict:
-    """一个非 Python 函数的实现步骤 + 调用关系。拿不准就如实不可用。"""
-    row = index.symbol(symbol_id)
-    if row is None:
-        raise LogicError(f"符号不存在：{symbol_id}")
+def brace_source_logic(row: dict, source: str) -> tuple[dict, list[str]]:
+    """Identify steps and call names within a known declaration range."""
     rel = str(row.get("path") or "")
     line = int(row.get("line") or 0)
     end_line = int(row.get("end_line") or line)
     base = {
-        "symbol_id": symbol_id,
+        "symbol_id": row.get("id") or "",
         "name": row.get("name") or "",
         "kind": row.get("kind") or "",
         "path": rel,
@@ -242,25 +239,20 @@ def brace_logic(index: Any, *, read_text: Callable[[str], str], symbol_id: str) 
             "calls": [],
             "callers": [],
             "counts": {},
-        }
-
-    try:
-        source = read_text(rel)
-    except Exception as exc:  # noqa: BLE001
-        raise LogicError(f"文件读不到：{rel}（{exc}）") from exc
+        }, []
 
     lines = source.split("\n")
     if line < 1 or line > len(lines):
         return {
             **base, "available": False, "reason": "符号行号超出文件范围（可能刚被改动，索引稍后刷新）",
             "steps": [], "calls": [], "callers": [], "counts": {},
-        }
+        }, []
     body = lines[line - 1: end_line if end_line >= line else line]
     if not body:
         return {
             **base, "available": False, "reason": "取不到函数体",
             "steps": [], "calls": [], "callers": [], "counts": {},
-        }
+        }, []
 
     scrubbed = scrub_lines(body)
     # 函数体起点：签名行里第一个 `{` 之后才是 body（`=>` 单表达式函数没有 `{`）
@@ -333,6 +325,34 @@ def brace_logic(index: Any, *, read_text: Callable[[str], str], symbol_id: str) 
         if i == 0 and body_base is None:
             body_base = depth          # 签名行结束时函数体已经在 `{` 里面了
 
+    return {
+        **base,
+        "available": True,
+        "steps": steps,
+        "counts": counts,
+        "truncated": truncated,
+        "note": "按行 + 花括号层级扫描的启发式结果：多行表达式与链式调用的续行已并入上一条语句，"
+                "但嵌套模板字符串、switch 穿透仍可能被切错；字符串与注释已被剔除，"
+                "所以花括号层级本身是可靠的",
+        "basis": "源码按行扫描 + 注释/字符串剔除 + 花括号层级 + 行首关键字分类（非 AST）",
+    }, call_names
+
+
+def brace_logic(index: Any, *, read_text: Callable[[str], str], symbol_id: str) -> dict:
+    """一个非 Python 函数的实现步骤及索引中的调用关系。"""
+    row = index.symbol(symbol_id)
+    if row is None:
+        raise LogicError(f"符号不存在：{symbol_id}")
+    row = {**row, "id": symbol_id}
+    rel = str(row.get("path") or "")
+    try:
+        source = read_text(rel) if supports(rel) else ""
+    except Exception as exc:  # noqa: BLE001
+        raise LogicError(f"文件读不到：{rel}（{exc}）") from exc
+    result, call_names = brace_source_logic(row, source)
+    if not result["available"]:
+        return result
+
     # 名字 → 索引里的符号（同名多处定义不认，避免乱连）
     by_name: dict[str, list[str]] = {}
     for other in index.all_symbols():
@@ -365,18 +385,10 @@ def brace_logic(index: Any, *, read_text: Callable[[str], str], symbol_id: str) 
     callers = _callers(index, read_text=read_text, rel=rel, name=str(row.get("name") or ""))
 
     return {
-        **base,
-        "available": True,
-        "steps": steps[:MAX_STEPS],
+        **result,
         "calls": calls[:60],
         "unresolved_calls": unresolved[:40],
         "callers": callers,
-        "counts": counts,
-        "truncated": truncated or len(steps) > MAX_STEPS,
-        "note": "按行 + 花括号层级扫描的启发式结果：多行表达式与链式调用的续行已并入上一条语句，"
-                "但嵌套模板字符串、switch 穿透仍可能被切错；字符串与注释已被剔除，"
-                "所以花括号层级本身是可靠的",
-        "basis": "源码按行扫描 + 注释/字符串剔除 + 花括号层级 + 行首关键字分类（非 AST）",
     }
 
 

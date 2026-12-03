@@ -13,9 +13,9 @@
 ## 0. 准备（10 分钟）
 
 - [ ] **不要在主线仓库里做实验**。复制一份或用 worktree：
-      `git -C E:\CH-agent worktree add E:\csp-phase0 HEAD`（或直接 `robocopy` 一份）
-- [ ] 起一个隔离实例（别用你正在用的 8765）：`set CODE_AGENT_HOME=E:\csp-phase0\home`
-- [ ] 建一个实验目录：`E:\csp-phase0\`，里面放
+      在仓库根目录的 PowerShell 或终端运行 `git worktree add ../csp-phase0 HEAD`。其中 `worktree add` 创建额外的工作目录，`../csp-phase0` 是上一级目录下的实验目录，`HEAD` 表示当前提交。确认目录创建成功后在副本中做实验。
+- [ ] 在 PowerShell 中进入新工作目录后，运行 `$env:CODE_AGENT_HOME = Join-Path (Get-Location) "home"`。这会把当前终端中实例的数据目录设为实验副本下的 `home`，启动时另选一个空闲端口。
+- [ ] 在刚才建立的实验目录中放
       `exp-a\`（新模块）、`exp-b\`（已有模块重生成）、`PHASE0-CONTRACT.md`（契约载体）
 - [ ] 准备一张秒表/计时器：**人写契约的时间**与 **AI 填体的时间**要分开记
 - [ ] 打印或另开一页放"记录表"（§4），边做边填，**不要事后回忆**

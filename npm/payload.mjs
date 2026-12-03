@@ -14,6 +14,7 @@ export async function payloadFiles(root, directory = join(root, 'code_agent')) {
     if (entry.isSymbolicLink()) throw new Error(`发布源不能包含符号链接：${path}`)
     if (entry.isDirectory()) found.push(...await payloadFiles(root, path))
     if (entry.isFile() && (name.endsWith('.py')
+      || name === 'code_agent/codeintel/data/odoo19-fields.json.gz'
       || name.startsWith('code_agent/skills/') && name.endsWith('.md')
       || /^code_agent\/harness\/node\/(?:[^/]+\.(?:mjs|json|md)|LICENSE[^/]*)$/.test(name)
       || name.startsWith('code_agent/harness/node/src/')

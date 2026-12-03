@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { execute } from '../npm/launcher-service.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const installer = resolve(process.argv[2] || join(root, 'dist/installers/Code-agent-Setup-0.10.2-win-x64.exe'))
+const installer = resolve(process.argv[2] || join(root, 'dist/installers/Plotline-Setup-0.10.2-win-x64.exe'))
 const output = resolve(process.argv[3] || join(root, '.tmp', `installer-verification-${Date.now()}`))
 const installation = join(output, '应用 App')
 const home = join(output, 'user-data')
@@ -84,7 +84,7 @@ try {
   const backend = ready.services.find(service => service.id === 'backend').url
   const frontend = ready.services.find(service => service.id === 'frontend').url
   assert.equal((await (await fetch(`${backend}/api/v1/settings/model`)).json()).provider, 'offline')
-  assert.ok((await (await fetch(frontend)).text()).includes('Code-agent'))
+  assert.match(await (await fetch(frontend)).text(), /<title>Plotline<\/title>/)
   assert.equal((await (await fetch(`${frontend}healthz`)).json()).ok, true)
   const session = await (await fetch(`${backend}/api/v1/sessions`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ permission_mode: 'workspace-write' }) })).json()
   assert.ok(session.id)

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 // Real Vue, Monaco and Chrome. Every API is intercepted; no project files, scan or model are touched.
 // node web/verify-ide.mjs [baseUrl] [screenshotsDir]
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const playwright = pw.default || pw
 const base = process.argv[2] || 'http://127.0.0.1:5175'
 const origin = new URL(base).origin
@@ -73,7 +73,7 @@ const diagnostics = pid => ({ seq: 1, counts: { error: 1, warning: 1 }, files: {
   { path: 'main.js', line: 8, column: 1, severity: 2, message: 'Fixture warning', source: 'fixture-lsp' },
 ] })
 
-const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] })
   await context.addInitScript(() => {

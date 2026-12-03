@@ -75,10 +75,11 @@ def setup(tmp_path, *, provider=None, store=None, factory=None, timeout=1):
     return manager, session, provider, uri, frames
 
 
-async def hover(manager, session, uri, *, retry=False, character=0):
+async def hover(manager, session, uri, *, retry=False, cached=False, character=0):
     return await manager.handle_client_request(session, {"id": "hover", "method": "textDocument/hover", "params": {
         "textDocument": {"uri": uri}, "position": {"line": 0, "character": character},
-        **({"codeAgentRetryTranslation": True} if retry else {})}})
+        **({"codeAgentRetryTranslation": True} if retry else {}),
+        **({"codeAgentCachedHover": True} if cached else {})}})
 
 
 async def finish(manager, *, canceled=False):
@@ -115,6 +116,90 @@ def test_auto_pending_ready_notification_and_persistent_reuse(tmp_path):
         assert cached["contents"]["value"] == "返回当前值。"
         assert not new_frames and not second._foreground_hover_jobs
         await second.stop_all(); reopened.close()
+    asyncio.run(flow())
+
+
+@pytest.mark.parametrize("change", [None, "version", "close-reopen"])
+def test_progressive_hover_keeps_original_and_refreshes_without_another_server_request(tmp_path, change):
+    async def flow():
+        manager, session, provider, uri, frames = setup(tmp_path)
+        translator = manager.documentation_translator
+        intro_visible, release_rest = asyncio.Event(), asyncio.Event()
+        requests = []
+
+        def projection(result, text, status, count):
+            return {**result, "contents": {**result["contents"], "value": text}, "documentation_translation": {
+                "language": "zh-CN", "source": "configured-model", "status": status,
+                "progressive": True, "translated_parts": count, "total_parts": 2,
+            }}
+
+        async def project(result, *, scope, retry):
+            assert scope == "p:main:fixture"
+            return projection(result, result["contents"]["value"], "pending", 0)
+
+        async def translate(result, *, scope, on_progress, retry):
+            requests.append(retry)
+            assert result["contents"]["value"] == source
+            on_progress(projection(result, f"{intro}\n\n{OTHER}", "pending", 1))
+            intro_visible.set()
+            try:
+                await release_rest.wait()
+            except asyncio.CancelledError:
+                # Simulate a last callback already delivered by the worker.
+                on_progress(projection(result, f"{intro}\n\n其他说明。", "pending", 2))
+            return projection(result, f"{intro}\n\n其他说明。", "ready", 2)
+
+        source = f"{SOURCE}\n\n{OTHER}"
+        intro = "返回当前值。"
+        original = session.client.request
+
+        async def raw_hover(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            result["contents"]["value"] = source
+            return result
+
+        session.client.request = raw_hover
+        translator.project_hover = project
+        translator.translate_hover_state = translate
+        assert (await hover(manager, session, uri, cached=True))["result"] is None
+        first = (await hover(manager, session, uri))["result"]
+        assert first["contents"]["value"] == source
+        assert first["documentation_translation"]["translated_parts"] == 0
+        await asyncio.wait_for(intro_visible.wait(), .5)
+        assert frames == [{"jsonrpc": "2.0", "method": "code-agent/documentationUpdated", "params": {
+            "uri": uri, "version": 1, "position": {"line": 0, "character": 0}, "status": "pending",
+            "progressive": True, "translated_parts": 1, "total_parts": 2}}]
+        partial = (await hover(manager, session, uri, cached=True))["result"]
+        assert partial["contents"]["value"] == f"{intro}\n\n{OTHER}"
+        assert restore_protocol_text(partial) == restore_protocol_text(first)
+        assert partial["_code_agent_original"]["contents"]["value"] == source
+        assert (await hover(manager, session, uri, cached=True, character=9))["result"] is None
+        assert len(session.client.requests) == 1 and requests == [False]
+
+        if change == "version":
+            session.documents[uri] = 2
+        elif change == "close-reopen":
+            await manager.handle_client_notification(session, {"method": "textDocument/didClose", "params": {
+                "textDocument": {"uri": uri}}})
+            session.documents[uri] = 1
+        release_rest.set()
+        await finish(manager)
+        final = (await hover(manager, session, uri, cached=True))["result"]
+        assert len(session.client.requests) == 1 and provider.calls == 0
+        if change is None:
+            assert [frame["params"]["status"] for frame in frames] == ["pending", "ready"]
+            assert frames[-1]["params"]["translated_parts"] == 2
+            assert final["contents"]["value"] == f"{intro}\n\n其他说明。"
+            assert restore_protocol_text(final) == restore_protocol_text(first)
+            await hover(manager, session, uri, retry=True, cached=True)
+            await finish(manager)
+            assert len(session.client.requests) == 2 and requests == [False, True]
+            assert session.client.requests[-1][1] == {"textDocument": {"uri": uri},
+                "position": {"line": 0, "character": 0}}
+        else:
+            assert len(frames) == 1
+            assert final is None
+        await manager.stop_all()
     asyncio.run(flow())
 
 

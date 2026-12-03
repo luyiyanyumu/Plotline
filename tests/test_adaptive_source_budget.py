@@ -58,10 +58,16 @@ def test_actual_harness_reads_six_files_then_edits_on_next_model_call(workspace,
                 assert messages_size_chars(m for m in messages if m.get("role") != "system") <= 48_000
             return await super().chat(messages, tools)
 
-    provider = Reader(script=[ModelTurn(tool_calls=[ToolCall(name="read_file", arguments={"path": path})
+    provider = Reader(script=[ModelTurn(tool_calls=[ToolCall(name="read_file", arguments={"path": path, "_approval": {
+                                  "purpose": f"读取相关源码 {path} 以定位局部修改。",
+                                  "effects": [f"取得 {path} 的当前源码回执。"],
+                              }})
                                                    for path in sources], stop_reason="tool_use"),
                               OfflineProvider.tool_call_turn("edit_file", {"path": "implementation.py",
-                                  "old_string": "value_0 = 1", "new_string": "value_0 = 2"}),
+                                  "old_string": "value_0 = 1", "new_string": "value_0 = 2", "_approval": {
+                                      "purpose": "按已读源码修改 implementation.py 的目标值。",
+                                      "effects": ["将 implementation.py 中的 value_0 从 1 改为 2。"],
+                                  }}),
                               OfflineProvider.text_turn("已精确修改并保留读取证据")])
     observed = []
     loop = loop_for(workspace, provider, history_max_chars=24_000, history_ceiling_chars=48_000,
@@ -132,7 +138,8 @@ def test_runtime_ceiling_requires_known_capacity_and_obeys_reservations(monkeypa
     runtime._history_budget = lambda *args, **kwargs: SessionRuntime._history_budget(runtime, *args, **kwargs)
     registry = SimpleNamespace(schemas=lambda: [])
     kwargs = {"system_prompt": "system", "registry": registry}
-    assert SessionRuntime._history_ceiling(runtime, provider, **kwargs) == 48_000
+    ceiling = SessionRuntime._history_ceiling(runtime, provider, **kwargs)
+    assert ceiling == runtime._history_budget(provider, **kwargs) and ceiling > 48_000
     provider.model = "unrecognized-model"
     assert SessionRuntime._history_ceiling(runtime, provider, **kwargs) is None
     provider.context_window = 1000
@@ -161,7 +168,7 @@ def test_context_usage_uses_selected_budget_bounded_by_current_capacity(agent_ho
     meta = manager.session_repo.create(user["id"])
     runtime = manager.get_runtime(meta["id"], user["id"])
     loop = runtime._build_loop()
-    assert loop.history_max_chars == 24_000 and loop.history_ceiling_chars == 48_000
+    assert loop.history_max_chars > 48_000 and loop.history_ceiling_chars == loop.history_max_chars
     loop.on_history_budget(43_000)
     assert manager.context_usage(meta["id"], user["id"])["budget_tokens"] == int(43_000 / 2.2)
     monkeypatch.setenv("CODE_AGENT_HISTORY_BUDGET", "24000")

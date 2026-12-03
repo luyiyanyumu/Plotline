@@ -5,8 +5,9 @@ import { useDialog } from '../composables/useDialog.js'
 import PageHeader from '../components/ui/PageHeader.vue'
 import EmptyState from '../components/ui/EmptyState.vue'
 import UiIcon from '../components/ui/UiIcon.vue'
+import SettingsSubdialog from '../components/ui/SettingsSubdialog.vue'
 
-const props = defineProps({ user: { type: Object, default: null } })
+const props = defineProps({ user: { type: Object, default: null }, visible: { type: Boolean, default: true } })
 const isAdmin = computed(() => props.user?.role === 'admin')
 
 const docs = ref([])
@@ -385,9 +386,9 @@ defineExpose({ reload })
     </section>
 
     <!-- 弹窗：新建 / 编辑 -->
-    <div v-if="editModal" class="modal-mask" @click.self="editModal = false">
-      <div class="card modal wide" role="dialog" aria-modal="true" aria-labelledby="knowledge-edit-title">
-        <h3 id="knowledge-edit-title">{{ editId ? '编辑文档' : '新建文档' }}</h3>
+    <SettingsSubdialog :open="editModal" :visible="visible" :busy="saving" :width="760" :aria-label="editId ? '编辑文档' : '新建文档'" @close="editModal = false">
+      <div class="modal">
+        <h3>{{ editId ? '编辑文档' : '新建文档' }}</h3>
         <div class="form-grid">
           <label for="knowledge-title">标题</label>
           <input id="knowledge-title" v-model="editForm.title" placeholder="文档标题（默认取文件名）" />
@@ -403,11 +404,11 @@ defineExpose({ reload })
           </button>
         </div>
       </div>
-    </div>
+    </SettingsSubdialog>
 
     <!-- 弹窗：导入目录 -->
-    <div v-if="importDirModal" class="modal-mask" @click.self="importDirModal = false">
-      <div class="card modal" role="dialog" aria-modal="true" aria-label="从目录导入知识">
+    <SettingsSubdialog :open="importDirModal" :visible="visible" :busy="importing" :width="480" aria-label="从目录导入知识" @close="importDirModal = false">
+      <div class="modal">
         <h3>从目录导入</h3>
         <p class="muted" style="font-size:var(--fs-sm)">
           扫描服务端磁盘上的目录，把其中所有 .md / .txt 读入知识库（frontmatter 的 title 优先，否则用文件名）。
@@ -420,11 +421,11 @@ defineExpose({ reload })
           </button>
         </div>
       </div>
-    </div>
+    </SettingsSubdialog>
 
     <!-- 弹窗：上传文件 -->
-    <div v-if="uploadModal" class="modal-mask" @click.self="uploadModal = false">
-      <div class="card modal" role="dialog" aria-modal="true" aria-label="上传知识文件">
+    <SettingsSubdialog :open="uploadModal" :visible="visible" :busy="uploading" :width="480" aria-label="上传知识文件" @close="uploadModal = false">
+      <div class="modal">
         <h3>上传知识文件</h3>
         <p class="muted" style="font-size:var(--fs-sm)">选择 .md / .txt 文件（可多选），作为知识文档导入。</p>
         <input type="file" aria-label="选择知识文件" accept=".md,.markdown,.txt" multiple @change="onUploadFiles" />
@@ -438,7 +439,7 @@ defineExpose({ reload })
           </button>
         </div>
       </div>
-    </div>
+    </SettingsSubdialog>
   </div>
 </template>
 
@@ -496,9 +497,7 @@ h3 { margin: 0; font-size: 15px; font-weight: 650; }
 .s-staging { background: #fff8e8; color: #9a6a16; border-color: #f1dfb5; }
 .tag { font-size: 10px; padding: 3px 7px; border-radius: 5px; background: var(--panel-soft); color: var(--muted); max-width: 100%; overflow-wrap: anywhere; }
 button.small { font-size: 12px; padding: 5px 10px; }
-.modal-mask { position: fixed; inset: 0; background: var(--overlay); display: grid; place-items: center; z-index: 50; padding: 16px; max-width: none; }
-.modal { width: min(100%, 480px); padding: 26px; max-height: 90vh; overflow-y: auto; }
-.modal.wide { width: min(100%, 760px); }
+.modal { padding: 26px; }
 .modal h3 { margin: 0 0 22px; font-size: 19px; }
 .modal p { line-height: 1.7; }
 .modal > input { width: 100%; }

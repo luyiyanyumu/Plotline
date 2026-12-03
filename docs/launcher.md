@@ -1,12 +1,12 @@
 # 桌面应用与运行维护
 
-Code-agent 安装后直接打开 IDE 工作台，在一个主窗口中使用项目、编辑器和 AI 助手。后台服务自动准备，运行状态、重启、日志和更新收进工作台底部“应用状态”及设置中的“关于与诊断”。推荐使用包含运行环境的 [完整 Windows 安装包](windows-installer.md)。
+Plotline 安装后直接打开 IDE 工作台，在一个主窗口中使用项目、编辑器和 AI 助手。后台服务自动准备，运行状态、重启、日志和更新收进工作台底部“应用状态”及设置中的“关于与诊断”。推荐使用包含运行环境的 [完整 Windows 安装包](windows-installer.md)。
 
 > 本次启动器修改尚未发布到 npm。请使用当前源码；公共 `@latest` 仍是已发布的旧版本。
 
 ## 打开
 
-完整安装包默认安装到 `%LOCALAPPDATA%\Programs\Code-agent`，通过桌面或开始菜单中的 **Code-agent** 打开。启动过程完成后自动进入工作台，不需要手动启动前后端或再点击“打开工作台”。
+完整安装包默认安装到 `%LOCALAPPDATA%\Programs\Code-agent`，通过桌面或开始菜单中的 **Plotline** 打开。启动过程完成后自动进入工作台，不需要手动启动前后端或再点击“打开工作台”。
 
 源码开发模式下，完成 README 中的依赖安装后，双击项目根目录的 `Code-agent.exe`。原有 VBS 和 BAT 入口继续兼容。此单独构建的 exe 需要与源码目录一起使用；完整安装包包含前后端、Node.js、Python、Git 和固定 WebView2 运行时。系统使用 Windows 10 / 11 x64 和 .NET Framework 4.8。
 

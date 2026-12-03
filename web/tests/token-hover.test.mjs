@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { getTokenHover, getJavaTokenTarget, rememberSemanticTokens, clearSemanticTokens, registerTokenHoverSource, registerTokenBusinessSource, installTokenHoverProvider } from '../src/lib/tokenHover.js'
+import { getTokenHover, getJavaTokenTarget, rememberSemanticTokens, clearSemanticTokens, registerTokenHoverSource, registerTokenBusinessSource, installTokenHoverProvider, resolveTokenHover } from '../src/lib/tokenHover.js'
 import { createBusinessMeaningSource, appendBusinessMeaning } from '../src/lib/businessMeaning.js'
+import { compactSymbolHover } from '../src/lib/compactSymbolHover.js'
+import { buildFullSymbolDocumentation } from '../src/lib/fullSymbolDocumentation.js'
 
 function model(text, language = 'java') {
   return { text, version: 1, disposed: false,
@@ -18,7 +20,7 @@ function provider() {
   } } }
   installTokenHoverProvider(monaco); installTokenHoverProvider(monaco)
   assert.equal(registrations.length, 1)
-  assert.equal(registrations[0].language, 'java')
+  assert.equal(registrations[0].language, '*')
   return registrations[0].instance
 }
 
@@ -144,6 +146,72 @@ test('GetMapping purpose is prepended to the original language signature and JAR
   assert.deepEqual(hover.originalSections, [{ kind: 'code', language: 'java', value: contents[0].value }, contents[1]])
   assert.deepEqual(hover.sections.slice(-2), [{ kind: 'code', language: 'java', value: contents[0].value }, { kind: 'markdown', value: '来源：*spring-web-6.2.19.jar*' }])
   assert.ok(hover.contents.every(section => section.isTrusted === false && section.supportHtml === false))
+})
+
+test('Java import hover and full documentation use qualified identity even when JDT has no hover', () => {
+  const path = 'org.apache.http.entity.StringEntity'
+  const file = model(`import ${path};`)
+  const position = pos(file.text.indexOf('StringEntity') + 1)
+  const offline = getTokenHover(file, position)
+  const compact = compactSymbolHover(offline).contents[0].value
+  assert.match(compact, /把字符串封装为可重复读取的 HTTP 消息体/)
+  assert.match(compact, /导入路径.*org\.apache\.http\.entity\.StringEntity/)
+  assert.doesNotMatch(compact, /语义尚未解析/)
+  const full = buildFullSymbolDocumentation(offline)
+  assert.ok(full.metadata.some(item => item.label === '导入路径' && item.value === path))
+  assert.ok(full.links.some(link => link.href.endsWith('/org/apache/http/entity/StringEntity.html')))
+
+  const original = 'An HTTP entity backed by a string.'
+  const connected = getTokenHover(file, position, { contents: [{ language: 'java', value: path }, original] })
+  assert.equal(connected.symbol.purpose, offline.symbol.purpose, 'English documentation does not replace a Chinese fallback')
+  assert.ok(buildFullSymbolDocumentation(connected, { original: true }).sections.some(section => section.value === original))
+
+  const localized = getTokenHover(file, position, {
+    contents: [{ language: 'java', value: path }, '使用指定的媒体类型构造 HTTP 实体。'],
+    documentation_translation: { language: 'zh-CN', source: 'configured-model', status: 'ready' },
+    _code_agent_original: { contents: [{ language: 'java', value: path }, original] },
+  })
+  assert.match(compactSymbolHover(localized).contents[0].value, /使用指定的媒体类型构造 HTTP 实体/)
+  assert.doesNotMatch(compactSymbolHover(localized).contents[0].value, /Apache HttpCore/)
+  assert.ok(buildFullSymbolDocumentation(localized, { original: true }).sections.some(section => section.value === original))
+
+  file.set('import example.entity.StringEntity;')
+  const custom = getTokenHover(file, pos(file.text.indexOf('StringEntity') + 1))
+  assert.equal(custom.symbol.type, 'example.entity.StringEntity')
+  assert.doesNotMatch(value(custom), /Apache HttpCore/)
+  const documented = getTokenHover(file, pos(file.text.indexOf('StringEntity') + 1), { contents: '将字符串转成项目自定义消息。' })
+  assert.equal(documented.symbol.purpose, '将字符串转成项目自定义消息。')
+})
+
+test('arbitrary Java dependencies show Chinese summaries and exact full originals from the resolved JDT version', () => {
+  const path = 'org.example.library.DocumentReader'
+  const file = model(`import ${path};`)
+  const position = pos(file.text.indexOf('DocumentReader') + 1)
+  const java = { language: 'java', value: path }
+  for (const [version, summary, original] of [
+    ['1.1', '读取文本格式的文档。', 'Reads documents in text format.'],
+    ['2.0', '读取带压缩内容的文档。', 'Reads documents with compressed contents.'],
+  ]) {
+    const source = `Source: *example-library-${version}.jar*`
+    const translated = { kind: 'markdown', value: `Package documentation follows.\n\n${summary}\n\n读取后的内容可以按段遍历。` }
+    const english = { kind: 'markdown', value: `${original}\n\nThe resulting content can be iterated by paragraph.` }
+    const receipt = {
+      contents: [java, { kind: 'markdown', value: source }, translated],
+      documentation_translation: { language: 'zh-CN', source: 'configured-model', status: 'ready' },
+      _code_agent_original: { contents: [java, { kind: 'markdown', value: source }, english] },
+    }
+    const hover = getTokenHover(file, position, receipt)
+    const compact = compactSymbolHover(hover).contents[0].value
+    assert.equal(hover.symbol.purpose, summary)
+    assert.ok(compact.includes(summary))
+    assert.doesNotMatch(compact, /Package documentation|可以按段遍历/)
+    const full = buildFullSymbolDocumentation(hover)
+    assert.equal(full.originalAvailable, true)
+    assert.ok(full.sections.some(section => section.value.includes('读取后的内容可以按段遍历。')))
+    assert.ok(full.provenance.some(row => row.value.includes(`example-library-${version}.jar`)))
+    const originalRows = buildFullSymbolDocumentation(hover, { original: true }).sections
+    assert.deepEqual(originalRows.map(section => section.value), [path, source, english.value])
+  }
 })
 
 test('translated Set.of hover labels model provenance and preserves its complete signature, examples and range', () => {
@@ -314,4 +382,80 @@ test('in-flight responses cannot describe a replaced draft or a cancelled hover'
   token.isCancellationRequested = true
   deliver(null)
   assert.equal(await cancelled, null)
+})
+
+test('one application provider renders non-Java server results and prefers hover-capable sources', async t => {
+  const file = { ...model('read', 'python'), getWordAtPosition: () => ({ word: 'read', startColumn: 1, endColumn: 5 }) }
+  const calls = []
+  const diagnosticsOnly = registerTokenHoverSource({ matches: candidate => candidate === file, priority: 0,
+    provide: async () => { calls.push('diagnostics'); return null } })
+  const language = registerTokenHoverSource({ matches: candidate => candidate === file, priority: 1,
+    provide: async () => { calls.push('language'); return getTokenHover(file, pos(2), {
+      contents: [{ language: 'python', value: 'def read() -> str:' }, '读取内容。'],
+    }) } })
+  t.after(() => { diagnosticsOnly.dispose(); language.dispose() })
+  const result = await provider().provideHover(file, pos(2))
+  assert.deepEqual(calls, ['language'])
+  assert.match(result.contents[0].value, /读取内容/)
+  assert.match(result.contents[0].value, /返回类型/)
+  assert.ok(result.sections.some(section => section.value === 'def read() -> str:'))
+})
+
+test('semantic-only non-Java facts survive unavailable servers and invalidate on edits', async t => {
+  const file = { ...model('read', 'rust'), getWordAtPosition: () => ({ word: 'read', startColumn: 1, endColumn: 5 }) }
+  const owner = {}, legend = { tokenTypes: ['function'], tokenModifiers: ['async'] }
+  rememberSemanticTokens(file, { data: [0, 0, 4, 0, 1] }, legend, owner)
+  const offline = registerTokenHoverSource({ matches: candidate => candidate === file,
+    provide: async () => { throw new Error('offline') } })
+  t.after(() => { clearSemanticTokens(owner); offline.dispose() })
+  const result = await provider().provideHover(file, pos(2))
+  assert.equal(result.symbol.category, '函数')
+  assert.equal(result.symbol.purpose, undefined)
+  assert.match(result.contents[0].value, /异步/)
+  file.set('next')
+  assert.equal(await provider().provideHover(file, pos(2)), null)
+})
+
+test('offline full-reader queries share the built-in source and ignore diagnostics-only sources', async t => {
+  const file = model('read', 'typescript'), calls = []
+  const receipt = { sections: [{ kind: 'markdown', value: '内置工作线程的完整说明。' }] }
+  const diagnostics = registerTokenHoverSource({ matches: candidate => candidate === file, priority: -2,
+    provide: async () => { calls.push('diagnostics'); return null } })
+  const builtin = registerTokenHoverSource({ matches: candidate => candidate === file, priority: -1,
+    provide: async () => { calls.push('builtin'); return receipt } })
+  t.after(() => { diagnostics.dispose(); builtin.dispose() })
+  assert.equal(await resolveTokenHover(file, pos(2)), receipt)
+  assert.deepEqual(calls, ['builtin'])
+})
+
+test('a language switch invalidates a pending hover even when model text and version remain unchanged', async t => {
+  const file = model('read', 'python')
+  let deliver
+  const source = registerTokenHoverSource({ matches: candidate => candidate === file,
+    provide: () => new Promise(resolve => { deliver = resolve }) })
+  t.after(() => source.dispose())
+  const pending = resolveTokenHover(file, pos(2))
+  file.getLanguageId = () => 'typescript'
+  deliver({ sections: [{ kind: 'plaintext', value: 'STALE' }] })
+  assert.equal(await pending, null)
+})
+
+test('empty or failed external documentation queries fall back to the built-in worker once', async t => {
+  for (const mode of ['empty', 'error', 'semanticOnly', 'complete']) {
+    const file = model('read', 'typescript'), calls = []
+    const receipt = { sections: [{ kind: 'markdown', value: '完整文档。' }] }
+    const registrations = [
+      registerTokenHoverSource({ matches: candidate => candidate === file, priority: 2, provide: async () => {
+        calls.push('primary')
+        if (mode === 'error') throw new Error('offline')
+        return mode === 'complete' ? receipt : mode === 'semanticOnly' ? { semanticOnly: true } : null
+      } }),
+      registerTokenHoverSource({ matches: candidate => candidate === file, priority: 1, provide: async () => { calls.push('companion'); return null } }),
+      registerTokenHoverSource({ matches: candidate => candidate === file, priority: -1, fallback: true,
+        provide: async () => { calls.push('builtin'); return receipt } }),
+    ]
+    t.after(() => registrations.forEach(registration => registration.dispose()))
+    assert.equal(await resolveTokenHover(file, pos(2)), receipt)
+    assert.deepEqual(calls, mode === 'complete' ? ['primary'] : ['primary', 'builtin'])
+  }
 })

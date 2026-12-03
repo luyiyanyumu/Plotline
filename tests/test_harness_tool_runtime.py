@@ -55,7 +55,10 @@ class WriteProbe(Tool):
 
 
 def call(arguments=None):
-    return ToolCall(id="call-safety", name="probe", arguments=arguments or {"path": "shared.txt"})
+    arguments = dict(arguments if arguments is not None else {"path": "shared.txt"})
+    arguments.setdefault("_approval", {"purpose": "核查测试工具的权限、租约和取消边界。",
+                                       "effects": ["仅调用本地 WriteProbe 测试夹具。"]})
+    return ToolCall(id="call-safety", name="probe", arguments=arguments)
 
 
 def test_unavailable_tool_and_team_contract_are_checked_before_approval(tmp_path):

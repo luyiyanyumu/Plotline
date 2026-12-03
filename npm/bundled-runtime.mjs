@@ -47,6 +47,8 @@ export async function loadBundledRuntime(root) {
   const python = await runtimePath(root, realRoot, manifest.python, 'Python')
   const webview2 = await runtimePath(root, realRoot, manifest.webview2, 'WebView2', true)
   const git = manifest.git === undefined ? undefined : await runtimePath(root, realRoot, manifest.git, 'Git')
+  const rustHarness = manifest.rustHarness === undefined ? undefined
+    : await runtimePath(root, realRoot, manifest.rustHarness, 'Rust 智能体内核')
   const languageTools = await loadLanguageTools(root, manifest)
   const javaFields = ['java', 'jdtls', 'lombok'].filter(name => manifest[name] !== undefined)
   let javaTools = {}
@@ -72,8 +74,9 @@ export async function loadBundledRuntime(root) {
   await runtimePath(root, realRoot, join(manifest.webview2, 'msedgewebview2.exe'), 'WebView2 引擎')
   for (const [path, label] of [
     ['web/dist/index.html', '前端界面'], ['code_agent/server.py', '后端程序'],
-    ['code_agent/harness/node/runner.mjs', '智能体内核'], ['scripts/backend_idle_check.py', '任务状态检查程序'],
+    ...(!rustHarness ? [['code_agent/harness/node/runner.mjs', '智能体内核']] : []),
+    ['scripts/backend_idle_check.py', '任务状态检查程序'],
     ['npm/launcher-preview.mjs', '前端运行程序'],
   ]) await runtimePath(root, realRoot, path, label)
-  return { root, version: manifest.version, node, python, webview2, git, ...javaTools, ...(languageTools ? {languageTools} : {}), manifest }
+  return { root, version: manifest.version, node, python, webview2, git, rustHarness, ...javaTools, ...(languageTools ? {languageTools} : {}), manifest }
 }

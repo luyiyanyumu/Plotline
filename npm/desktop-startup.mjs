@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 const validPort = value => Number.isInteger(value) && value >= 1024 && value <= 65535
+const rustDesktopPorts = { backend: 8875, frontend: 8876 }
 
 async function unusedPort(excluded) {
   for (let attempt = 0; attempt < 10; attempt++) {
@@ -27,7 +28,7 @@ export async function prepareBundledServices(manager) {
   for (const service of manager.services) {
     const variable = `CODE_AGENT_LAUNCHER_${service.id.toUpperCase()}_PORT`
     const explicit = manager.env?.[variable]
-    let port = service.port
+    let port = manager.bundledRuntime?.rustHarness ? rustDesktopPorts[service.id] : service.port
     if (explicit !== undefined) {
       if (!/^\d+$/.test(explicit) || !validPort(Number(explicit))) throw new Error(`${variable} 必须是有效的本机端口。`)
       port = Number(explicit)
@@ -37,19 +38,32 @@ export async function prepareBundledServices(manager) {
   }
   if (manager.services[0].port === manager.services[1].port) throw new Error('前后端不能使用相同的端口。')
   manager.invalidateIdentity()
-  const statuses = await manager.status()
+  // Windows reports listeners on all interfaces, even if they cannot answer
+  // an HTTP health check. An empty listener table needs no HTTP retry.
+  let identities
+  if (manager.platform === 'win32') {
+    try { identities = await manager.identities(true) } catch {}
+  }
+  const complete = manager.services.every(({ id }) => {
+    const identity = identities?.[id]
+    return identity?.pid || ['not-listening', 'multiple-listener-owners'].includes(identity?.detail)
+  })
+  const foreign = complete
+    ? manager.services.filter(({ id }) => !identities[id].owned && identities[id].detail !== 'not-listening')
+    : (await manager.status()).filter(service => service.state === 'foreign')
   const ports = new Set(manager.services.map(service => service.port))
   for (const service of manager.services) {
-    if (statuses.find(item => item.id === service.id)?.state === 'foreign') {
-      ports.delete(service.port)
+    if (foreign.some(item => item.id === service.id)) {
       service.port = await unusedPort(ports)
       ports.add(service.port)
       service.url = `http://127.0.0.1:${service.port}${service.id === 'frontend' ? '/' : ''}`
     }
   }
-  manager.invalidateIdentity()
+  if (foreign.length) manager.invalidateIdentity()
   await mkdir(manager.home, { recursive: true })
   const temporary = `${file}.${process.pid}.tmp`
   await writeFile(temporary, JSON.stringify(Object.fromEntries(manager.services.map(service => [service.id, service.port]))) + '\n')
   await rename(temporary, file)
+  // Only an unchanged pair of ports has a usable pre-start ownership snapshot.
+  if (complete && !foreign.length) return identities
 }

@@ -1,0 +1,96 @@
+@echo off
+setlocal DisableDelayedExpansion
+set "PLOTLINE_RESTORER=%~f0"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -Command "$t=[IO.File]::ReadAllText($env:PLOTLINE_RESTORER); $mark='# Begin'+' restoration'; & ([scriptblock]::Create($t.Substring($t.IndexOf($mark))))"
+set "result=%ERRORLEVEL%"
+echo.
+pause
+exit /b %result%
+# Begin restoration
+$ErrorActionPreference = 'Stop'
+$manifest = '@@MANIFEST@@' | ConvertFrom-Json
+$folder = [IO.Path]::GetDirectoryName($env:PLOTLINE_RESTORER)
+$release = 'https://github.com/luyiyanyumu/Plotline/releases/download/v' + $manifest.version
+
+function Test-Asset($path, $spec) {
+    if (-not [IO.File]::Exists($path)) { return $false }
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        if ($stream.Length -ne [long]$spec.size) { return $false }
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-', '') -eq $spec.sha256 }
+        finally { $hash.Dispose() }
+    } finally { $stream.Dispose() }
+}
+
+function Receive-Part($spec, $path) {
+    if (Test-Asset $path $spec) { return }
+    $temp = $path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $client = New-Object Net.WebClient
+            try {
+                Write-Host "Downloading $($spec.name) (attempt $attempt of 3)..."
+                $client.DownloadFile("$release/$($spec.name)", $temp)
+                if (-not (Test-Asset $temp $spec)) { throw 'Downloaded data failed SHA-256 or size verification.' }
+                break
+            } catch {
+                if ($attempt -eq 3) { throw }
+                Start-Sleep -Seconds 2
+            } finally { $client.Dispose() }
+        }
+        if ([IO.File]::Exists($path)) {
+            [IO.File]::Replace($temp, $path, [Management.Automation.Language.NullString]::Value)
+        } else {
+            [IO.File]::Move($temp, $path)
+        }
+    } finally {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+    }
+}
+
+$lock = $null
+$pending = $null
+try {
+    Write-Host "Plotline $($manifest.version) - restore a Windows x64 installer"
+    Write-Host '1. Plotline (original)'
+    Write-Host '2. Plotline Rust'
+    $choice = Read-Host 'Choose 1 or 2'
+    if ($choice -notin @('1','2')) { throw 'Enter 1 for Plotline or 2 for Plotline Rust.' }
+    $spec = $manifest.editions[([int]$choice - 1)]
+    $target = Join-Path $folder $spec.name
+    $lock = [IO.FileStream]::new(($target + '.restore.lock'), [IO.FileMode]::OpenOrCreate,
+        [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
+    Write-Host "Checking $($spec.name)..."
+    if (-not (Test-Asset $target $spec)) {
+        foreach ($part in $spec.parts) {
+            Write-Host "Checking $($part.name)..."
+            Receive-Part $part (Join-Path $folder $part.name)
+        }
+        $pending = $target + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+        Write-Host 'Joining the verified parts...'
+        $output = [IO.File]::Open($pending, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            foreach ($part in $spec.parts) {
+                $inputPart = [IO.File]::OpenRead((Join-Path $folder $part.name))
+                try { $inputPart.CopyTo($output) } finally { $inputPart.Dispose() }
+            }
+        } finally { $output.Dispose() }
+        if (-not (Test-Asset $pending $spec)) { throw 'The combined installer did not match its expected SHA-256 or size.' }
+        if ([IO.File]::Exists($target)) {
+            $backup = $target + '.invalid-' + [guid]::NewGuid().ToString('N')
+            [IO.File]::Replace($pending, $target, $backup)
+            Write-Host "Previous mismatched file saved as $backup"
+        } else { [IO.File]::Move($pending, $target) }
+    }
+    Write-Host "SHA-256 verified: $($spec.sha256)"
+    Write-Host "Ready. Double-click the installer at: $target"
+} catch {
+    [Console]::Error.WriteLine("Restore failed: " + $_.Exception.Message)
+    [Console]::Error.WriteLine('Keep the verified parts in this writable folder and run this helper again.')
+    exit 1
+} finally {
+    if ($pending -and [IO.File]::Exists($pending)) { [IO.File]::Delete($pending) }
+    if ($lock) { $lock.Dispose() }
+}

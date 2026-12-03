@@ -98,7 +98,7 @@ try {
   const ready = await wait(async () => { if (app.exitCode !== null) throw Error(`Native exited: ${app.exitCode}`); const value = await readDiagnostics(); if (value.state === 'failed') throw Error(value.error); return value.state === 'ready' ? value : null }, 'native startup', 45000)
   assert.equal(ready.bundledRuntime, true); assert.equal(ready.integratedWorkbench, true); assert.equal(ready.windowEnabled, true)
   report.nativePid = app.pid; report.controllerPid = ready.controllerPid; report.windowHandle = ready.windowHandle
-  const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+  const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
   browser = await (pw.default || pw).chromium.connectOverCDP(`http://127.0.0.1:${debug}`)
   page = await wait(() => browser.contexts().flatMap(context => context.pages()).find(value => value.url().startsWith(`http://127.0.0.1:${frontend}/`)), 'embedded production workbench')
   page.setDefaultTimeout(15000)

@@ -271,7 +271,7 @@ def test_runtime_built_at_create_honours_permission_mode(client) -> None:
 
 
 def test_create_session_defaults_from_global_setting(client) -> None:
-    """不传档位 → 取全局默认；改全局默认后新会话跟着变（存量不受影响）。"""
+    """完全权限同时应用存量与新会话；其他默认档位不重设存量权限。"""
     h = _login(client)
     s1 = client.post("/api/v1/sessions", json={}, headers=h).json()
     assert s1["permission_mode"] == "workspace-write"
@@ -282,12 +282,13 @@ def test_create_session_defaults_from_global_setting(client) -> None:
 
     s2 = client.post("/api/v1/sessions", json={}, headers=h).json()
     assert s2["permission_mode"] == "full-access"
-    # 存量会话保持自己的档位
+    # 完全权限立即应用到当前账号的存量会话。
     assert client.get(f"/api/v1/sessions/{s1['id']}", headers=h).json()[
         "permission_mode"
-    ] == "workspace-write"
+    ] == "full-access"
 
     client.put("/api/v1/settings/permission", json={"mode": "workspace-write"}, headers=h)
+    assert client.get(f"/api/v1/sessions/{s1['id']}", headers=h).json()["permission_mode"] == "full-access"
 
 
 def test_create_session_rejects_unknown_mode(client) -> None:

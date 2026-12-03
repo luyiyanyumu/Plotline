@@ -20,24 +20,69 @@ using Microsoft.Web.WebView2.WinForms;
 
 namespace CodeAgent.DesktopLauncher
 {
+    internal static class ProductBrand
+    {
+#if PLOTLINE_RUST
+        internal const string Name = "Plotline Rust";
+        internal static string RustHome { get; private set; }
+
+        internal static void SetRustHome()
+        {
+            string user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string configured = Environment.GetEnvironmentVariable("CODE_AGENT_RUST_HOME");
+            if (!String.IsNullOrEmpty(configured))
+            {
+                string prefix = Path.GetPathRoot(configured);
+                if (String.IsNullOrEmpty(prefix) || prefix.Length < 2 || prefix.EndsWith(":", StringComparison.Ordinal))
+                    throw new InvalidOperationException("Rust 数据目录必须是绝对路径。");
+            }
+            string resolved = Path.GetFullPath(String.IsNullOrEmpty(configured) ? Path.Combine(user, ".code-agent-rust-desktop") : configured);
+            string home = resolved.TrimEnd(Path.DirectorySeparatorChar);
+            if (String.Equals(home, Path.GetPathRoot(resolved).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("请为 Rust 数据选择独立的子目录。");
+            string[] otherHomes = {
+                Path.Combine(user, ".code-agent"), Path.Combine(user, ".code-agent-rust"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Code-agent", "data"),
+                Environment.GetEnvironmentVariable("CODE_AGENT_HOME")
+            };
+            foreach (string other in otherHomes)
+                if (!String.IsNullOrEmpty(other) && String.Equals(home, Path.GetFullPath(other).TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("请为 Rust 桌面版选择独立的数据目录。");
+            RustHome = home;
+            Environment.SetEnvironmentVariable("CODE_AGENT_HOME", home);
+            Environment.SetEnvironmentVariable("CODE_AGENT_SKIP_MIGRATION", "1");
+        }
+#else
+        internal const string Name = "Plotline";
+#endif
+    }
+
     internal static class Bootstrap
     {
         [STAThread]
         private static int Main(string[] args)
         {
+            // The Swift SDK includes long paths. Configure the CLR before
+            // profile resolution or WinForms first caches the legacy limits.
+            AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+            AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
             AppDomain.CurrentDomain.AssemblyResolve += ResolveEmbeddedAssembly;
             try
             {
+#if PLOTLINE_RUST
+                ProductBrand.SetRustHome();
+                string identity = ProductBrand.Name + "|" + ProductBrand.RustHome;
+#else
                 string root = Path.GetFullPath(Argument(args, "--root", AppDomain.CurrentDomain.BaseDirectory)).TrimEnd(Path.DirectorySeparatorChar);
-                if (!File.Exists(Path.Combine(root, "bin", "code-agent-desktop-service.mjs")))
-                    throw new InvalidOperationException("未找到 Code-agent 程序文件。请重新安装应用后重试。");
+                string identity = root;
+#endif
                 string diagnosticsFile = Argument(args, "--diagnostics-file", null);
                 string diagnosticExit = Argument(args, "--diagnostics-exit-after-ms", null);
                 int diagnosticExitMs = 0;
                 if (diagnosticExit != null && (String.IsNullOrEmpty(diagnosticsFile) || !Int32.TryParse(diagnosticExit, out diagnosticExitMs)
                     || diagnosticExitMs < 1000 || diagnosticExitMs > 120000))
                     throw new ArgumentException("自动退出诊断仅可在提供诊断文件时使用，时间须为 1000 到 120000 毫秒。");
-                string key = Hash(Encoding.UTF8.GetBytes(root.ToLowerInvariant())).Substring(0, 32);
+                string key = Hash(Encoding.UTF8.GetBytes(identity.ToLowerInvariant())).Substring(0, 32);
                 bool created;
                 using (Mutex mutex = new Mutex(false, "Local\\CodeAgentDesktopLauncher-" + key))
                 using (EventWaitHandle activate = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\CodeAgentDesktopLauncherActivate-" + key, out created))
@@ -46,21 +91,67 @@ namespace CodeAgent.DesktopLauncher
                     try { owns = mutex.WaitOne(0); }
                     catch (AbandonedMutexException) { owns = true; }
                     if (!owns) { activate.Set(); return 0; }
+#if PLOTLINE_RUST_INSTALLED
+                    Mutex directoryLock = null;
+#endif
                     try
                     {
+                        NativeApplication.ConfigureForms();
+#if PLOTLINE_RUST
+#if PLOTLINE_RUST_INSTALLED
+                        string root = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
+                        if (String.Equals(root, ProductBrand.RustHome, StringComparison.OrdinalIgnoreCase) ||
+                            ProductBrand.RustHome.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
+                            root.StartsWith(ProductBrand.RustHome + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                            throw new InvalidOperationException("请为 Rust 桌面版的程序和个人数据选择独立目录。");
+                        directoryLock = AcquireInstallDirectory(root);
+#else
+                        string root;
+                        try { root = RustPayload.Open(); }
+                        catch (OperationCanceledException) { return 0; }
+#endif
+                        string engine = Path.Combine(root, "rust-agent", "plotline-engine.exe");
+                        if (!File.Exists(engine)) throw new InvalidOperationException("Rust 执行内核缺失。");
+                        Environment.SetEnvironmentVariable("CODE_AGENT_RUST_HARNESS", engine);
+#endif
+                        if (!File.Exists(Path.Combine(root, "bin", "code-agent-desktop-service.mjs")))
+                            throw new InvalidOperationException("未找到 " + ProductBrand.Name + " 程序文件。请重新安装应用后重试。");
                         string cache = ExtractNativeLoader();
                         return NativeApplication.Run(root, key, cache, activate,
                             diagnosticsFile, Argument(args, "--diagnostics-port", null), diagnosticExitMs);
                     }
-                    finally { mutex.ReleaseMutex(); }
+                    finally
+                    {
+#if PLOTLINE_RUST_INSTALLED
+                        if (directoryLock != null) { directoryLock.ReleaseMutex(); directoryLock.Dispose(); }
+#endif
+                        mutex.ReleaseMutex();
+                    }
                 }
             }
             catch (Exception error)
             {
-                MessageBox.Show("Code-agent 未能打开：\r\n" + error.Message, "Code-agent", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                MessageBox.Show(ProductBrand.Name + " 未能打开：\r\n" + error.Message, ProductBrand.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
         }
+
+#if PLOTLINE_RUST_INSTALLED
+        // Two profiles can target the same installed program. Protect its files
+        // for the full process lifetime as well as enforcing the one-window-per-profile rule.
+        private static Mutex AcquireInstallDirectory(string root)
+        {
+            string key = Hash(Encoding.UTF8.GetBytes(root.ToLowerInvariant())).Substring(0, 32);
+            Mutex gate = new Mutex(false, "Local\\CodeAgentDesktopLauncher-" + key);
+            try
+            {
+                try { if (gate.WaitOne(0)) return gate; }
+                catch (AbandonedMutexException) { return gate; }
+                throw new InvalidOperationException("此安装目录正在使用或更新，请稍后再打开工作台。");
+            }
+            catch { gate.Dispose(); throw; }
+        }
+#endif
 
         private static string Argument(string[] args, string name, string fallback)
         {
@@ -87,7 +178,7 @@ namespace CodeAgent.DesktopLauncher
         {
             using (Stream source = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
             {
-                if (source == null) throw new InvalidOperationException("Code-agent 缺少内置组件：" + name);
+                if (source == null) throw new InvalidOperationException(ProductBrand.Name + " 缺少内置组件：" + name);
                 using (MemoryStream destination = new MemoryStream()) { source.CopyTo(destination); return destination.ToArray(); }
             }
         }
@@ -101,7 +192,11 @@ namespace CodeAgent.DesktopLauncher
         {
             byte[] bytes = Resource("CodeAgent.WebView2Loader.dll");
             string digest = Hash(bytes);
+#if PLOTLINE_RUST
+            string directory = Path.Combine(ProductBrand.RustHome, "desktop", "WebView2Loader", digest);
+#else
             string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Code-agent", "Launcher", "WebView2", digest);
+#endif
             Directory.CreateDirectory(directory);
             string path = Path.Combine(directory, "WebView2Loader.dll");
             if (File.Exists(path))
@@ -129,16 +224,24 @@ namespace CodeAgent.DesktopLauncher
         [DllImport("user32.dll")]
         private static extern bool SetProcessDPIAware();
 
+        internal static void ConfigureForms()
+        {
+            try { SetProcessDPIAware(); } catch (EntryPointNotFoundException) { }
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+        }
+
         // A separate non-inlined method prevents the CLR from resolving SDK types
         // before Bootstrap has installed the embedded assembly resolver.
         [MethodImpl(MethodImplOptions.NoInlining)]
         internal static int Run(string root, string key, string loaderDirectory, EventWaitHandle activate, string diagnosticsFile, string diagnosticsPort, int diagnosticsExitMs)
         {
             CoreWebView2Environment.SetLoaderDllFolderPath(loaderDirectory);
-            try { SetProcessDPIAware(); } catch (EntryPointNotFoundException) { }
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new LauncherWindow(root, key, activate, diagnosticsFile, diagnosticsPort, diagnosticsExitMs));
+            LauncherWindow window = new LauncherWindow(root, key, activate, diagnosticsFile, diagnosticsPort, diagnosticsExitMs);
+            Application.Run(window);
+            // The window is already closed. Give the background logger a
+            // short bounded chance to persist the final lifecycle event.
+            window.FlushLifecycleLog();
             return 0;
         }
     }
@@ -154,16 +257,27 @@ namespace CodeAgent.DesktopLauncher
         private readonly string bundledNode;
         private readonly string bundledWebView;
         private readonly EventWaitHandle activate;
-        private readonly Label loading;
-        private readonly Button retry;
-        private readonly Button logs;
+        private readonly StartupSurface startup;
+        private readonly Label failureText;
+        private readonly FlowLayoutPanel failureActions;
         private readonly Panel placeholder;
         private readonly System.Windows.Forms.Timer activationTimer;
+        private readonly NativeLifecycleLog lifecycle;
+        private readonly System.Threading.Timer heartbeatMonitor;
+        private long lastUiHeartbeat;
+        private int heartbeatStalled;
+        private volatile string lifecyclePhase = "opening";
+        private volatile string lastNativeCommand = "none";
+        private volatile string lastNativeMenu = "idle";
+        private readonly Dictionary<string, long> nativeEventLastLog = new Dictionary<string, long>();
+        private bool menubarFocusQueued;
+        private int menubarFocusGeneration;
         private System.Windows.Forms.Timer diagnosticsExitTimer;
         private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
         private readonly List<Uri> serviceOrigins = new List<Uri>();
         private readonly List<WorkspaceWindow> workspaces = new List<WorkspaceWindow>();
         private Process controller;
+        private NativeProcessLifetime controllerLifetime;
         private DateTime controllerCreated;
         private string handshakePath;
         private string nonce;
@@ -187,6 +301,7 @@ namespace CodeAgent.DesktopLauncher
         private readonly ToolStripStatusLabel closeStatusText;
         private readonly ToolStripButton cancelClose;
         private CancellationTokenSource closeCancellation;
+        private TaskCompletionSource<bool> closeFinished;
         private bool exitStarted;
         private bool? closeStartedEnabled;
         internal Func<string, Task<string>> CloseScriptOverride = null;
@@ -194,9 +309,19 @@ namespace CodeAgent.DesktopLauncher
         internal Func<Task<Dictionary<string, object>>> CloseExitOverride = null;
         internal Func<string, string, bool> CloseDecisionOverride = null;
         internal int CloseExitTimeoutMilliseconds = 90000;
+        internal Action<string> DesktopEventOverride = null;
+        internal Func<bool> MenubarForegroundOverride = null;
 
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr handle);
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetMenu(IntPtr handle);
+        [DllImport("user32.dll")]
+        private static extern uint InSendMessageEx(IntPtr reserved);
+        [DllImport("user32.dll")]
+        private static extern bool GetLastInputInfo(ref NativeLastInput information);
         [DllImport("user32.dll")]
         private static extern bool IsWindowEnabled(IntPtr handle);
         [DllImport("user32.dll")]
@@ -218,6 +343,8 @@ namespace CodeAgent.DesktopLauncher
         private struct NativePoint { public int X, Y; }
         [StructLayout(LayoutKind.Sequential)]
         private struct NativeMinMax { public NativePoint Reserved, MaximumSize, MaximumPosition, MinimumTrackSize, MaximumTrackSize; }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeLastInput { public uint Size, Tick; }
 
         internal LauncherWindow(string root, string key, EventWaitHandle activate, string diagnosticsFile, string diagnosticsPort, int diagnosticsExitMs, bool initializeOnShow = true)
         {
@@ -235,14 +362,37 @@ namespace CodeAgent.DesktopLauncher
                 if (!bundle.TryGetValue("schemaVersion", out schema) || Convert.ToInt32(schema) != 1
                     || !bundle.TryGetValue("node", out node) || !bundle.TryGetValue("webview2", out browser))
                     throw new InvalidOperationException("安装包运行环境清单无效，请重新安装。");
+#if PLOTLINE_RUST
+                object rustHarness;
+                if (!bundle.TryGetValue("rustHarness", out rustHarness) || Convert.ToString(rustHarness) != "rust-agent/plotline-engine.exe")
+                    throw new InvalidOperationException("Rust 桌面版运行环境清单无效。");
+#endif
                 bundledNode = ResolveBundledPath(root, Convert.ToString(node), false);
                 bundledWebView = ResolveBundledPath(root, Convert.ToString(browser), true);
                 if (!File.Exists(Path.Combine(bundledWebView, "msedgewebview2.exe")))
                     throw new InvalidOperationException("安装包缺少内置界面运行环境，请重新安装。");
             }
+#if PLOTLINE_RUST
+            if (bundledNode == null) throw new InvalidOperationException("Rust 桌面版缺少运行环境清单。");
+            runtimeDirectory = Path.Combine(ProductBrand.RustHome, "desktop");
+#else
             runtimeDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Code-agent", "Launcher", key);
+#endif
             Directory.CreateDirectory(runtimeDirectory);
-            Text = "Code-agent";
+            string home = Environment.GetEnvironmentVariable("CODE_AGENT_HOME");
+            string logDirectory = bundledNode == null ? Path.Combine(root, "logs")
+                : Path.Combine(String.IsNullOrEmpty(home) ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Code-agent", "data") : home, "logs");
+            lifecycle = new NativeLifecycleLog(Path.Combine(logDirectory, "native-lifecycle.log"));
+            lastUiHeartbeat = Stopwatch.GetTimestamp();
+            heartbeatMonitor = new System.Threading.Timer(delegate
+            {
+                long gap = (Stopwatch.GetTimestamp() - Interlocked.Read(ref lastUiHeartbeat)) * 1000 / Stopwatch.Frequency;
+                if (gap >= 10000 && Interlocked.Exchange(ref heartbeatStalled, 1) == 0)
+                    lifecycle.Record("ui-heartbeat-stalled", "gapMs=" + gap + " phase=" + lifecyclePhase + " menu=" + lastNativeMenu + " command=" + lastNativeCommand);
+                else if (gap < 10000 && Interlocked.Exchange(ref heartbeatStalled, 0) != 0)
+                    lifecycle.Record("ui-heartbeat-resumed", "phase=" + lifecyclePhase);
+            }, null, 3000, 3000);
+            Text = ProductBrand.Name;
             StartPosition = FormStartPosition.CenterScreen;
             ClientSize = new Size(1380, 880);
             MinimumSize = new Size(960, 640);
@@ -256,14 +406,17 @@ namespace CodeAgent.DesktopLauncher
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             placeholder = new Panel { Dock = DockStyle.Fill, BackColor = BackColor };
-            loading = new Label { Text = "Code-agent\r\n\r\n正在准备工作台…", AutoSize = false, TextAlign = ContentAlignment.MiddleCenter, Dock = DockStyle.Fill, ForeColor = Color.FromArgb(45, 57, 79) };
-            FlowLayoutPanel actions = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 84, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(28, 12, 0, 0) };
-            retry = new Button { Text = "重试", Width = 100, Height = 36, Visible = false };
-            logs = new Button { Text = "打开日志目录", Width = 150, Height = 36, Visible = false };
-            actions.Controls.Add(retry);
-            actions.Controls.Add(logs);
-            placeholder.Controls.Add(loading);
-            placeholder.Controls.Add(actions);
+            startup = new StartupSurface { Dock = DockStyle.Fill };
+            startup.ShowStarting();
+            failureText = new Label { AutoSize = false, Visible = false, TextAlign = ContentAlignment.MiddleCenter, Dock = DockStyle.Fill, ForeColor = Color.FromArgb(45, 57, 79) };
+            failureActions = new FlowLayoutPanel { Visible = false, Dock = DockStyle.Bottom, Height = 84, FlowDirection = FlowDirection.LeftToRight, Padding = new Padding(28, 12, 0, 0) };
+            Button retry = new Button { Text = "重试", Width = 100, Height = 36 };
+            Button logs = new Button { Text = "打开日志目录", Width = 150, Height = 36 };
+            failureActions.Controls.Add(retry);
+            failureActions.Controls.Add(logs);
+            placeholder.Controls.Add(startup);
+            placeholder.Controls.Add(failureText);
+            placeholder.Controls.Add(failureActions);
             Controls.Add(placeholder);
             closeStatusText = new ToolStripStatusLabel { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
             cancelClose = new ToolStripButton("取消关闭");
@@ -284,14 +437,19 @@ namespace CodeAgent.DesktopLauncher
                 if (initializeOnShow) await InitializeAsync();
             };
             FormClosing += OnClosingAsync;
+            FormClosed += delegate { WriteDiagnostics("closed", null); heartbeatMonitor.Dispose(); };
+            Disposed += delegate { heartbeatMonitor.Dispose(); if (activationTimer != null) activationTimer.Dispose(); };
+            HandleDestroyed += delegate { menubarFocusQueued = false; menubarFocusGeneration++; };
             Resize += delegate { PublishWindowState(); };
             LocationChanged += delegate { if (workbenchReady) WriteDiagnostics("ready", null); };
-            Activated += delegate { PublishWindowState(); };
-            Deactivate += delegate { PublishWindowState(); };
+            Activated += delegate { RecordNativeEvent("window-activate", null); PublishWindowState(); };
+            Deactivate += delegate { RecordNativeEvent("window-deactivate", null); PublishWindowState(); };
             activationTimer = new System.Windows.Forms.Timer { Interval = 300 };
             activationTimer.Tick += delegate
             {
-                if (!activate.WaitOne(0)) return;
+                Interlocked.Exchange(ref lastUiHeartbeat, Stopwatch.GetTimestamp());
+                if (!NativeActivationSignal.TryConsume(activate)) return;
+                RecordNativeEvent("window-activation-request", "reason=single-instance-signal");
                 if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
                 Show(); Activate(); SetForegroundWindow(Handle);
             };
@@ -375,12 +533,49 @@ namespace CodeAgent.DesktopLauncher
             }
             else if (method == "window-drag")
             {
-                ReleaseCapture();
-                SendMessage(Handle, 0x00A1, new IntPtr(2), IntPtr.Zero); // WM_NCLBUTTONDOWN / HTCAPTION
+                // Native dragging enters a nested message loop. Let the
+                // WebView2 callback return before entering that loop.
+                BeginInvoke((Action)delegate
+                {
+                    if (closing || IsDisposed) return;
+                    ReleaseCapture();
+                    SendMessage(Handle, 0x00A1, new IntPtr(2), IntPtr.Zero); // WM_NCLBUTTONDOWN / HTCAPTION
+                });
             }
             else if (method != "window-state") throw new InvalidOperationException("不支持的窗口操作。");
             PublishWindowState();
             return WindowChromeState();
+        }
+
+        internal Task<Dictionary<string, object>> QueueWindowChromeActionAsync(string method)
+        {
+            // WebView2 invokes host callbacks on its STA. Native window changes
+            // may enter a modal Windows message loop; run them only after that
+            // callback has returned, including the initial frame-style change.
+            TaskCompletionSource<Dictionary<string, object>> completion = new TaskCompletionSource<Dictionary<string, object>>(TaskCreationOptions.RunContinuationsAsynchronously);
+            EventHandler destroyed = null;
+            destroyed = delegate
+            {
+                HandleDestroyed -= destroyed;
+                completion.TrySetException(new InvalidOperationException("窗口已关闭。"));
+            };
+            HandleDestroyed += destroyed;
+            try
+            {
+                BeginInvoke((Action)delegate
+                {
+                    HandleDestroyed -= destroyed;
+                    if (completion.Task.IsCompleted) return;
+                    try
+                    {
+                        if (closing || IsDisposed || Disposing) throw new InvalidOperationException("应用正在退出，请稍候。");
+                        completion.TrySetResult(WindowChromeAction(method));
+                    }
+                    catch (Exception error) { completion.TrySetException(error); }
+                });
+            }
+            catch (Exception error) { HandleDestroyed -= destroyed; completion.TrySetException(error); }
+            return completion.Task;
         }
 
         private void PublishWindowState()
@@ -405,6 +600,33 @@ namespace CodeAgent.DesktopLauncher
 
         protected override void WndProc(ref Message message)
         {
+            if (message.Msg == 0x0112) // WM_SYSCOMMAND
+            {
+                long command = message.WParam.ToInt64() & 0xfff0;
+                if (command == 0xf100) // SC_KEYMENU; do not record text/mnemonic keys.
+                {
+                    string source = message.LParam == IntPtr.Zero ? "bare" : message.LParam.ToInt64() == 0x20 ? "space" : "other";
+                    bool redirect = ShouldRedirectBareKeyMenu(message.LParam);
+                    lastNativeCommand = "keymenu:" + source + (redirect ? ":web" : ":native");
+                    RecordNativeEvent("keymenu-" + source, "route=" + (redirect ? "web" : "native"));
+                    if (redirect)
+                    {
+                        // The integrated window has a web menubar, not a
+                        // native application menu for bare Alt/F10 activation.
+                        // Alt+Space and all other system commands stay native.
+                        QueueMenubarFocus();
+                        message.Result = IntPtr.Zero;
+                        return;
+                    }
+                }
+                else lastNativeCommand = command == 0xf060 ? "close" : command == 0xf010 ? "move" : command == 0xf000 ? "size"
+                    : command == 0xf020 ? "minimize" : command == 0xf030 ? "maximize" : command == 0xf120 ? "restore" : "other";
+            }
+            if (message.Msg == 0x0211 || message.Msg == 0x0212) // WM_ENTERMENULOOP / WM_EXITMENULOOP
+            {
+                lastNativeMenu = message.Msg == 0x0211 ? "entered" : "exited";
+                RecordNativeEvent("menu-" + lastNativeMenu, null);
+            }
             if (integratedFrame && message.Msg == 0x0084 && !IsZoomed(Handle)) // WM_NCHITTEST
             {
                 long packed = message.LParam.ToInt64();
@@ -461,6 +683,55 @@ namespace CodeAgent.DesktopLauncher
             }
         }
 
+        internal bool ShouldRedirectBareKeyMenu(IntPtr parameter)
+        {
+            return parameter == IntPtr.Zero && integratedFrame && Menu == null && MainMenuStrip == null
+                && IsHandleCreated && GetMenu(Handle) == IntPtr.Zero;
+        }
+
+        private void QueueMenubarFocus()
+        {
+            if (menubarFocusQueued || closing || IsDisposed || Disposing || !IsHandleCreated || !IsMenubarForeground()) return;
+            menubarFocusQueued = true;
+            int generation = ++menubarFocusGeneration;
+            try
+            {
+                BeginInvoke((Action)delegate
+                {
+                    if (generation != menubarFocusGeneration) return;
+                    menubarFocusQueued = false;
+                    if (closing || IsDisposed || Disposing || !ShouldRedirectBareKeyMenu(IntPtr.Zero) || !IsMenubarForeground()) return;
+                    if (DesktopEventOverride != null) { DesktopEventOverride("focus-menubar"); return; }
+                    if (webView == null || webView.IsDisposed || webView.CoreWebView2 == null) return;
+                    try { webView.CoreWebView2.PostWebMessageAsJson(json.Serialize(new Dictionary<string, object> {
+                        { "channel", "code-agent-desktop" }, { "event", "focus-menubar" }
+                    })); }
+                    catch (InvalidOperationException) { }
+                });
+            }
+            catch (InvalidOperationException) { menubarFocusQueued = false; }
+        }
+
+        private bool IsMenubarForeground()
+        {
+            return MenubarForegroundOverride != null ? MenubarForegroundOverride() : GetForegroundWindow() == Handle;
+        }
+
+        private void RecordNativeEvent(string kind, string detail)
+        {
+            if (lifecycle == null) return; // WndProc can run during Form construction.
+            long now = Stopwatch.GetTimestamp(), previous;
+            // Fixed event categories, at most two records/category/second.
+            // State snapshots above remain current even when a log is limited.
+            if (nativeEventLastLog.TryGetValue(kind, out previous) && now - previous < Stopwatch.Frequency / 2) return;
+            nativeEventLastLog[kind] = now;
+            NativeLastInput input = new NativeLastInput { Size = (uint)Marshal.SizeOf(typeof(NativeLastInput)) };
+            string idle = GetLastInputInfo(ref input) ? unchecked((uint)Environment.TickCount - input.Tick).ToString() : "unknown";
+            lifecycle.Record(kind, (String.IsNullOrEmpty(detail) ? "" : detail + " ")
+                + "foreground=" + (IsHandleCreated && GetForegroundWindow() == Handle) + " inSend=" + InSendMessageEx(IntPtr.Zero)
+                + "inputIdleMs=" + idle);
+        }
+
         internal static int IntegratedTopResizeHit(Rectangle bounds, Point pointer, int dpi)
         {
             int grip = Math.Max(1, (int)Math.Ceiling(8.0 * Math.Max(96, dpi) / 96.0));
@@ -479,21 +750,27 @@ namespace CodeAgent.DesktopLauncher
 
         private async Task InitializeAsync()
         {
-            if (initializing || closing) return;
+            if (initializing || closing || IsDisposed) return;
             initializing = true;
-            retry.Visible = false;
-            logs.Visible = false;
+            failureActions.Visible = false;
+            failureText.Visible = false;
+            startup.ShowStarting();
+            startup.Visible = true;
             placeholder.Visible = true;
+            placeholder.BringToFront();
             workbenchReady = false;
             clientChromeReady = false;
             SetIntegratedFrame(false);
-            loading.Text = "Code-agent\r\n\r\n正在启动应用服务…";
+            string failureMessage = null;
             try
             {
-                if (controller != null && !controller.HasExited && controllerUrl != null)
+                if (ControllerIsRunning(controller) && controllerUrl != null)
                     try { await DesktopRpcAsync("exit", null); } catch (Exception) { }
-                StopFailedController();
-                if (webView != null) { Controls.Remove(webView); webView.Dispose(); webView = null; }
+                await StopFailedControllerAsync();
+                controllerUrl = null;
+                workspaceUrl = null;
+                serviceOrigins.Clear();
+                if (webView != null) { Stage("webview-dispose-start"); Controls.Remove(webView); webView.Dispose(); webView = null; Stage("webview-dispose-complete"); }
                 if (bundledWebView == null)
                 {
                     string runtimeVersion;
@@ -527,69 +804,123 @@ namespace CodeAgent.DesktopLauncher
                         info.EnvironmentVariables["CODE_AGENT_HOME"] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Code-agent", "data");
                 }
                 controller = new Process { StartInfo = info, EnableRaisingEvents = true };
+                NativeProcessLifetime lifetime = new NativeProcessLifetime(controller);
+                controllerLifetime = lifetime;
                 controller.OutputDataReceived += OnControllerOutput;
                 controller.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs args) { if (args.Data != null) AppendHostLog(args.Data); };
+                controller.Exited += delegate(object sender, EventArgs args)
+                {
+                    // This ticket belongs to one process. A late event from a
+                    // previous controller cannot mark its replacement exited.
+                    lifetime.MarkExited();
+                    Process ended = (Process)sender;
+                    Task.Run(delegate
+                    {
+                        try { lifecycle.Record("controller-exited", "pid=" + ended.Id + " exitCode=" + ended.ExitCode); }
+                        catch (InvalidOperationException) { lifecycle.Record("controller-exited", null); }
+                    });
+                };
+                Stage("controller-start");
                 if (!controller.Start()) throw new InvalidOperationException("无法启动本地服务控制程序。");
+                lifetime.MarkStarted();
+                Stage("controller-started");
                 controllerCreated = controller.StartTime;
                 controller.BeginOutputReadLine();
                 controller.BeginErrorReadLine();
-                Dictionary<string, object> handshake = await Task.Run(async delegate
-                {
-                    DateTime deadline = DateTime.UtcNow.AddSeconds(30);
-                    while (DateTime.UtcNow < deadline)
-                    {
-                        if (controller.HasExited) throw new InvalidOperationException("本地服务控制程序已退出，请查看日志后重试。");
-                        if (File.Exists(handshakePath))
-                        {
-                            string content = File.ReadAllText(handshakePath, Encoding.UTF8);
-                            if (content.Length > 65536) throw new InvalidOperationException("应用服务握手数据无效。");
-                            return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(content);
-                        }
-                        await Task.Delay(100);
-                    }
-                    throw new TimeoutException("应用服务准备超时，请查看日志后重试。");
-                });
-                ValidateHandshake(handshake);
-                if (File.Exists(handshakePath)) File.Delete(handshakePath);
-                CoreWebView2EnvironmentOptions options = new CoreWebView2EnvironmentOptions();
-                if (!String.IsNullOrEmpty(diagnosticsPort))
-                {
-                    int port;
-                    if (!Int32.TryParse(diagnosticsPort, out port) || port < 1024 || port > 65535) throw new ArgumentException("诊断端口无效。");
-                    options.AdditionalBrowserArguments = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=" + port;
-                }
-                environment = await CoreWebView2Environment.CreateAsync(bundledWebView, Path.Combine(runtimeDirectory, "WebView2Profile"), options);
-                webView = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = BackColor };
-                Controls.Add(webView);
-                placeholder.BringToFront();
-                await webView.EnsureCoreWebView2Async(environment);
+                // A blank browser can initialize while Node starts. Configure the
+                // bridge and navigate only after validating this controller's origins.
+                await Task.WhenAll(CompleteHandshakeAsync(controller, handshakePath), InitializeBlankWebViewAsync());
+                if (permitClose || IsDisposed || Disposing) return;
                 ConfigureWebView(webView, true);
                 await webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("window.__CODE_AGENT_DESKTOP__={integrated:true,integratedTitlebar:" + (nativeDragRegions ? "true" : "false") + ",nativeDragRegions:" + (nativeDragRegions ? "true" : "false") + "};document.addEventListener('DOMContentLoaded',function(){document.documentElement.dataset.desktop='true';});");
+                WebView2 navigatedView = webView;
                 webView.CoreWebView2.NavigationCompleted += delegate(object sender, CoreWebView2NavigationCompletedEventArgs args)
                 {
-                    if (args.IsSuccess)
+                    bool succeeded = args.IsSuccess;
+                    string failure = args.WebErrorStatus.ToString();
+                    // The ready transition also changes native frame styles.
+                    // Snapshot COM event values and leave the callback first.
+                    try
                     {
-                        Uri current;
-                        if (!Uri.TryCreate(webView.CoreWebView2.Source, UriKind.Absolute, out current) || !SameOrigin(current, workspaceUrl)) return;
-                        workbenchReady = true;
-                        placeholder.Visible = false;
-                        webView.BringToFront();
-                        if (clientChromeReady) SetIntegratedFrame(true);
-                        WriteDiagnostics("ready", null);
-                        if (diagnosticsExitMs > 0 && diagnosticsExitTimer == null)
+                        BeginInvoke((Action)(async delegate
                         {
-                            diagnosticsExitTimer = new System.Windows.Forms.Timer { Interval = diagnosticsExitMs };
-                            diagnosticsExitTimer.Tick += delegate { diagnosticsExitTimer.Stop(); Close(); };
-                            diagnosticsExitTimer.Start();
-                        }
+                            if (!await CanResumeWorkspaceAsync() || webView == null || webView.IsDisposed || !ReferenceEquals(webView, navigatedView)) return;
+                            if (succeeded)
+                            {
+                                Uri current;
+                                if (!Uri.TryCreate(webView.CoreWebView2.Source, UriKind.Absolute, out current) || !SameOrigin(current, workspaceUrl)) return;
+                                workbenchReady = true;
+                                placeholder.Visible = false;
+                                webView.BringToFront();
+                                if (clientChromeReady) SetIntegratedFrame(true);
+                                WriteDiagnostics("ready", null);
+                                if (diagnosticsExitMs > 0 && diagnosticsExitTimer == null)
+                                {
+                                    diagnosticsExitTimer = new System.Windows.Forms.Timer { Interval = diagnosticsExitMs };
+                                    diagnosticsExitTimer.Tick += delegate { diagnosticsExitTimer.Stop(); Close(); };
+                                    diagnosticsExitTimer.Start();
+                                }
+                            }
+                            else ShowFailure("工作台加载失败：" + failure);
+                        }));
                     }
-                    else ShowFailure("工作台加载失败：" + args.WebErrorStatus);
+                    catch (InvalidOperationException) { }
                 };
                 await WaitForWorkspaceAsync();
-                if (!closing && !IsDisposed) webView.CoreWebView2.Navigate(workspaceUrl.AbsoluteUri);
+                if (await CanResumeWorkspaceAsync()) webView.CoreWebView2.Navigate(workspaceUrl.AbsoluteUri);
             }
-            catch (Exception error) { ShowFailure(error.Message); }
+            catch (Exception error) { failureMessage = error.Message; }
             finally { initializing = false; }
+            if (failureMessage != null && await CanResumeWorkspaceAsync()) ShowFailure(failureMessage);
+        }
+
+        private async Task CompleteHandshakeAsync(Process owned, string file)
+        {
+            Stage("controller-handshake");
+            Dictionary<string, object> handshake = await Task.Run(async delegate
+            {
+                Stopwatch elapsed = Stopwatch.StartNew();
+                while (elapsed.ElapsedMilliseconds < 30000)
+                {
+                    if (owned.HasExited) throw new InvalidOperationException("本地服务控制程序已退出，请查看日志后重试。");
+                    if (File.Exists(file))
+                    {
+                        string content = File.ReadAllText(file, Encoding.UTF8);
+                        if (content.Length > 65536) throw new InvalidOperationException("应用服务握手数据无效。");
+                        return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(content);
+                    }
+                    await Task.Delay(100);
+                }
+                throw new TimeoutException("应用服务准备超时，请查看日志后重试。");
+            });
+            if (permitClose || IsDisposed || Disposing) return;
+            ValidateHandshake(handshake);
+            Stage("controller-handshake-complete");
+            File.Delete(file);
+        }
+
+        private async Task InitializeBlankWebViewAsync()
+        {
+            CoreWebView2EnvironmentOptions options = new CoreWebView2EnvironmentOptions();
+            if (!String.IsNullOrEmpty(diagnosticsPort))
+            {
+                int port;
+                if (!Int32.TryParse(diagnosticsPort, out port) || port < 1024 || port > 65535) throw new ArgumentException("诊断端口无效。");
+                options.AdditionalBrowserArguments = "--remote-debugging-address=127.0.0.1 --remote-debugging-port=" + port;
+            }
+            Stage("webview-environment-start");
+            environment = await CoreWebView2Environment.CreateAsync(bundledWebView, Path.Combine(runtimeDirectory, "WebView2Profile"), options);
+            if (permitClose || IsDisposed || Disposing) return;
+            environment.BrowserProcessExited += delegate(object sender, CoreWebView2BrowserProcessExitedEventArgs args)
+            {
+                lifecycle.Record("browser-process-exited", "pid=" + args.BrowserProcessId + " kind=" + args.BrowserProcessExitKind);
+            };
+            Stage("webview-initialize");
+            webView = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = BackColor };
+            Controls.Add(webView);
+            placeholder.BringToFront();
+            await webView.EnsureCoreWebView2Async(environment);
+            if (!permitClose && !IsDisposed && !Disposing) Stage("webview-initialized");
         }
 
         private void ValidateHandshake(Dictionary<string, object> handshake)
@@ -629,65 +960,116 @@ namespace CodeAgent.DesktopLauncher
 
         private async Task<Dictionary<string, object>> DesktopRpcAsync(string method, object parameters, int timeoutMilliseconds = 185000, CancellationToken cancellation = default(CancellationToken))
         {
-            if (controllerUrl == null || controller == null || controller.HasExited) throw new InvalidOperationException("应用服务管理进程已退出，请重新打开 Code-agent。");
+            // Process.HasExited calls WaitHandle.WaitOne even for a zero-timeout
+            // poll. On this UI STA that can pump COM while Windows is in a menu
+            // loop. Only consume the event-backed lifetime state here.
+            if (controllerUrl == null || !ControllerIsRunning(controller)) throw new InvalidOperationException("应用服务管理进程已退出，请重新打开 " + ProductBrand.Name + "。");
             using (DesktopRpcClient client = new DesktopRpcClient())
             {
                 client.Encoding = Encoding.UTF8;
                 client.Headers[HttpRequestHeader.ContentType] = "application/json; charset=utf-8";
                 client.Headers["X-Desktop-Token"] = nonce;
                 string body = json.Serialize(new Dictionary<string, object> { { "method", method }, { "params", parameters ?? new Dictionary<string, object>() } });
+                WebException failure;
                 try
                 {
                     string response = await NativeAsyncDeadline.Run(client.UploadStringTaskAsync(new Uri(controllerUrl, "api/desktop/rpc"), "POST", body), timeoutMilliseconds,
                         "应用服务暂未响应，请检查运行状态后重试。", client.CancelAsync, cancellation);
                     return json.Deserialize<Dictionary<string, object>>(response);
                 }
-                catch (WebException error)
+                catch (WebException error) { failure = error; }
+                // C# 5 cannot await in a catch body. Process only the captured
+                // HTTP failure here; successful-response JSON errors still
+                // propagate normally instead of entering this recovery path.
                 {
-                    if (error.Response != null)
+                    if (failure.Response != null)
                     {
-                        using (WebResponse response = error.Response)
-                        using (StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                        WebResponse response = failure.Response;
+                        int responseClosed = 0;
+                        Action closeResponse = delegate
                         {
-                            string text = reader.ReadToEnd();
+                            if (Interlocked.Exchange(ref responseClosed, 1) != 0) return;
+                            try { response.Close(); } catch (Exception) { }
+                        };
+                        try
+                        {
+                            // Error headers can arrive before a slow or missing
+                            // body. Never synchronously read it on the UI thread
+                            // after the upload task's deadline has already ended.
+                            string text = await NativeResponseBody.ReadAsync(response.GetResponseStream(), 16 * 1024, 2000,
+                                cancellation, closeResponse);
                             try
                             {
                                 Dictionary<string, object> data = json.Deserialize<Dictionary<string, object>>(text);
                                 object message;
-                                if (data.TryGetValue("error", out message)) throw new InvalidOperationException(Convert.ToString(message));
+                                if (data != null && data.TryGetValue("error", out message)) throw new InvalidOperationException(Convert.ToString(message));
                             }
                             catch (ArgumentException) { }
                         }
+                        catch (OperationCanceledException) { throw; }
+                        catch (TimeoutException) { throw new InvalidOperationException("应用服务返回了错误，但错误详情读取超时。请检查运行状态和日志，避免重复提交。"); }
+                        catch (IOException) { }
+                        finally
+                        {
+                            // Also cover a failure obtaining the stream, or a
+                            // stream whose own Dispose is slow. Never close a
+                            // network response synchronously on the UI thread.
+                            Task.Run(closeResponse);
+                        }
                     }
-                    throw new InvalidOperationException("无法连接应用服务管理进程：" + error.Message);
+                    throw new InvalidOperationException("无法连接应用服务管理进程：" + failure.Message);
                 }
             }
         }
 
         private async Task WaitForWorkspaceAsync()
         {
-            DateTime deadline = DateTime.UtcNow.AddSeconds(120);
-            while (!closing && !IsDisposed && DateTime.UtcNow < deadline)
+            Stopwatch elapsed = Stopwatch.StartNew();
+            Stage("workspace-readiness");
+            while (elapsed.ElapsedMilliseconds < 120000)
             {
-                Dictionary<string, object> state = await DesktopRpcAsync("status", null);
+                elapsed.Stop();
+                if (!await CanResumeWorkspaceAsync()) return;
+                elapsed.Start();
+                int remaining = (int)Math.Max(1, 120000 - elapsed.ElapsedMilliseconds);
+                Dictionary<string, object> state = await DesktopRpcAsync("status", null, remaining);
+                if (permitClose || IsDisposed || Disposing) return;
+                if (closing) continue;
                 object value;
                 Dictionary<string, object> operation = state.TryGetValue("operation", out value) ? value as Dictionary<string, object> : null;
                 if (operation != null && operation.TryGetValue("state", out value) && Convert.ToString(value) == "failed")
                     throw new InvalidOperationException(Convert.ToString(operation["message"]));
                 int healthy = 0;
+                bool backendReady = false, frontendReady = false;
                 System.Collections.IEnumerable services = state.TryGetValue("services", out value) ? value as System.Collections.IEnumerable : null;
                 if (services != null) foreach (object item in services)
                 {
                     Dictionary<string, object> service = item as Dictionary<string, object>;
-                    if (service != null && service.TryGetValue("state", out value) && Convert.ToString(value) == "healthy") healthy++;
+                    if (service == null || !service.TryGetValue("state", out value) || Convert.ToString(value) != "healthy") continue;
+                    healthy++;
+                    if (!service.TryGetValue("id", out value)) continue;
+                    string id = Convert.ToString(value);
+                    if (id == "backend") backendReady = true;
+                    if (id == "frontend") frontendReady = true;
                 }
                 Dictionary<string, object> desktop = state.TryGetValue("desktop", out value) ? value as Dictionary<string, object> : null;
                 bool settled = desktop == null || !desktop.TryGetValue("ready", out value) || Convert.ToBoolean(value);
+                startup.ShowServices(backendReady, frontendReady);
                 if (healthy == 2 && settled) return;
-                loading.Text = "Code-agent\r\n\r\n正在准备工作台…\r\n应用服务 " + healthy + " / 2 已就绪";
-                await Task.Delay(500);
+                remaining = (int)Math.Max(0, 120000 - elapsed.ElapsedMilliseconds);
+                int interval = elapsed.ElapsedMilliseconds < 10000 ? 150 : 500;
+                if (remaining > 0) await Task.Delay(Math.Min(interval, remaining));
             }
-            if (!closing && !IsDisposed) throw new TimeoutException("工作台准备超时。可重试启动，或打开日志查看原因。");
+            throw new TimeoutException("工作台准备超时。可重试启动，或打开日志查看原因。");
+        }
+
+        private async Task<bool> CanResumeWorkspaceAsync()
+        {
+            // Closing can still be declined while the controller is starting.
+            // Let the original startup resume once that decision is known.
+            while (closeFinished != null)
+                if (!await closeFinished.Task) return false;
+            return !permitClose && !IsDisposed && !Disposing;
         }
 
         private static bool IsLocalService(Uri uri)
@@ -709,6 +1091,12 @@ namespace CodeAgent.DesktopLauncher
         private void ConfigureWebView(WebView2 view, bool primary)
         {
             CoreWebView2 core = view.CoreWebView2;
+            core.ProcessFailed += delegate(object sender, CoreWebView2ProcessFailedEventArgs args)
+            {
+                lifecycle.Record("webview-process-failed", "primary=" + primary + " kind=" + args.ProcessFailedKind);
+                // Do not reload here: an unresponsive renderer may hold
+                // unsaved editor content and may still recover on its own.
+            };
             core.Settings.AreDevToolsEnabled = !String.IsNullOrEmpty(diagnosticsPort);
             core.Settings.AreDefaultContextMenusEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
@@ -723,7 +1111,7 @@ namespace CodeAgent.DesktopLauncher
             core.NewWindowRequested += delegate(object sender, CoreWebView2NewWindowRequestedEventArgs args)
             {
                 args.Handled = true;
-                OpenWorkspace(args.Uri);
+                QueueOpenWorkspace(args.Uri);
             };
             core.NavigationStarting += delegate(object sender, CoreWebView2NavigationStartingEventArgs args)
             {
@@ -733,7 +1121,7 @@ namespace CodeAgent.DesktopLauncher
                 if (primary && SameOrigin(target, workspaceUrl)) return;
                 if (!primary && AllowedService(target)) return;
                 args.Cancel = true;
-                if (AllowedService(target)) OpenWorkspace(target.AbsoluteUri);
+                if (AllowedService(target)) QueueOpenWorkspace(target.AbsoluteUri);
             };
             core.WebMessageReceived += async delegate(object sender, CoreWebView2WebMessageReceivedEventArgs args)
             {
@@ -767,13 +1155,28 @@ namespace CodeAgent.DesktopLauncher
                     if (method == "window-state" || method == "window-minimize" || method == "window-toggle-maximize"
                         || method == "window-drag" || method == "window-close")
                     {
-                        ReplyDesktop(core, id, WindowChromeAction(method), null); return;
+                        ReplyDesktop(core, id, await QueueWindowChromeActionAsync(method), null); return;
+                    }
+                    if (method == "open-local-browser")
+                    {
+                        if (!String.Equals(source.AbsolutePath, workspaceUrl.AbsolutePath, StringComparison.Ordinal))
+                            throw new InvalidOperationException("请从工作台打开本机服务。");
+                        string address = parameters != null && parameters.TryGetValue("url", out value) ? value as string : null;
+                        Uri browserTarget;
+                        if (String.IsNullOrEmpty(address) || address.Length > 4096 || !Uri.TryCreate(address, UriKind.Absolute, out browserTarget)
+                            || (browserTarget.Scheme != Uri.UriSchemeHttp && browserTarget.Scheme != Uri.UriSchemeHttps)
+                            || !String.IsNullOrEmpty(browserTarget.UserInfo) || !IsLocalBrowserHost(browserTarget))
+                            throw new InvalidOperationException("请输入本机服务的 HTTP 或 HTTPS 地址。");
+                        Process.Start(new ProcessStartInfo { FileName = browserTarget.AbsoluteUri, UseShellExecute = true });
+                        ReplyDesktop(core, id, new Dictionary<string, object> { { "opened", true } }, null);
+                        return;
                     }
                     if (method != "status" && method != "action" && method != "logs" && method != "exit")
                         throw new InvalidOperationException("不支持的桌面操作。");
                     if (method == "exit")
                     {
-                        ReplyDesktop(core, id, new Dictionary<string, object> { { "closing", true } }, null); Close(); return;
+                        ReplyDesktop(core, id, new Dictionary<string, object> { { "closing", true } }, null);
+                        BeginInvoke((Action)delegate { if (!IsDisposed && !Disposing) Close(); }); return;
                     }
                     Dictionary<string, object> result = await DesktopRpcAsync(method, parameters);
                     ReplyDesktop(core, id, result, null);
@@ -782,7 +1185,7 @@ namespace CodeAgent.DesktopLauncher
                         && parameters.TryGetValue("target", out target) && (Convert.ToString(target) == "all" || Convert.ToString(target) == "frontend"))
                     {
                         await WaitForWorkspaceAsync();
-                        if (!closing && !IsDisposed) core.Reload();
+                        if (await CanResumeWorkspaceAsync()) core.Reload();
                     }
                 }
                 catch (ArgumentException) { }
@@ -790,15 +1193,57 @@ namespace CodeAgent.DesktopLauncher
             };
             core.DownloadStarting += delegate(object sender, CoreWebView2DownloadStartingEventArgs args)
             {
-                using (SaveFileDialog dialog = new SaveFileDialog())
+                // WebView2 callbacks must return before entering modal UI.
+                // Hold the download through a deferral while the queued dialog
+                // runs on the next WinForms message-pump turn.
+                CoreWebView2Deferral deferral;
+                try { deferral = args.GetDeferral(); }
+                catch (Exception) { try { args.Cancel = true; } catch (Exception) { } return; }
+                bool completed = false;
+                EventHandler cancelOnDisposal = null;
+                Action complete = delegate
                 {
-                    dialog.Title = "保存日志文件";
-                    dialog.FileName = Path.GetFileName(args.ResultFilePath);
-                    dialog.Filter = "日志和文本文件|*.log;*.txt|所有文件|*.*";
-                    if (dialog.ShowDialog(this) != DialogResult.OK) { args.Cancel = true; return; }
-                    args.ResultFilePath = dialog.FileName;
-                    args.Handled = true;
+                    if (completed) return;
+                    completed = true;
+                    view.Disposed -= cancelOnDisposal;
+                    Disposed -= cancelOnDisposal;
+                    HandleDestroyed -= cancelOnDisposal;
+                    try { deferral.Complete(); } catch (Exception) { }
+                };
+                Action cancelDownload = delegate
+                {
+                    try { args.Cancel = true; } catch (Exception) { }
+                    finally { complete(); }
+                };
+                // BeginInvoke work may be discarded if its handle is destroyed
+                // before it runs; those paths must release the deferral too.
+                cancelOnDisposal = delegate { cancelDownload(); };
+                view.Disposed += cancelOnDisposal;
+                Disposed += cancelOnDisposal;
+                HandleDestroyed += cancelOnDisposal;
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        if (completed) return;
+                        try
+                        {
+                            if (closing || IsDisposed || Disposing || view.IsDisposed) { args.Cancel = true; return; }
+                            using (SaveFileDialog dialog = new SaveFileDialog())
+                            {
+                                dialog.Title = "保存文件";
+                                dialog.FileName = Path.GetFileName(args.ResultFilePath);
+                                dialog.Filter = "所有文件|*.*";
+                                if (dialog.ShowDialog(this) != DialogResult.OK || completed || closing || IsDisposed || Disposing || view.IsDisposed) { args.Cancel = true; return; }
+                                args.ResultFilePath = dialog.FileName;
+                                args.Handled = true;
+                            }
+                        }
+                        catch (Exception) { cancelDownload(); }
+                        finally { complete(); }
+                    });
                 }
+                catch (Exception) { cancelDownload(); }
             };
         }
 
@@ -806,6 +1251,20 @@ namespace CodeAgent.DesktopLauncher
         {
             if (IsDisposed || closing) return;
             try { core.PostWebMessageAsJson(json.Serialize(new Dictionary<string, object> { { "channel", "code-agent-desktop" }, { "id", id }, { "ok", error == null }, { "result", result }, { "error", error } })); }
+            catch (InvalidOperationException) { }
+        }
+
+        private static bool IsLocalBrowserHost(Uri target)
+        {
+            return String.Equals(target.Host, "localhost", StringComparison.OrdinalIgnoreCase)
+                || target.Host == "127.0.0.1" || target.Host == "[::1]";
+        }
+
+        private void QueueOpenWorkspace(string value)
+        {
+            // Restoring/showing an existing window is synchronous too; defer
+            // both the existing-window and new-window paths out of WebView2.
+            try { BeginInvoke((Action)delegate { if (!closing && !IsDisposed && !Disposing) OpenWorkspace(value); }); }
             catch (InvalidOperationException) { }
         }
 
@@ -918,11 +1377,12 @@ namespace CodeAgent.DesktopLauncher
         {
             if (closing || IsDisposed) return;
             SetIntegratedFrame(false);
+            startup.Visible = false;
+            failureText.Text = "工作台暂时无法打开\r\n\r\n" + message;
+            failureText.Visible = true;
+            failureActions.Visible = true;
             placeholder.Visible = true;
             placeholder.BringToFront();
-            loading.Text = "工作台暂时无法打开\r\n\r\n" + message;
-            retry.Visible = true;
-            logs.Visible = true;
             AppendHostLog(message);
             WriteDiagnostics("failed", message);
         }
@@ -950,6 +1410,7 @@ namespace CodeAgent.DesktopLauncher
 
         private void WriteDiagnostics(string state, string error)
         {
+            Stage(state);
             if (String.IsNullOrEmpty(diagnosticsFile)) return;
             try
             {
@@ -960,6 +1421,9 @@ namespace CodeAgent.DesktopLauncher
                 File.WriteAllText(output, json.Serialize(new Dictionary<string, object>
                 {
                     { "state", state }, { "pid", Process.GetCurrentProcess().Id }, { "root", root },
+#if PLOTLINE_RUST
+                    { "edition", ProductBrand.Name }, { "home", ProductBrand.RustHome }, { "engine", Environment.GetEnvironmentVariable("CODE_AGENT_RUST_HARNESS") },
+#endif
                     { "url", controllerUrl == null ? null : controllerUrl.AbsoluteUri }, { "controllerPid", controller == null ? 0 : controller.Id },
                     { "workspaceUrl", workspaceUrl == null ? null : workspaceUrl.AbsoluteUri }, { "mainViewUrl", webView == null || webView.CoreWebView2 == null ? null : webView.CoreWebView2.Source }, { "integratedWorkbench", true },
                     { "bundledRuntime", bundledNode != null }, { "nodeExecutable", controller == null ? bundledNode : controller.StartInfo.FileName },
@@ -974,19 +1438,57 @@ namespace CodeAgent.DesktopLauncher
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+            catch (InvalidOperationException) { }
         }
 
-        private void StopFailedController()
+        private void Stage(string phase)
         {
-            if (controller == null) return;
+            if (lifecyclePhase == phase) return;
+            lifecyclePhase = phase;
+            lifecycle.Record(phase, null);
+        }
+
+        internal void FlushLifecycleLog() { lifecycle.WaitForIdle(250); }
+
+        internal bool ControllerIsRunning(Process owned)
+        {
+            NativeProcessLifetime lifetime = controllerLifetime;
+            return owned != null && lifetime != null && ReferenceEquals(owned, lifetime.Owner) && lifetime.IsRunning;
+        }
+
+        private async Task ReleaseControllerAsync(Process owned, bool waitForExit)
+        {
+            if (owned == null) return;
+            Stage("controller-shutdown-start");
             try
             {
-                if (!controller.HasExited) { controller.StandardInput.WriteLine("shutdown"); controller.StandardInput.Flush(); }
+                // Even a small redirected stdin write can block if a hung
+                // controller stops draining its pipe. Keep both the write
+                // and process-handle cleanup away from the UI message pump.
+                await NativeAsyncDeadline.RunBackground(delegate
+                {
+                    if (!owned.HasExited)
+                    {
+                        owned.StandardInput.WriteLine("shutdown"); owned.StandardInput.Flush();
+                        if (waitForExit) owned.WaitForExit(5000);
+                    }
+                }, 6000, "应用控制器暂未结束，后台将继续收尾。");
             }
             catch (IOException) { }
             catch (InvalidOperationException) { }
+            catch (TimeoutException) { lifecycle.Record("controller-shutdown-timeout", null); }
+            Stage("controller-shutdown-returned");
+        }
+
+        private async Task StopFailedControllerAsync()
+        {
+            Process owned = controller;
+            if (owned == null) return;
+            await ReleaseControllerAsync(owned, false);
             // Parent monitoring is the final cleanup path; no process-tree kill.
-            controller.Dispose(); controller = null;
+            controller = null;
+            controllerLifetime = null;
+            Task.Run(delegate { try { owned.Dispose(); } catch (InvalidOperationException) { } });
             if (!String.IsNullOrEmpty(handshakePath) && File.Exists(handshakePath)) File.Delete(handshakePath);
         }
 
@@ -1029,7 +1531,9 @@ namespace CodeAgent.DesktopLauncher
                 if (ready == "true")
                 {
                     closeRequestId = Guid.NewGuid().ToString("N");
-                    closeReply = new TaskCompletionSource<bool>();
+                    // The reply arrives in WebMessageReceived. Never inline
+                    // the continuation that can close/dispose the WebView there.
+                    closeReply = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     closePending = false;
                     if (CloseRequestOverride != null) CloseRequestOverride(closeRequestId);
                     else webView.CoreWebView2.PostWebMessageAsJson(json.Serialize(new Dictionary<string, object> { { "channel", "code-agent-desktop" }, { "event", "before-close" }, { "id", closeRequestId } }));
@@ -1042,17 +1546,17 @@ namespace CodeAgent.DesktopLauncher
                         try { return await NativeAsyncDeadline.Run(closeReply.Task, 120000, "工作区尚未确认退出。", null, cancellation); }
                         catch (TimeoutException) { return false; }
                     }
-                    return ConfirmCloseDecision("工作台暂未响应，无法确认是否有未保存的内容。仍要退出吗？", "退出 Code-agent");
+                    return ConfirmCloseDecision("工作台暂未响应，无法确认是否有未保存的内容。仍要退出吗？", "退出 " + ProductBrand.Name);
                 }
                 // Preserve the editor's existing beforeunload protection when
                 // older frontend assets are restored from a previous install.
                 string dirty = await ExecuteCloseScriptAsync("(function(){var e=new Event('beforeunload',{cancelable:true});window.dispatchEvent(e);return e.defaultPrevented;})()", cancellation);
-                return dirty != "true" || ConfirmCloseDecision("存在尚未保存的修改。仍要退出 Code-agent 吗？", "退出 Code-agent");
+                return dirty != "true" || ConfirmCloseDecision("存在尚未保存的修改。仍要退出 " + ProductBrand.Name + " 吗？", "退出 " + ProductBrand.Name);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception)
             {
-                return ConfirmCloseDecision("工作台暂时无响应，可能存在未保存的内容。仍要退出吗？", "退出 Code-agent");
+                return ConfirmCloseDecision("工作台暂时无响应，可能存在未保存的内容。仍要退出吗？", "退出 " + ProductBrand.Name);
             }
             finally { closeReply = null; closeRequestId = null; closePending = false; }
         }
@@ -1063,6 +1567,7 @@ namespace CodeAgent.DesktopLauncher
             args.Cancel = true;
             if (closing) { closeStatus.BringToFront(); return; }
             closing = true;
+            closeFinished = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             if (!String.IsNullOrEmpty(diagnosticsFile)) closeStartedEnabled = IsHandleCreated && IsWindowEnabled(Handle);
             exitStarted = false;
             closeCancellation = new CancellationTokenSource();
@@ -1081,7 +1586,7 @@ namespace CodeAgent.DesktopLauncher
                 ShowCloseProgress("正在安全退出应用服务，请稍候…", false);
                 WriteDiagnostics("closing-services", null);
                 Process owned = controller;
-                if (CloseExitOverride != null || (owned != null && !owned.HasExited))
+                if (CloseExitOverride != null || ControllerIsRunning(owned))
                 {
                     try
                     {
@@ -1090,22 +1595,21 @@ namespace CodeAgent.DesktopLauncher
                     }
                     catch (Exception error)
                     {
-                        if (!ConfirmCloseDecision(error.Message + "\r\n\r\n仍关闭窗口吗？尚未结束的服务可能继续收尾。\r\n选择“否”返回工作台，服务状态可能已经变化。", "退出 Code-agent")) return;
+                        if (!ConfirmCloseDecision(error.Message + "\r\n\r\n仍关闭窗口吗？尚未结束的服务可能继续收尾。\r\n选择“否”返回工作台，服务状态可能已经变化。", "退出 " + ProductBrand.Name)) return;
                     }
                     // Exit stops only this desktop's verified services. The
                     // legacy shutdown then releases its controller connection.
-                    if (owned != null && !owned.HasExited)
+                    if (ControllerIsRunning(owned))
                     {
-                        owned.StandardInput.WriteLine("shutdown"); owned.StandardInput.Flush();
-                        await Task.Run(delegate { owned.WaitForExit(5000); });
+                        await ReleaseControllerAsync(owned, true);
                     }
                 }
                 activationTimer.Stop();
                 if (diagnosticsExitTimer != null) { diagnosticsExitTimer.Stop(); diagnosticsExitTimer.Dispose(); }
-                WriteDiagnostics("closed", null);
+                Stage("workspace-windows-close");
                 foreach (WorkspaceWindow workspace in workspaces.ToArray()) if (!workspace.IsDisposed) workspace.Close();
                 if (!String.IsNullOrEmpty(handshakePath) && File.Exists(handshakePath)) try { File.Delete(handshakePath); } catch (IOException) { }
-                if (webView != null) webView.Dispose();
+                if (webView != null) { Stage("webview-dispose-start"); webView.Dispose(); webView = null; Stage("webview-dispose-complete"); }
                 permitClose = true; Close();
             }
             catch (OperationCanceledException) { }
@@ -1113,14 +1617,51 @@ namespace CodeAgent.DesktopLauncher
             finally
             {
                 closing = false; exitStarted = false;
+                TaskCompletionSource<bool> decision = closeFinished;
+                closeFinished = null;
+                decision.TrySetResult(!permitClose && !IsDisposed && !Disposing);
                 if (closeCancellation != null) { closeCancellation.Dispose(); closeCancellation = null; }
                 if (!permitClose && !IsDisposed) { if (failed) ShowCloseProgress("退出未完成，可再次点击关闭重试。", true); else closeStatus.Visible = false; PublishWindowState(); }
             }
         }
     }
 
+    internal sealed class NativeProcessLifetime
+    {
+        internal readonly Process Owner;
+        private int state; // pending, running, exited; exited is terminal.
+
+        internal NativeProcessLifetime(Process owner) { Owner = owner; }
+        internal bool IsRunning { get { return Volatile.Read(ref state) == 1; } }
+        internal void MarkStarted() { Interlocked.CompareExchange(ref state, 1, 0); }
+        internal void MarkExited() { Interlocked.Exchange(ref state, 2); }
+    }
+
+    internal static class NativeActivationSignal
+    {
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(Microsoft.Win32.SafeHandles.SafeWaitHandle handle, uint milliseconds);
+
+        internal static bool TryConsume(EventWaitHandle signal)
+        {
+            // WaitHandle.WaitOne(0) can pump COM on the UI STA. A zero-timeout
+            // kernel wait consumes the auto-reset signal without dispatching
+            // callbacks. SafeHandle marshalling keeps the handle alive for it.
+            uint result = WaitForSingleObject(signal.SafeWaitHandle, 0);
+            if (result == 0) return true;
+            if (result == 258) return false; // WAIT_TIMEOUT
+            if (result == 0xffffffff) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            throw new InvalidOperationException("应用激活信号状态无效。");
+        }
+    }
+
     internal static class NativeAsyncDeadline
     {
+        internal static async Task RunBackground(Action action, int milliseconds, string message)
+        {
+            await Run(Task.Run(delegate { action(); return true; }), milliseconds, message, null, CancellationToken.None);
+        }
+
         internal static async Task<T> Run<T>(Task<T> operation, int milliseconds, string message, Action cancel, CancellationToken cancellation)
         {
             using (CancellationTokenSource delayCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
@@ -1138,6 +1679,64 @@ namespace CodeAgent.DesktopLauncher
         {
             operation.ContinueWith(delegate(Task<T> failed) { var observed = failed.Exception; }, CancellationToken.None,
                 TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+    }
+
+    // Diagnostics must never add synchronous disk I/O to native window events.
+    // The queue is bounded even if the filesystem stops responding; one writer
+    // serializes a small rotating log containing only lifecycle metadata.
+    internal sealed class NativeLifecycleLog
+    {
+        private readonly string path;
+        private readonly int pid = Process.GetCurrentProcess().Id;
+        private readonly Stopwatch elapsed = Stopwatch.StartNew();
+        private readonly Queue<string> pending = new Queue<string>();
+        private readonly ManualResetEventSlim idle = new ManualResetEventSlim(true);
+        private bool writing;
+
+        internal NativeLifecycleLog(string path) { this.path = path; Record("opening", null); }
+
+        internal void Record(string phase, string detail)
+        {
+            string line = DateTimeOffset.Now.ToString("o") + " pid=" + pid + " elapsedMs=" + elapsed.ElapsedMilliseconds
+                + " " + phase + (String.IsNullOrEmpty(detail) ? "" : " " + detail) + Environment.NewLine;
+            lock (pending)
+            {
+                if (pending.Count >= 256) pending.Dequeue();
+                pending.Enqueue(line);
+                idle.Reset();
+                if (writing) return;
+                writing = true;
+            }
+            Task.Run((Action)Drain);
+        }
+
+        internal void WaitForIdle(int milliseconds) { idle.Wait(milliseconds); }
+
+        private void Drain()
+        {
+            while (true)
+            {
+                string line;
+                lock (pending)
+                {
+                    if (pending.Count == 0) { writing = false; idle.Set(); return; }
+                    line = pending.Dequeue();
+                }
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    if (File.Exists(path) && new FileInfo(path).Length >= 1024 * 1024)
+                    {
+                        string previous = path + ".1";
+                        if (File.Exists(previous)) File.Delete(previous);
+                        File.Move(path, previous);
+                    }
+                    File.AppendAllText(path, line, Encoding.UTF8);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
     }
 
@@ -1162,7 +1761,7 @@ namespace CodeAgent.DesktopLauncher
         internal WorkspaceWindow(Uri address, Icon icon, bool backend)
         {
             Address = address;
-            Text = backend ? "Code-agent · 后端接口" : "Code-agent · 工作台";
+            Text = ProductBrand.Name;
             StartPosition = FormStartPosition.CenterParent;
             ClientSize = new Size(1440, 960);
             MinimumSize = new Size(900, 640);

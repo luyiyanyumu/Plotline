@@ -3,6 +3,7 @@
 
 const TOKEN_KEY = 'code-agent-token'
 import { notifyBusinessMeaningChanged } from './lib/businessMeaning.js'
+import { notifyModelMutation } from './lib/modelChangeEvents.js'
 //: 改名（CH-agent → Code-agent）之前的键：浏览器里还留着旧 token 的用户不该被登出，
 //: 读到旧值就顺手迁到新键（只做一次）。写成常量拼接是为了让"新名字"这件事只有一处真源。
 const LEGACY_TOKEN_KEY = ['ch', 'agent'].join('-') + '-token'
@@ -71,6 +72,7 @@ export async function request(method, path, body, options = {}) {
     throw Object.assign(new Error(typeof msg === 'string' ? msg : JSON.stringify(msg)), { status: resp.status,
       ...(resp.headers?.get?.('X-Code-Agent-Error-Code') ? { code: resp.headers.get('X-Code-Agent-Error-Code') } : {}) })
   }
+  notifyModelMutation(method, path)
   return data
 }
 
@@ -80,6 +82,8 @@ export const api = {
 
   listSessions: () => request('GET', '/api/v1/sessions'),
   sessionModels: sid => request('GET', `/api/v1/sessions/${encodeURIComponent(sid)}/models`),
+  sessionContext: (sid, options) => request('GET', `/api/v1/sessions/${encodeURIComponent(sid)}/context`, undefined, options),
+  sessionModelBalance: (sid, { signal, refresh = false } = {}) => request('GET', `/api/v1/sessions/${encodeURIComponent(sid)}/model-balance${refresh ? '?refresh=true' : ''}`, undefined, { signal }),
   selectSessionModel: (sid, selection) => request('PUT', `/api/v1/sessions/${encodeURIComponent(sid)}/model`, selection),
   // opts.folder：把新会话直接建在某个工作区分组下；opts.permissionMode：三档权限
   // 模型不用传：用什么模型由"当前生效的配置档案"决定
@@ -244,6 +248,7 @@ export const api = {
   // 代码模式（M18）：项目登记 / 目录树 / 文件文本 / 项目会话
   // 项目 = 用户自己的一个真实目录；会话工作区跟着项目根走（见后端 manager.workspace_for）
   code: {
+    inlineCompletion: (pid, payload, options = {}) => request('POST', `/api/v1/code/projects/${encodeURIComponent(pid)}/inline-completion`, payload, options),
     agentTeam: (pid, tree = 'main', conversationId = '') =>
       request('GET', `/api/v1/code/projects/${encodeURIComponent(pid)}/agents?tree=${encodeURIComponent(tree)}${conversationId ? `&conversation_id=${encodeURIComponent(conversationId)}` : ''}`),
     stopAgent: (pid, sessionId, conversationId = '') =>
@@ -292,6 +297,11 @@ export const api = {
     integrationRequests: (pid, options) => request('GET', `/api/v1/code/projects/${encodeURIComponent(pid)}/integration/requests`, undefined, options),
     integrationRequestDetail: (pid, id, options) => request('GET', `/api/v1/code/projects/${encodeURIComponent(pid)}/integration/requests/${encodeURIComponent(id)}`, undefined, options),
     designInfo: (pid, options) => request('GET', `/api/v1/code/projects/${encodeURIComponent(pid)}/frontend-design`, undefined, options),
+    designServiceStatus: (pid, url, options) => request('POST', `/api/v1/code/projects/${encodeURIComponent(pid)}/frontend-design/service-status`, { url }, options),
+    designSourceLayouts: (pid, activePath, options) => request('GET', `/api/v1/code/projects/${encodeURIComponent(pid)}/frontend-design/source-layouts?${new URLSearchParams({ active_path: activePath || '' })}`, undefined, options),
+    designSourceLayout: (pid, path, viewId, options) => request('GET', `/api/v1/code/projects/${encodeURIComponent(pid)}/frontend-design/source-layout?${new URLSearchParams({ path, view_id: viewId })}`, undefined, options),
+    saveDesignSourceLayout: (pid, payload) => request('PUT', `/api/v1/code/projects/${encodeURIComponent(pid)}/frontend-design/source-layout`, payload),
+    saveDesignSourceStyles: (pid, payload) => request('PUT', `/api/v1/code/projects/${encodeURIComponent(pid)}/frontend-design/source-styles`, payload),
     designPreview: (pid, payload, options) => request('POST', `/api/v1/code/projects/${encodeURIComponent(pid)}/frontend-design/preview`, payload, options),
     saveDesignStyles: (pid, payload, options) => request('PUT', `/api/v1/code/projects/${encodeURIComponent(pid)}/frontend-design/styles`, payload, options),
     runs: (pid, options) => request('GET', `/api/v1/code/projects/${encodeURIComponent(pid)}/runs`, undefined, options),
@@ -305,12 +315,17 @@ export const api = {
         'GET',
         `/api/v1/code/projects/${encodeURIComponent(pid)}/tree?path=${encodeURIComponent(path)}`
       ),
-    file: (pid, path, start, end) =>
+    createStructureEntry: (pid, entry) =>
+      request('POST', `/api/v1/code/projects/${encodeURIComponent(pid)}/entries`, entry),
+    draftStructureFile: (pid, entry, options) =>
+      request('POST', `/api/v1/code/projects/${encodeURIComponent(pid)}/entries/draft`, entry, options),
+    file: (pid, path, start, end, { tree = 'main' } = {}) =>
       request(
         'GET',
         `/api/v1/code/projects/${encodeURIComponent(pid)}/file?path=${encodeURIComponent(path)}` +
           (start ? `&start=${start}` : '') +
-          (end ? `&end=${end}` : '')
+          (end ? `&end=${end}` : '') +
+          (tree !== 'main' ? `&tree=${encodeURIComponent(tree)}` : '')
       ),
     files: (pid, { query = '', limit = 500 } = {}) =>
       request('GET', `/api/v1/code/projects/${encodeURIComponent(pid)}/files?` +
@@ -396,6 +411,11 @@ export const api = {
         'GET',
         `/api/v1/code/projects/${encodeURIComponent(pid)}/lsp?tree=${tree}${refresh ? '&refresh=1' : ''}`
       ),
+    documentationPrewarm: (pid, tree = 'main') =>
+      request(
+        'POST',
+        `/api/v1/code/projects/${encodeURIComponent(pid)}/lsp/documentation-prewarm?tree=${encodeURIComponent(tree)}`
+      ),
     diagnostics: (pid, { tree = 'main', path = '', severity = '', limit = 200, details = false } = {}) =>
       request(
         'GET',
@@ -466,8 +486,11 @@ export const api = {
     git: (pid) => request('GET', `/api/v1/code/projects/${encodeURIComponent(pid)}/git`),
     gitBranches: (pid) =>
       request('GET', `/api/v1/code/projects/${encodeURIComponent(pid)}/git/branches`),
-    gitCommit: (pid, message, files = null) =>
+    gitConnection: (pid, { interactive = false } = {}, options) =>
+      request('POST', `/api/v1/code/projects/${encodeURIComponent(pid)}/git/connection`, { interactive }, options),
+    gitCommit: (pid, message, files = null, options = {}) =>
       request('POST', `/api/v1/code/projects/${encodeURIComponent(pid)}/git/commit`, {
+        ...options,
         message,
         ...(files && files.length ? { files } : {}),
       }),
@@ -476,8 +499,10 @@ export const api = {
         action,
         ...extra,
       }),
-    gitCheckout: (pid, branch) =>
-      request('POST', `/api/v1/code/projects/${encodeURIComponent(pid)}/git/checkout`, { branch }),
+    gitCheckout: (pid, branch, options = {}) =>
+      request('POST', `/api/v1/code/projects/${encodeURIComponent(pid)}/git/checkout`, { branch, ...options }),
+    gitBranch: (pid, action, options = {}) =>
+      request('POST', `/api/v1/code/projects/${encodeURIComponent(pid)}/git/branch`, { ...options, action }),
 
     // 并行批次（P5）：一个需求 → N 条互不重叠的车道 → 串行合并队列
     batches: (pid, limit = 30) =>

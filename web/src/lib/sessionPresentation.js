@@ -105,7 +105,13 @@ export function sessionPresentation(events, { busy = false, phase = '', banner =
     && historicalErrors.has(event.seq) && event.payload?.message === banner)
   const currentBannerEvent = history.some(event => event.type === 'error'
     && !historicalErrors.has(event.seq) && event.payload?.message === banner)
-  const visibleBanner = bannerDismissed ? '' : submissionError || (!duplicateHistoryBanner || currentBannerEvent ? banner : '')
+  // The timeline already owns persisted current errors. Keep their full record
+  // there. submissionError belongs to a separate, unrecorded HTTP rejection;
+  // matching old card text cannot prove that this new submission was recorded.
+  const currentErrorCard = history.some(event => event.type === 'error'
+    && !event.payload?.quiet && event.payload?.code !== 'busy'
+    && !historicalErrors.has(event.seq) && (event.payload?.message || '发生错误') === banner)
+  const visibleBanner = bannerDismissed ? '' : submissionError || (!currentErrorCard && (!duplicateHistoryBanner || currentBannerEvent) ? banner : '')
 
   return {
     label: busy ? sessionPhaseLabel(phase) : currentFailure ? '模型请求失败' : submissionError ? '消息发送失败' : incomplete?.label || '模型待命',

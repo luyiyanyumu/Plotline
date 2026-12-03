@@ -25,8 +25,8 @@ const compiled = await build({ write: false, bundle: true, format: 'iife', platf
     })
   } }],
 })
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
-const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
+const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } }), errors = [], checks = []
 page.on('pageerror', error => errors.push(error.message))
 try {

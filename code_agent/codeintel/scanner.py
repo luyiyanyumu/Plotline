@@ -84,7 +84,7 @@ class ScanResult:
 def _sniff_binary(path: Path) -> bool:
     try:
         with path.open("rb") as fh:
-            return P.is_probably_binary(fh.read(SNIFF_BYTES))
+            return P.is_probably_binary(fh.read(SNIFF_BYTES), name=path.name)
     except OSError:
         return True  # 读不了就当作不可解析，别让扫描崩在单个文件上
 
@@ -183,7 +183,8 @@ def walk_project(root: Path, *, max_files: int = MAX_FILES, max_bytes: int = MAX
     started = time.monotonic()
     result = ScanResult()
     root = Path(root)
-    ignored_files, ignored_dirs = _git_ignored_paths(root)
+    root_files, root_dirs = _git_ignored_paths(root)
+    ignored_files, ignored_dirs = set(root_files), set(root_dirs)
 
     def _walk(directory: Path, rel_dir: str) -> None:
         if result.truncated:
@@ -192,11 +193,20 @@ def walk_project(root: Path, *, max_files: int = MAX_FILES, max_bytes: int = MAX
             entries = list(os.scandir(directory))
         except OSError:
             return
+        # A workspace may contain independent repositories, submodules or linked
+        # worktrees. Git's inventory stops at each of these boundaries. Discover
+        # the next repository during the existing walk, before visiting children.
+        if rel_dir and any(entry.name == ".git" for entry in entries):
+            repo_files, repo_dirs = _git_ignored_paths(directory)
+            ignored_files.update(f"{rel_dir}/{path}" for path in repo_files)
+            ignored_dirs.update(f"{rel_dir}/{path}" for path in repo_dirs)
         result.dirs += 1
         for entry in entries:
             if result.truncated:
                 return
             name = entry.name
+            if name == ".git":  # Worktrees and submodules may use a gitfile.
+                continue
             child_rel = f"{rel_dir}/{name}" if rel_dir else name
             try:
                 is_dir = entry.is_dir(follow_symlinks=False)

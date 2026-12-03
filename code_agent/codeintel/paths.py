@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
+import codecs
 import os
+import re
 from pathlib import Path
 
 from code_agent.config import agent_home
@@ -165,9 +167,36 @@ def is_ignored_dir(name: str) -> bool:
     return name.strip().lower() in IGNORE_DIRS
 
 
-def is_probably_binary(blob: bytes) -> bool:
-    """二进制探测：NUL 字节是文本文件里几乎不会出现的信号。"""
-    return b"\x00" in blob
+_BINARY_HEADERS = (b"%PDF-", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a",
+                   b"\xff\xd8\xff", b"PK\x03\x04", b"\x1f\x8b\x08")
+_BINARY_CONTROLS = bytes(range(1, 8)) + bytes(range(14, 27)) + bytes(range(28, 32)) + b"\x7f"
+
+
+def is_probably_binary(blob: bytes, *, name: str = "") -> bool:
+    """Recognize binary data without requiring source text to use UTF-8."""
+    if b"\x00" in blob or blob.startswith(_BINARY_HEADERS):
+        return True
+    controls = len(blob) - len(blob.translate(None, _BINARY_CONTROLS))
+    if controls >= 4 and controls * 20 > len(blob):
+        return True
+    # A content-addressed storage chunk may consist almost entirely of prose
+    # but begin halfway through a character. Ordinary extensionless documents,
+    # legacy Chinese, and complete text with a hash as its name remain readable.
+    if not blob or not 0x80 <= blob[0] <= 0xBF or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", name):
+        return False
+    try:
+        codecs.getincrementaldecoder("gb18030")().decode(blob, final=False)
+        return False
+    except UnicodeDecodeError:
+        pass
+    start = 1
+    while start < len(blob) and start < 3 and 0x80 <= blob[start] <= 0xBF:
+        start += 1
+    try:
+        body = codecs.getincrementaldecoder("utf-8")().decode(blob[start:], final=False)
+    except UnicodeDecodeError:
+        return False
+    return bool(body) and not body.isascii()
 
 
 def path_is_within(candidate: str | Path, base: str | Path) -> bool:

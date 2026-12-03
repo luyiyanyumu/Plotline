@@ -13,6 +13,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../../api.js'
 import { applyDelta, evidenceTokens, kindMeta, layoutFeatureTree, layoutStructure, SOURCE_LABEL } from '../../lib/mapLayout.js'
 import NodeDetail from './NodeDetail.vue'
+import StructureEntryTools from './StructureEntryTools.vue'
+import { entryParent, expandToEntry, mergeDirectoryListings, structureEntryId } from '../../lib/structureWorkbench.js'
 import { businessEntityId, displayBusiness, BUSINESS_SOURCE_LABEL, BUSINESS_STATUS_LABEL } from '../../lib/businessMeaningDisplay.js'
 import { functionDescriptionPresentation, publishFunctionDescriptions } from '../../lib/functionDescriptions.js'
 
@@ -25,8 +27,16 @@ const props = defineProps({
   // 任务符号级差异（P4）：{ added:[symbol], modified:[...], removed:[...] }
   // 地图叠加层：一眼看清"这次任务动了哪些类/函数"。
   overlay: { type: Object, default: null },
+  manualWritable: { type: Boolean, default: false },
+  sessionId: { type: String, default: '' },
+  visible: { type: Boolean, default: true },
 })
-const emit = defineEmits(['open-file', 'select', 'ask', 'error', 'open-settings'])
+const emit = defineEmits(['open-file', 'select', 'ask', 'error', 'open-settings', 'structure-created'])
+function notifyPathsChanged(paths = []) {
+  for (const parent of new Set(paths.map(entryParent))) {
+    if (directoryListings.value.has(parent)) void readDirectory(parent, true)
+  }
+}
 
 // ---- P7：覆盖率上地图（三态：直接 / 文件级 / 无）----
 const showCoverage = ref(false)
@@ -379,9 +389,20 @@ const showHeuristic = ref(true)
 //: 全画出来等于用一堆"未索引"角标淹掉真正的代码结构。数量会在目录行上如实标注。
 const showSkipped = ref(false)
 const onlyChanged = ref(false)
-const expanded = ref({})
+const expanded = ref({ 'mod:': true })
 const selected = ref(null)             // 选中节点（符号时右侧显示详情）
 const detail = ref(null)
+const directoryListings = ref(new Map())
+const directoryRequests = new Map()
+const recentEntries = new Map()
+const effectiveStructure = computed(() => {
+  const indexed = map.value?.structure
+  if (props.tree !== 'main' || kindFilter.value.length) return indexed
+  const root = indexed || (directoryListings.value.has('') && {
+    id: 'mod:', name: '项目根目录', path: '', kind: 'dir', children: [],
+  })
+  return mergeDirectoryListings(root, directoryListings.value)
+})
 
 // ---- 功能导航（M33）----
 // 数据来自 /features（能力域 → 功能）与 /features/children（点开才取的下一层）。
@@ -469,6 +490,78 @@ function contextCurrent(context) {
     context.projectId === props.projectId && context.tree === props.tree
 }
 
+async function readDirectory(path, force = false) {
+  const context = captureContext()
+  if (context.tree !== 'main' || !context.projectId || disposed) return
+  if (!force && (directoryRequests.has(path) || directoryListings.value.has(path))) return
+  // The most recent listing wins, including a create that completes during a read.
+  const request = Symbol()
+  directoryRequests.set(path, request)
+  const current = () => contextCurrent(context) && directoryRequests.get(path) === request
+  try {
+    const body = await api.code.tree(context.projectId, path)
+    if (!current()) return
+    const entries = [...(body.dirs || []), ...(body.files || [])]
+    if (body.truncated && recentEntries.has(path)) {
+      const paths = new Set(entries.map(entry => entry.path))
+      entries.push(...recentEntries.get(path).filter(entry => !paths.has(entry.path)))
+    } else {
+      recentEntries.delete(path)
+    }
+    directoryListings.value = new Map(directoryListings.value).set(path, entries)
+    if (body.truncated) notice.value = '当前目录条目较多，仅显示磁盘列表返回的部分和已索引的节点。'
+  } catch (cause) {
+    if (current()) notice.value = cause.message || '读取目录失败，请重试。'
+  } finally {
+    if (current()) directoryRequests.delete(path)
+  }
+}
+
+async function onStructureCreated(entry) {
+  if (entry.projectId !== props.projectId || entry.tree !== props.tree) return
+  const context = captureContext()
+  const parent = entryParent(entry.path)
+  // A just-created child can appear before the indexer sees it. The disk listing
+  // then fills in siblings; a late listing started before creation may be stale.
+  directoryRequests.delete(parent)
+  recentEntries.set(parent, [...(recentEntries.get(parent) || []).filter(child => child.path !== entry.path), entry])
+  const entries = (directoryListings.value.get(parent) || []).filter(child => child.path !== entry.path)
+  const listings = new Map(directoryListings.value).set(parent, [...entries, entry])
+  if (entry.kind === 'dir') listings.set(entry.path, [])
+  directoryListings.value = listings
+  emit('structure-created', entry)
+  void readDirectory(parent, true)
+  if (view.value !== 'structure') return
+  query.value = ''
+  onlyChanged.value = false
+  if (kindFilter.value.length) kindFilter.value = []
+  expanded.value = expandToEntry(expanded.value, entry.path)
+  closeDetail()
+  await nextTick()
+  if (!contextCurrent(context) || view.value !== 'structure') return
+  const node = nodeById.value.get(structureEntryId(entry))
+  if (node) {
+    selected.value = node
+    emit('select', node)
+    userZoomed.value = true
+    centerOn(node)
+    const element = [...(svgEl.value?.querySelectorAll('.node') || [])].find(el => el.dataset.id === node.id)
+    element?.focus({ preventScroll: true })
+  }
+  notice.value = '已创建 ' + entry.path
+}
+
+function selectStructureRoot() {
+  closeDetail()
+  void readDirectory('', true)
+  const root = nodeById.value.get('mod:')
+  if (root) {
+    selected.value = root
+    emit('select', root)
+    centerOn(root)
+  }
+}
+
 // 关闭详情/取消选择的入口调用此函数，保证旧请求不能重新打开抽屉。
 function invalidateDetail() {
   detailSeq += 1
@@ -539,7 +632,7 @@ function expandDirs() {
     if (node.kind === 'dir') out[node.id] = true
     for (const child of node.children || []) walk(child)
   }
-  if (map.value?.structure) walk(map.value.structure)
+  if (effectiveStructure.value) walk(effectiveStructure.value)
   expanded.value = out
 }
 
@@ -548,7 +641,7 @@ function collapseAll() {
     featureOpen.value = { 'feature-root': true }
     return
   }
-  expanded.value = map.value?.structure ? { [map.value.structure.id]: true } : {}
+  expanded.value = effectiveStructure.value ? { [effectiveStructure.value.id]: true } : {}
 }
 
 /**
@@ -1015,6 +1108,7 @@ async function refresh(full = true) {
   try {
     await api.code.scan(context.projectId, { full, tree: context.tree })
     if (!contextCurrent(context)) return
+    for (const path of directoryListings.value.keys()) void readDirectory(path, true)
     await loadMap({ syncFeatures: false })
     if (!contextCurrent(context)) return
     await invalidateFeatureData()
@@ -1029,7 +1123,7 @@ async function refresh(full = true) {
 
 /** 轮询变更信号：change_seq 变了才做事（比定时整取地图便宜得多）。 */
 async function poll() {
-  if (!props.projectId || disposed || loading.value || polling) return
+  if (!props.projectId || disposed || loading.value || polling || props.visible === false) return
   const context = captureContext()
   const mine = mapSeq
   const briefRequest = ++briefSeq
@@ -1101,6 +1195,7 @@ async function poll() {
 onMounted(async () => {
   window.addEventListener('code-agent:business-meaning-changed', onBusinessChanged)
   window.addEventListener('pointerdown', onDescriptionOutside, true)
+  if (view.value === 'structure') void readDirectory('')
   await loadMap({ ensure: true })
   if (disposed) return
   observeViewport()
@@ -1130,6 +1225,10 @@ watch([() => props.projectId, () => props.tree], () => {
   contextSeq += 1
   invalidateDetail()
   selected.value = detail.value = null
+  directoryListings.value = new Map()
+  directoryRequests.clear()
+  recentEntries.clear()
+  expanded.value = { 'mod:': true }
   onlyChanged.value = false
   userZoomed.value = false
   map.value = null
@@ -1153,6 +1252,7 @@ watch([() => props.projectId, () => props.tree], () => {
   if (changedTimer !== null) clearTimeout(changedTimer)
   changedTimer = null
   resetFeatureView()
+  if (view.value === 'structure') void readDirectory('')
   loadMap({ ensure: true })
   loadBriefState()
   if (view.value === 'features') loadFeatures()
@@ -1169,11 +1269,11 @@ function relayout() {
     if (!userZoomed.value) nextTick(() => fitView())
     return
   }
-  if (!map.value) {
+  if (!effectiveStructure.value) {
     layout.value = { nodes: [], links: [], width: 800, height: 400, clusters: [] }
     return
   }
-  layout.value = layoutStructure(map.value, {
+  layout.value = layoutStructure({ structure: effectiveStructure.value }, {
           expanded: expanded.value,
           kinds: kindFilter.value.length ? kindFilter.value : null,
           query: query.value,
@@ -1195,6 +1295,7 @@ watch([view, query, showHeuristic, showSkipped, onlyChanged], () => {
   relayout()
 })
 watch(view, (v) => {
+  if (v === 'structure') void readDirectory('')
   closeDetail()
   onlyChanged.value = false
   kindPanel.value = false
@@ -1232,6 +1333,7 @@ watch(
 // 只重排会出现"切到 depth=1 却还画着 depth=3 的符号"这种自相矛盾的界面
 watch([depth, kindFilter], () => loadMap({ keepExpand: true }))
 watch(expanded, relayout, { deep: true })
+watch(directoryListings, () => { if (view.value === 'structure') relayout() })
 
 const stats = computed(() => map.value?.stats || {})
 const warnings = computed(() => map.value?.warnings || [])
@@ -1302,6 +1404,7 @@ function toggleNode(node) {
   }
   // 类型过滤下文件/目录是"默认展开"的，所以不能简单取反——要按同一个判定函数翻转
   expanded.value = { ...expanded.value, [node.id]: !nodeOpen(node) }
+  if (node.kind === 'dir' && expanded.value[node.id]) void readDirectory(node.path)
 }
 
 /** 与布局同一套判定：类型过滤生效时默认展开，只有显式折叠过（false）才收起。 */
@@ -1325,6 +1428,10 @@ async function onNodeClick(node) {
   // 名称打开详情；右侧箭头独立展开，目录与能力域也有共享功能描述。
   selected.value = node
   emit('select', node)
+  if (view.value === 'structure' && node.kind === 'dir' && props.tree === 'main') {
+    void readDirectory(node.path)
+    expanded.value = { ...expanded.value, [node.id]: true }
+  }
   // 文件与符号都先看说明；详情中的「打开源码」才进入编辑器。
   onNodeLeave(true)
   await loadDetail(node)
@@ -1508,21 +1615,20 @@ async function verify() {
   }
 }
 
-defineExpose({ refresh, verify, loadMap, poll })
+defineExpose({ refresh, verify, loadMap, poll, notifyPathsChanged })
 </script>
 
 <template>
   <div class="map">
     <div class="bar">
       <div class="seg">
-        <button :class="{ active: view === 'structure' }" @click="view = 'structure'">结构</button>
+        <button :class="{ active: view === 'structure' }" @click="view = 'structure'">结构工作台</button>
         <button
           :class="{ active: view === 'features' }"
           title="功能视图：这个项目能干什么、干这件事的代码在哪"
           @click="view = 'features'"
         >功能</button>
       </div>
-
       <label v-if="view === 'structure'" class="ctl">
         深度
         <select v-model.number="depth">
@@ -1573,8 +1679,11 @@ defineExpose({ refresh, verify, loadMap, poll })
         <input v-model="query" placeholder="搜索符号 / 路径" aria-label="搜索地图" @keyup.enter="locate" />
         <button class="ghost" title="定位到首个匹配" @click="locate">↵</button>
       </div>
-
     </div>
+    <div class="indexed-map">
+    <StructureEntryTools v-show="view === 'structure'" :key="JSON.stringify([projectId, tree])"
+      :project-id="projectId" :tree="tree" :node="selected" :writable="manualWritable" :session-id="sessionId" :active="visible && view === 'structure'"
+      @created="onStructureCreated" @select-root="selectStructureRoot" @open-file="emit('open-file', $event)" />
     <div class="map-actions" aria-label="地图操作">
       <button class="ghost" title="展开所有目录（不含文件）" @click="expandDirs">展开目录</button>
       <button class="ghost" title="回到只看模块骨架" @click="collapseAll">折叠</button>
@@ -1689,8 +1798,8 @@ defineExpose({ refresh, verify, loadMap, poll })
     </div>
 
     <div class="canvas">
-      <div v-if="loading && !map" class="muted overlay">加载地图…</div>
-      <div v-else-if="!map" class="muted overlay">暂无索引数据</div>
+      <div v-if="loading && !map && !effectiveStructure" class="muted overlay">加载地图…</div>
+      <div v-else-if="!map && !effectiveStructure" class="muted overlay">暂无索引数据</div>
       <div class="graph-viewport">
       <svg
         ref="svgEl"
@@ -1868,7 +1977,7 @@ defineExpose({ refresh, verify, loadMap, poll })
         :detail="detail"
         :project-id="projectId"
         @close="closeDetail"
-        @open-file="(payload) => emit('open-file', payload)"
+        @open-file="(payload) => emit('open-file', { ...payload, tree })"
         @ask="(text) => emit('ask', text)"
         @error="(message) => emit('error', message)"
       />
@@ -1882,11 +1991,13 @@ defineExpose({ refresh, verify, loadMap, poll })
       <span v-if="notice" class="notice" role="status" :title="notice">{{ notice }}</span>
       <span class="index-version" :title="`索引版本 ${map?.version || 0}${scanInfo.reused ? ` · 复用 ${scanInfo.reused}` : ''}`">v{{ map?.version || 0 }}</span>
     </div>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .map { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; height: 100%; position: relative; overflow: hidden; }
+.indexed-map { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 .bar {
   display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap;
   padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: var(--fs-xs); background: var(--panel); flex: none; overflow-x: auto; scrollbar-width: thin;

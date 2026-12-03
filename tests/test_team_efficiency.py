@@ -252,6 +252,7 @@ def test_role_guidance_prioritizes_direct_delivery_and_reuses_valid_receipts_wit
     assert "直接查明问题、修改、运行相关验证并交付" in text
     assert "不以 team_list、delegate_agent 或额外审计轮次为前置步骤" in text
     assert "复杂任务或存在可独立推进、责任范围不同的并行工作时再拆分" in text
+    assert "前后端各有独立修改点" in text and "优先委派 1–2 个有明确文件责任的子任务" in text
     assert "隔离单任务" in text and "复用已有执行者" in text and "默认等待 60 秒" in text
     assert "已有有效收据一次核验即可" in text and "不重复派审计或机械重跑" in text
     assert "修复产生新变化、执行身份变化或证据缺口" in text
@@ -260,7 +261,7 @@ def test_role_guidance_prioritizes_direct_delivery_and_reuses_valid_receipts_wit
     assert "不自动提升任何保存权限" in text and "只读和规划阶段继续只读" in text
     assert "不亲自修改文件" not in text and "bash、文件修改和提案工具不在 Lead" not in text
     worker = e.team.role_context(e.manager.get_runtime(owners["implementation"]["session_id"], e.owner))
-    assert "简单、连续的步骤由自己完成" in worker and "不能擅自标记节点验收完成" in worker
+    assert "简单、连续的步骤由自己完成" in worker and "不得自行宣称 Lead 已接受结果" in worker
     assert "已有有效收据一次核验即可" in worker and "不把自述当成验证" in worker
     assert "工作目录、实际退出码和关键验证输出" in worker
 

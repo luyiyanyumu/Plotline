@@ -225,7 +225,8 @@ def test_posix_hint_only_when_no_bash(monkeypatch):
     monkeypatch.setattr(executor.platform, "system", lambda: "Windows")
     monkeypatch.setattr(executor, "find_bash", lambda: None)
     out = executor._maybe_posix_hint(bad)
-    assert "[hint]" in out and "pwsh" in out
+    assert "[hint]" in out and "read_file" in out and "cmd 语法" in out
+    assert "pwsh 工具" not in out
     # 有 bash 的时候不需要这段提示（那时命令本该能跑）
     monkeypatch.setattr(executor, "find_bash", lambda: "bash")
     assert "[hint]" not in executor._maybe_posix_hint(bad)

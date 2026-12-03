@@ -34,7 +34,7 @@
 
 点击“固定说明”后，切换文件仍保留原符号的文档，方便对照代码。关闭按钮和 `Esc` 可关闭面板。纯文本保持字面内容；服务器文档中的命令链接和原始 HTML 不执行，图片不自动加载。
 
-未接入 LSP 的 Monaco 内置文档不保证中文；当前中文文档处理不覆盖所有内置语言服务。
+常用 API 的中文摘要随编辑器内置。语言服务返回的符号名和首段说明与本地条目匹配时，悬停直接显示中文摘要，快速文档附上官方参考链接。原始签名和完整说明仍来自当前项目的语言服务。Monaco 内置语言服务也可以使用这些摘要，未收录的条目仍可通过快速文档查看原文。
 
 ## 重构与修改预览
 
@@ -58,4 +58,15 @@
 
 浏览器验证覆盖补全与自动导入、快捷键冲突、跨文件跳转、重命名预览和撤销、中文与原文切换、文档固定、只读限制，以及 390px 窄屏菜单。API/LSP 集成使用隔离模拟，不代表所有第三方语言服务器均已实测。
 
-可复现的前端浏览器脚本：`web/verify-intellij-ide.mjs`、`web/verify-editor-documentation.mjs`。运行前需启动前端开发服务，并根据本机环境提供 Chrome 和 Playwright 路径。
+### 复现浏览器验证
+
+从仓库根目录按 README 准备前端依赖，再在 **Windows PowerShell** 运行下面两行。macOS / Linux 终端将命令开头的 `npm.cmd` 和 `npx.cmd` 分别换成 `npm` 和 `npx`。
+
+```powershell
+npm.cmd install --no-save --package-lock=false playwright-core
+npx.cmd playwright-core install chromium
+```
+
+`npm install` 把浏览器驱动装到仓库根目录的 `node_modules`，前端与桌面验证脚本都能找到它。`--no-save` 和 `--package-lock=false` 使这次本地验证不改项目清单和锁文件。`npx` 运行刚安装的 `playwright-core` 命令，`install chromium` 下载对应 Chromium 到浏览器缓存。如果已有兼容的 Chrome 或 Chromium，可省略第二行，并将 `CHROME_PATH` 设为浏览器可执行文件的绝对路径。若使用单独安装的驱动，可将 `PLAYWRIGHT_CORE_PATH` 设为其模块入口的 `file:///` URL。
+
+按 README 的热更新步骤启动工作台后，可运行仓库内的 `web/verify-intellij-ide.mjs` 和 `web/verify-editor-documentation.mjs`。脚本开头列有各自的参数和输出目录。前端设计的专项回归还会构建使用 Vue Router 和 Axios 的示例页面，运行前须安装这两个测试依赖。在上述第一行末尾追加 `vue-router axios` 一同安装，或者用 `VUE_ROUTER_FIXTURE_PATH` 和 `AXIOS_FIXTURE_PATH` 指定两个包的浏览器 ESM 文件绝对路径。

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const { chromium } = pw.default || pw
 const base = process.argv[2] || 'http://127.0.0.1:5193', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || 'web/shots/ledger-diff')
@@ -27,7 +27,7 @@ const details = {
 const checks = [], errors = [], errorStacks = [], unexpected = [], mutations = []
 let releaseDetail, detailStarted = false, holdDetail = false
 let releaseList, listStarted = false, holdList = false
-const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 const context = await browser.newContext({ viewport: { width: 1120, height: 930 }, serviceWorkers: 'block' })
 await context.route('**/*', async route => {
   const req = route.request(), url = new URL(req.url()), p = decodeURIComponent(url.pathname)

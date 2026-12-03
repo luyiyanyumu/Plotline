@@ -13,7 +13,7 @@ async function setup({ role = 'admin', failLoad = false, failSave = false, defer
   const source = await readFile(new URL('../src/views/SettingsView.vue', import.meta.url), 'utf8')
   const script = source.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*\r?\n/gm, '')
   const context = vm.createContext({ computed, nextTick, ref, watch, usePreferences, SETTINGS_GROUPS, SETTINGS_SECTIONS, WORKSPACE_SHORTCUTS, searchSettings,
-    defineAsyncComponent: loader => ({ loader }), defineEmits: () => () => {}, defineProps: () => ({ user: { role } }), onMounted() {}, useDialog: () => ({}),
+    defineAsyncComponent: loader => ({ loader }), defineEmits: () => () => {}, defineProps: () => ({ user: { role } }), onMounted() {}, onBeforeUnmount() {}, useDialog: () => ({}),
     api: { settings: {
       agentTeamBudgets: async () => { calls.push({ method: 'GET' }); if (failLoad) throw new Error('预算读取失败'); return { ...config } },
       saveAgentTeamBudgets: async payload => {

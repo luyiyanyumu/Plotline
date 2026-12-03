@@ -53,6 +53,10 @@ def editor(tmp_path: Path, agent_home):
     repo = FakeRepo(rows)
     intel = CodeIntelService(repo)
     release_events: list[threading.Event] = []
+    hover_refreshes: list[tuple[str, str, bool]] = []
+
+    def refresh_documentation(project, *, tree_id, check_only=False):
+        hover_refreshes.append((project["id"], tree_id, check_only))
 
     @asynccontextmanager
     async def lifespan(app):
@@ -70,13 +74,16 @@ def editor(tmp_path: Path, agent_home):
         return CurrentUser(user_id=owner, username=owner, role="user")
 
     app.dependency_overrides[get_current_user] = current_user
+    manager = SimpleNamespace()
     mount_code_api(app, project_repo=repo, service=ProjectService(repo),
-                   manager=SimpleNamespace(), intel=intel)
+                   manager=manager, intel=intel,
+                   lsp=SimpleNamespace(refresh_documentation=refresh_documentation))
     with TestClient(app) as client:
         try:
             yield SimpleNamespace(client=client, root=roots[0], other_root=roots[1],
-                                  target=roots[0] / "a.txt", repo=repo, intel=intel,
-                                  project=rows[0], release_events=release_events)
+                                  target=roots[0] / "a.txt", repo=repo, intel=intel, manager=manager,
+                                  project=rows[0], release_events=release_events,
+                                  hover_refreshes=hover_refreshes)
         finally:
             for event in release_events:
                 event.set()
@@ -140,6 +147,7 @@ def test_large_save_returns_while_index_refresh_is_still_running(editor, monkeyp
         assert editor.target.read_text(encoding="utf-8") == content
         assert started.wait(3), "saving must enqueue the index refresh"
         assert not finished.is_set(), "saving must not wait for the whole project index"
+        assert editor.hover_refreshes == [("p", "main", False)]
         status = editor.intel.refresh_status("p")
         assert status["pending"] is True
         assert status["requested_generation"] > status["completed_generation"]
@@ -171,6 +179,7 @@ def test_no_op_keeps_crlf_bytes_and_skips_patch_and_index_work(editor, monkeypat
     assert result["sha1"] == opened["sha1"] and editor.target.read_bytes() == original
     assert editor.intel.list_patches(editor.project)["counts"]["total"] == 0
     assert editor.repo.summaries == {}
+    assert editor.hover_refreshes == []
 
 
 @pytest.mark.parametrize("expected", [None, "returned", "stale"])
@@ -221,6 +230,16 @@ def test_editor_save_is_owner_scoped(editor):
     assert editor.target.read_bytes() == original
     assert editor.repo.summaries == {}
     assert editor.intel.list_patches(editor.project)["counts"]["total"] == 0
+
+
+def test_diagnostics_keep_project_active_and_check_hover_only_for_its_main_tree(editor):
+    assert editor.client.get("/api/v1/code/projects/other/diagnostics").status_code == 404
+    assert editor.hover_refreshes == []
+    assert editor.intel.recent_projects() == []
+
+    assert editor.client.get("/api/v1/code/projects/p/diagnostics").status_code == 200
+    assert editor.intel.recent_projects() == ["p"]
+    assert editor.hover_refreshes == [("p", "main", True)]
 
 
 @pytest.mark.parametrize("body", [

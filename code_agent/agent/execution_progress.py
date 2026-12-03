@@ -33,7 +33,7 @@ _FAILURE = re.compile(
 )
 _CUT = re.compile(r"(?:\[外部化\]|\[.*(?:truncated|omitted).*\]|"
                   r"\(.*(?:truncated|omitted).*\)|（省略了|--- 结尾 \d+ 字节 ---)", re.I)
-_READ_TOOLS = {"read_file", "grep", "glob", "list_dir", "code_search", "code_map"}
+_READ_TOOLS = {"read_file", "grep", "glob", "list_dir", "code_search", "code_map", "git_read"}
 _SHELL_TOOLS = {"bash", "bash_persistent"}
 _WAIT_TOOLS = {
     "ask_user", "ask_question", "request_user_input", "request_approval",
@@ -428,6 +428,30 @@ class ExecutionProgress:
             # Content-based, rather than argument-based, novelty catches query
             # spelling changes that return the very same search/list result.
             self._batch_progress |= self._remember(tool + "\n" + "\n".join(lines))
+
+    def observe_with_status(self, tool: str, arguments: dict, result: str) -> str:
+        """Classify one observation without losing the surrounding batch flags.
+
+        A known duplicate remains a duplicate even when another same-turn
+        command has unknown effects. This does not turn the entire mixed batch
+        into a stalled turn or infer progress from an unrecognized command.
+        """
+        previous = self._batch_seen, self._batch_progress, self._batch_uncertain
+        self._batch_seen = self._batch_progress = self._batch_uncertain = False
+        try:
+            self.observe(tool, arguments, result)
+            if _FAILURE.match(str(result).replace("\r\n", "\n")):
+                return "unknown"
+            if self._batch_progress:
+                return "new"
+            if self._batch_uncertain or not self._batch_seen:
+                return "unknown"
+            return "duplicate"
+        finally:
+            current = self._batch_seen, self._batch_progress, self._batch_uncertain
+            self._batch_seen, self._batch_progress, self._batch_uncertain = (
+                old or new for old, new in zip(previous, current)
+            )
 
     def finish_turn(self) -> None:
         if self._batch_seen:

@@ -5,7 +5,7 @@ PermissionManager 是 agent loop 唯一的安全入口：
     if decision.decision == need_approval:
         ok = await permissions.request_approval(...)   # approver 回调
 
-approver 是异步回调：(ApprovalRequest) -> bool
+approver 是异步回调：(ApprovalRequest) -> bool | ApprovalGrant
 - M1 CLI：控制台 y/n
 - M2 Web：写 approvals 表 + WS 推送，等用户点按钮
 - 测试：脚本化返回值
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -35,7 +36,13 @@ from code_agent.permissions.policy import (
 )
 from code_agent.tools.base import ToolContext
 
-Approver = Callable[["ApprovalRequest"], Awaitable[bool]]
+class ApprovalGrant(Enum):
+    """An automatic continuation is valid only while its mode still allows it."""
+
+    full_access = "full-access"
+
+
+Approver = Callable[["ApprovalRequest"], Awaitable[bool | ApprovalGrant]]
 
 #: 权限档位（与 harness 的 read-only / workspace-write / full-access 对齐）
 PERMISSION_MODES = ("read-only", "workspace-write", "full-access")
@@ -68,7 +75,7 @@ PERMISSION_LABELS: dict[str, tuple[str, str]] = {
 # 每行 = (工具名, 策略键, 只读档是否放行)。
 #   策略键 → 策略类：见下面的 `_POLICY_CLASSES`
 #   策略类 → 界面 (kind, 文案)：见 `policy.POLICY_KINDS`
-#   只读档放行：只对"确实不产生写入"的工具为 True（含纯函数工具，见 §M30/M31 的取舍）
+#   只读档放行：读取、纯函数、会话交付等不修改项目的显式例外。
 #
 # 注：`glob` 在第三波落地（M43）：这里加一行 `("glob", "readonly", True)` 即可，
 # 运行时/文案/只读名单会一起生效——这正是把三处收敛成一张表的好处。
@@ -120,11 +127,10 @@ BUILTIN_TOOL_POLICIES: tuple[tuple[str, str, bool], ...] = (
     ("acceptance_set", "session_state", False),
     ("acceptance_check", "session_state", False),
     ("feature_brief", "allow", False),
-    # save_memory / deliver_file / present 会落盘（用户记忆目录、工作区 memory/、
-    # 交付物目录），所以只读档拒绝；但它们写的是平台自己的数据，默认不打断人。
+    # 记忆保留原来的写权限。会话附件只存于平台交付目录，不写入用户项目。
     ("save_memory", "allow", False),
-    ("deliver_file", "allow", False),
-    ("present", "allow", False),
+    ("deliver_file", "allow", True),
+    ("present", "allow", True),
     # 运行时依赖位置：只报告路径、不执行任何程序、不写任何东西 → 纯只读
     ("load_workspace_dependencies", "readonly", True),
     # —— 后台任务（M45）：读输出/列任务只读；停任务会杀进程，只读档拒绝 ——
@@ -196,6 +202,14 @@ class ApprovalRequest:
     reason: str = ""
     purpose: str = ""
     effects: list[str] = field(default_factory=list)
+    purpose_source: str = ""
+
+    def __post_init__(self) -> None:
+        # Callers predating provenance passed purpose/effects directly. Their
+        # explicit descriptions remain agent-authored, while generated text is
+        # labelled only through this separate, application-controlled field.
+        if not isinstance(self.purpose_source, str) or self.purpose_source not in {"agent", "system", "mixed", "missing"}:
+            self.purpose_source = "agent" if isinstance(self.purpose, str) and self.purpose.strip() else "missing"
 
 
 class PermissionDenied(Exception):
@@ -277,8 +291,8 @@ class PermissionManager:
         """只读档判定：命中依赖放行名单，或策略本身就是 ReadOnlyPolicy。
 
         名单里的名字来自 `BUILTIN_TOOL_POLICIES` 的第三列（派生，不手工维护）。
-        名单覆盖的是**策略类型不是 ReadOnlyPolicy 但确实不产生写入**的工具
-        （如 `todo_write` / `ask_user_question` 这两个纯函数）。
+        名单也覆盖明确允许的会话操作，例如提问、待审提案和文件交付。
+        交付文件只写平台自身的会话附件目录，不授予项目写入权限。
 
         扩展/MCP/插件工具没有内置策略，走 DefaultPolicy → 不在名单里 → 不自动只读放行。
         交互模式须单次批准；其他情况下保持拒绝。要声明其只读能力得显式
@@ -291,8 +305,8 @@ class PermissionManager:
 
     async def request_approval(
         self, tool_name: str, arguments: dict[str, Any], ctx: ToolContext, reason: str,
-        *, purpose: str = "", effects: list[str] | None = None,
-    ) -> bool:
+        *, purpose: str = "", effects: list[str] | None = None, purpose_source: str | None = None,
+    ) -> bool | ApprovalGrant:
         """发起人机审批。无 approver 视为拒绝（fail closed）。"""
         explanation = approval_details(arguments.get(APPROVAL_ARGUMENT))
         if purpose or effects is not None:
@@ -305,6 +319,7 @@ class PermissionManager:
             command=json.dumps(arguments, ensure_ascii=False, indent=2),
             reason=reason,
             purpose=explanation["purpose"], effects=explanation["effects"],
+            purpose_source=purpose_source or explanation["purpose_source"],
         )
         record: dict[str, Any] = {
             "approval_id": req.approval_id,
@@ -312,6 +327,7 @@ class PermissionManager:
             "command": req.command,
             "reason": reason,
             **explanation,
+            "purpose_source": req.purpose_source,
             "status": "pending",
         }
         self.history.append(record)
@@ -322,10 +338,11 @@ class PermissionManager:
             return False
 
         try:
-            ok = await self.approver(req)
+            grant = await self.approver(req)
         except Exception as exc:  # 审批通道故障也 fail closed
             record["status"] = "denied"
             record["detail"] = f"审批通道异常: {exc}"
             return False
+        ok = bool(grant)
         record["status"] = "approved" if ok else "denied"
-        return ok
+        return grant if grant is ApprovalGrant.full_access else ok

@@ -98,7 +98,8 @@ class FsObservation:
             return str(path)
 
     def record_read(
-        self, path: Path | str, *, raw: bytes | None = None, cheap: bool = False
+        self, path: Path | str, *, raw: bytes | None = None, cheap: bool = False,
+        expected_stat: tuple[int, int] | None = None,
     ) -> None:
         """记下读到的版本；路径不存在则记为"确认缺失"。
 
@@ -110,6 +111,8 @@ class FsObservation:
         参数：
           raw   调用方已经拿到的原始字节（如 read_file 的全文件读）——省一次重复读；
           cheap True = 只记 stat 指纹（窗口读没有全文，也不值得为校验再读一遍）。
+          expected_stat 调用方实际读取前后确认一致的 (mtime_ns, size)；
+                        若现在已变化，不得把未读取的新版本记成已读。
         """
         target = Path(path)
         key = self._key(target)
@@ -118,6 +121,9 @@ class FsObservation:
         except OSError:
             self._present.pop(key, None)
             self._absent.add(key)
+            return
+        if expected_stat is not None and (st.st_mtime_ns, st.st_size) != expected_stat:
+            self.forget(target)
             return
 
         digest: str | None = None

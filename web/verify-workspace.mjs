@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 // 在隔离的 offline 后端上验收，拒绝发送到真实模型服务。
 // node verify-workspace.mjs <baseUrl> <screenshotsDir>
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const playwright = pw.default || pw
 const base = process.argv[2] || 'http://127.0.0.1:15175'
 const chatBase = process.env.CHAT_BASE_URL || 'http://127.0.0.1:5174'
@@ -17,7 +17,7 @@ for (const target of new Set([base, chatBase])) {
   const settings = await (await fetch(`${target}/api/v1/settings/model`)).json()
   assert.equal(settings.provider, 'offline', `browser verification must use offline backend: ${target}`)
 }
-const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 const issues = []
 const failed = []
 const checks = []

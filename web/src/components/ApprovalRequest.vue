@@ -14,6 +14,8 @@ const effects = computed(() => {
     .filter(effect => typeof effect === 'string' && effect.trim())
     .map(effect => effect.trim())
 })
+const explanationSource = computed(() => ['system', 'mixed'].includes(props.approval.purpose_source) ? props.approval.purpose_source : 'agent')
+const sourceLabel = computed(() => ({ agent: '智能体说明', system: '系统生成', mixed: '系统补充' })[explanationSource.value])
 const argumentsValue = computed(() => {
   const value = props.approval.arguments
   if (typeof value !== 'string') return value
@@ -38,11 +40,11 @@ const argumentsText = computed(() => {
     <header><strong>等待你批准</strong><code>{{ approval.tool }}</code></header>
     <div class="approval-body" tabindex="0" aria-label="本次操作的目的、影响、申请原因及完整命令和参数">
       <section class="approval-purpose" :class="{ missing: !purpose }" aria-label="操作目的">
-        <h3>操作目的<small v-if="purpose">智能体说明</small></h3>
+        <h3>操作目的<small v-if="purpose">{{ sourceLabel }}</small></h3>
         <p>{{ purpose || '尚未提供操作目的，请先让智能体说明后再决定是否批准。' }}</p>
       </section>
       <section class="approval-context" aria-label="操作影响">
-        <h3>操作影响<small v-if="effects.length">智能体说明</small></h3>
+        <h3>操作影响<small v-if="effects.length">{{ sourceLabel }}</small></h3>
         <ul v-if="effects.length"><li v-for="(effect, index) in effects" :key="index">{{ effect }}</li></ul>
         <p v-else class="approval-unexplained">尚未说明，按下方命令与参数核对。</p>
       </section>

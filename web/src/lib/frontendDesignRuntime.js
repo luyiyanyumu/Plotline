@@ -107,10 +107,14 @@ export function createFrontendDesignRuntime(config, installEnvironment) {
     if (!selector || selector.length > MAX_SELECTOR || /[{}<>;@\u0000-\u001f\u007f]/.test(selector.replace(/>/g, ''))) return ''
     // Each component is an identifier (including CSS.escape hex escapes), with
     // optional class/ID and bounded structural/state pseudo selectors. No comments,
-    // universal selectors, selector lists or attribute strings are needed here.
+    // universal selectors or selector lists. Native Odoo paths may identify a
+    // named field, list column, or generated label's stable field-name prefix.
     const identifier = '(?:[a-zA-Z_\u0080-\uffff-]|\\\\(?:[0-9a-fA-F]{1,6} ?|[^a-zA-Z0-9\s]))(?:[a-zA-Z0-9_\u0080-\uffff-]|\\\\(?:[0-9a-fA-F]{1,6} ?|[^a-zA-Z0-9\s]))*'
     const component = `(?:(?:${identifier})?(?:[.#]${identifier})+|${identifier})(?::(?:nth-of-type\\([1-9]\\d{0,5}\\)|hover|focus|focus-visible|active|disabled|checked))*`
-    return new RegExp(`^${component}(?:\\s*(?:>\\s*|\\s+)${component})*$`).test(selector) ? selector : ''
+    const structural = /^\.(?:o_form_renderer|o_list_renderer)(?:\s|$)/.test(selector)
+      ? selector.replace(/\[(?:(?:name|data-name)=|for\^=)"[A-Za-z_][A-Za-z0-9_.-]{0,127}"\]/g, '.field')
+      : selector
+    return new RegExp(`^${component}(?:\\s*(?:>\\s*|\\s+)${component})*$`).test(structural) ? selector : ''
   }
 
   function normalizeRules(input) {
@@ -496,7 +500,15 @@ export function createFrontendDesignRuntime(config, installEnvironment) {
     const overlayStyles = new WeakMap()
     const send = data => window.parent.postMessage({ channel: config.channel, ...data }, '*')
     const isOwned = element => Boolean(element?.closest?.(`[${owned}]`))
-    const isDesignElement = element => Boolean(element?.nodeType === 1 && !isOwned(element) && !['html', 'head', 'script', 'style', 'meta', 'link', 'base', 'template', 'noscript'].includes(element.localName))
+    const nativeRootSelector = config.nativeKind === 'form' ? '.o_form_renderer' : config.nativeKind === 'list' ? '.o_list_renderer' : ''
+    let nativeRoot
+    const designRoot = () => {
+      if (!nativeRootSelector) return document.body
+      if (!nativeRoot?.isConnected) nativeRoot = document.querySelector(nativeRootSelector)
+      return nativeRoot
+    }
+    const isDesignElement = element => Boolean(element?.nodeType === 1 && !isOwned(element) && (!nativeRootSelector || designRoot()?.contains(element)) && !['html', 'head', 'script', 'style', 'meta', 'link', 'base', 'template', 'noscript'].includes(element.localName))
+    let remounting = false
     const css = (computed, key) => String(computed.getPropertyValue(key) || '').trim()
     const px = value => `${Math.round(Math.max(-1000000, Math.min(1000000, value)) * 1000) / 1000}px`
     function translation(value) {
@@ -714,6 +726,7 @@ export function createFrontendDesignRuntime(config, installEnvironment) {
     }
     function selectorFor(element) {
       if (!element || isOwned(element) || element.nodeType !== 1) return ''
+      if (nativeRootSelector) return nativeSelectorFor(element)
       if (element.id) {
         const id = `#${cssEscape(element.id)}`
         try { if (normalizeSelector(id) && document.querySelectorAll(id).length === 1) return id } catch {}
@@ -733,6 +746,40 @@ export function createFrontendDesignRuntime(config, installEnvironment) {
         current = current.parentElement
       }
       return ''
+    }
+    // Anchor to project field names before falling back to the shape of the
+    // renderer. The fixture and the installed application have different outer
+    // containers and assign their own DOM IDs on each mount.
+    function nativeSelectorFor(element) {
+      const root = designRoot()
+      if (!root?.contains(element)) return ''
+      const parts = []
+      let current = element
+      while (current !== root) {
+        const tag = current.localName
+        if (!/^[a-z][a-z0-9-]*$/.test(tag)) return ''
+        const candidates = []
+        for (const attr of ['name', 'data-name', 'for']) {
+          let name = current.getAttribute(attr)
+          if (attr === 'for') name = tag === 'label' && name?.match(/^(.*_)\d+$/)?.[1]
+          if (name && /^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/.test(name)) candidates.push(`${tag}[${attr}${attr === 'for' ? '^=' : '='}"${name}"]`)
+        }
+        const stableClass = [...current.classList].find(value => /^(?:o_form_sheet|o_form_sheet_bg|o_form_statusbar|o_notebook_headers|o_notebook_content|o_list_table|o-mail-Chatter|o-mail-Chatter-topbar)$/.test(value))
+        if (stableClass) candidates.push(`${tag}.${stableClass}`)
+        for (const anchor of candidates) {
+          const matches = root.querySelectorAll(anchor)
+          if (matches.length === 1 && matches[0] === current) {
+            const selector = nativeRootSelector + ' ' + [anchor, ...parts].join(' > ')
+            return selector.length <= MAX_SELECTOR ? selector : ''
+          }
+        }
+        let index = 1
+        for (let sibling = current.previousElementSibling; sibling; sibling = sibling.previousElementSibling) if (sibling.localName === tag) index++
+        parts.unshift(`${tag}:nth-of-type(${index})`)
+        current = current.parentElement
+      }
+      const selector = [nativeRootSelector, ...parts].join(' > ')
+      return selector.length <= MAX_SELECTOR ? selector : ''
     }
     function layerName(element) {
       const accessible = element.getAttribute?.('aria-label') || element.getAttribute?.('title') || element.getAttribute?.('alt')
@@ -786,7 +833,7 @@ export function createFrontendDesignRuntime(config, installEnvironment) {
           visit(children[index], selector || parentSelector, hidden, depth + 1)
         }
       }
-      visit(document.body)
+      visit(designRoot())
       const message = { type: 'layers', nodes, selectedSelector: selected?.isConnected ? selectorFor(selected) : '', truncated }
       const fingerprint = JSON.stringify(message)
       if (force || fingerprint !== previousLayers) { previousLayers = fingerprint; send(message) }
@@ -806,6 +853,7 @@ export function createFrontendDesignRuntime(config, installEnvironment) {
       overlay = null
       badge = null
       handles.clear()
+      if (nativeRootSelector) document.dispatchEvent(new CustomEvent('plotline-design-picked', { detail: null }))
       send({ type: 'selected', element: null })
     }
     function patchOverlayStyles(node, properties) {
@@ -865,6 +913,7 @@ export function createFrontendDesignRuntime(config, installEnvironment) {
       if (!rect) return clearSelection()
       let geometry = selectionSnapshot?.geometry
       if (full) {
+        if (nativeRootSelector && selectionSnapshot?.element !== selected) document.dispatchEvent(new CustomEvent('plotline-design-picked', { detail: selected }))
         const computed = window.getComputedStyle(selected), styles = {}
         for (const { property } of STYLE_FIELDS) styles[property] = computed.getPropertyValue(property).trim().slice(0, 256)
         geometry = gesture?.element === selected ? gesture.geometry : geometryFor(selected, { computed, rect })
@@ -885,17 +934,38 @@ export function createFrontendDesignRuntime(config, installEnvironment) {
         const refresh = selectionNeedsPosition, full = selectionNeedsFull
         selectionNeedsPosition = false; selectionNeedsFull = false
         if (gestureFrame) { gestureFrame = false; if (updateGesture()) return }
-        if (refresh && selected) reportSelection(full)
+        if (refresh && selected && !remounting) reportSelection(full)
       })
+    }
+    function nativePointerTarget(element) {
+      if (!nativeRootSelector || !isDesignElement(element) || css(window.getComputedStyle(element), 'display') !== 'inline') return element
+      // Odoo renders a field value or a button caption inside inline text spans.
+      // Moving the caption targets its widget's layout box, just as dragging its padding does.
+      const widget = element.closest('.o_field_widget[name], button, label, .o_horizontal_separator, .nav-link, td, th')
+      if (!widget || widget === element) return element
+      const hasBox = node => !['inline', 'contents', 'none'].includes(css(window.getComputedStyle(node), 'display'))
+      if (hasBox(widget)) return widget
+      for (let node = element.parentElement; node && node !== widget; node = node.parentElement) {
+        if (hasBox(node)) return node
+      }
+      return element
     }
     const blockInteraction = event => {
       if (mode !== 'edit') return
-      const element = event.target?.nodeType === 1 ? event.target : event.target?.parentElement
+      const target = event.target?.nodeType === 1 ? event.target : event.target?.parentElement
       if (['pointermove', 'pointerup', 'pointercancel', 'lostpointercapture'].includes(event.type)) {
         if (trackCanvasPan(event)) return
         if (trackGesture(event)) return
         if (event.type !== 'pointerup') return
       }
+      // Keep ordinary swipes available to the browser. A tap still produces a click
+      // for selection; the dedicated geometry handles own touch drags.
+      if (nativeRootSelector && (event.type === 'touchstart' || event.type === 'touchend' ||
+          (event.pointerType === 'touch' && !isOwned(target) && ['pointerdown', 'pointerup'].includes(event.type)))) {
+        event.stopImmediatePropagation()
+        return
+      }
+      const element = event.type === 'pointerdown' || event.type === 'click' ? nativePointerTarget(target) : target
       if (event.type === 'pointerdown' && startCanvasPan(event)) return
       if (event.type === 'keydown' && canvasPan && event.key === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); endCanvasPan(); return }
       if (event.type === 'keydown' && gesture && event.key === 'Escape') { event.preventDefault(); event.stopImmediatePropagation(); cancelGesture(); return }
@@ -952,13 +1022,14 @@ export function createFrontendDesignRuntime(config, installEnvironment) {
           return
         }
       }
-      event.preventDefault()
-      event.stopImmediatePropagation()
       if (event.type === 'click' && isDesignElement(element)) {
         if (selected !== element) cancelGesture()
         selected = element
         reportSelection()
+        if (nativeRootSelector && element.closest('.o_notebook_headers .nav-link')) return
       }
+      event.preventDefault()
+      event.stopImmediatePropagation()
     }
     function intercept(enabled) {
       for (const type of ['click', 'dblclick', 'auxclick', 'submit', 'keydown', 'keyup', 'pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'lostpointercapture', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'contextmenu']) {
@@ -967,6 +1038,17 @@ export function createFrontendDesignRuntime(config, installEnvironment) {
       }
     }
     intercept(mode === 'edit')
+    if (nativeRootSelector) {
+      document.addEventListener('plotline-native-remount', () => { remounting = true; cancelGesture() })
+      document.addEventListener('plotline-native-rendered', () => {
+        remounting = false
+        if (selectionSnapshot?.selector && !selected?.isConnected) {
+          selected = document.querySelector(selectionSnapshot.selector)
+          reportSelection()
+        }
+        scheduleLayers()
+      })
+    }
     window.addEventListener('message', event => {
       if (event.source !== window.parent || !event.data || event.data.channel !== config.channel) return
       const message = event.data

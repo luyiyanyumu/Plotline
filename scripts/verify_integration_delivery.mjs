@@ -157,8 +157,8 @@ try {
   host = child(node, [ideRunner], 'ide', repo)
   await wait(async () => (await fetch(ide + '/__code_agent_health', { signal: AbortSignal.timeout(1000) })).ok, 'real IDE Vite', 60000)
   }
-  const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
-  browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+  const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
+  browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
   page = await context.newPage(); page.setDefaultTimeout(30000)
   report.httpErrors = []; report.requestFailures = []

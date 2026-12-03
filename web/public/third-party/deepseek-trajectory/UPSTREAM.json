@@ -1,0 +1,16 @@
+{
+  "repository": "https://github.com/deepseek-ai/deepseek-harness",
+  "tag": "dsh-v0.2.1-rc.1",
+  "commit": "1600d8a1e140dcde43a1a0941940a0480712c011",
+  "integration": "Only the pure timeline projection is adapted for Code-agent Event data and Vue. This is not the complete Cordis/React client plugin.",
+  "files": {
+    "timeline.upstream.ts": {
+      "url": "https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/dsh-v0.2.1-rc.1/packages/client/ui-trajectory/src/client/timeline.ts",
+      "sha256": "ed2ebfd8b4233022115d9757d50d3af6cf399690ccc4fcf36f9f3edcf8e7b173"
+    },
+    "LICENSE": {
+      "url": "https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/dsh-v0.2.1-rc.1/LICENSE",
+      "sha256": "ebb4f09972aee8608be255debaf78451a68e95c290f55c240dec2ecfa16ea6be"
+    }
+  }
+}

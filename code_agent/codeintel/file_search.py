@@ -8,7 +8,7 @@ from bisect import bisect_left
 from pathlib import Path
 
 from code_agent.codeintel import paths as P
-from code_agent.codeintel.scanner import MAX_FILES, MAX_PARSE_BYTES, walk_project
+from code_agent.codeintel.scanner import MAX_FILES, MAX_PARSE_BYTES, SNIFF_BYTES, walk_project
 
 MAX_QUERY_CHARS = 512
 MAX_CATALOG_RESULTS = 2000
@@ -59,23 +59,15 @@ def _inventory(root: Path, *, path_query: str = "", include: str = ""):
     if not root.is_absolute() or not root.is_dir():
         raise P.ProjectPathError("项目目录不可用")
     inventory = walk_project(root)
-    entries = []
-    for entry in inventory.files:
-        if entry.skipped:
-            continue
-        if path_query and path_query not in entry.rel.casefold():
-            continue
-        if not _matches_include(entry.rel, include):
-            continue
-        try:
-            target = P.safe_child(root, entry.rel)
-            with target.open("rb") as stream:
-                if P.is_probably_binary(stream.read(8192)):
-                    continue
-        except (OSError, P.ProjectPathError):
-            continue
-        entries.append(entry)
-    entries.sort(key=lambda entry: (entry.rel.casefold(), entry.rel))
+    entries = sorted(
+        (
+            entry for entry in inventory.files
+            if not entry.skipped
+            and (not path_query or path_query in entry.rel.casefold())
+            and _matches_include(entry.rel, include)
+        ),
+        key=lambda entry: (entry.rel.casefold(), entry.rel),
+    )
     return root, inventory, entries
 
 
@@ -83,7 +75,17 @@ def files_catalog(root: Path, *, query: str = "", limit: int = 500) -> dict:
     """可打开的文件列表；total 是有界 inventory 内的匹配总数。"""
     query = _query(query).casefold()
     limit = _limit(limit, MAX_CATALOG_RESULTS)
-    _, inventory, matches = _inventory(root, path_query=query)
+    root, inventory, entries = _inventory(root, path_query=query)
+    matches = []
+    for entry in entries:
+        try:
+            target = P.safe_child(root, entry.rel)
+            with target.open("rb") as stream:
+                if P.is_probably_binary(stream.read(SNIFF_BYTES)):
+                    continue
+        except (OSError, P.ProjectPathError):
+            continue
+        matches.append(entry)
     return {
         "files": [{"path": entry.rel, "lang": entry.lang, "size": entry.size} for entry in matches[:limit]],
         "total": len(matches),
@@ -113,17 +115,21 @@ def search_text(
     files_checked = 0
     reason = "inventory" if inventory.truncated else ""
     for entry in entries:
-        if files_checked >= MAX_SEARCH_FILES:
-            reason = "files"
-            break
-        if bytes_scanned + entry.size > MAX_SEARCH_BYTES:
-            reason = "bytes"
-            break
-        files_checked += 1
         try:
             target = P.safe_child(root, entry.rel)
             with target.open("rb") as stream:
-                data = stream.read(MAX_PARSE_BYTES + 1)
+                # Probe lazily so early search limits do not open the rest of the project.
+                prefix = stream.read(min(SNIFF_BYTES, MAX_PARSE_BYTES + 1))
+                if P.is_probably_binary(prefix):
+                    continue
+                if files_checked >= MAX_SEARCH_FILES:
+                    reason = "files"
+                    break
+                if bytes_scanned + entry.size > MAX_SEARCH_BYTES:
+                    reason = "bytes"
+                    break
+                files_checked += 1
+                data = prefix + stream.read(MAX_PARSE_BYTES + 1 - len(prefix))
         except (OSError, P.ProjectPathError):
             continue
         bytes_scanned += len(data)

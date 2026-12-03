@@ -25,8 +25,8 @@ try{
   await vite.listen()
   const vue=(await(await fetch(`${base}/src/views/CodeView.vue`)).text()).match(/from ["']([^"']*\/vue\.js[^"']*)["']/)?.[1];assert.ok(vue)
   html=`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body,#app{height:100%;margin:0;overflow:hidden}#app{display:flex}#app>.code{flex:1;min-width:0}</style></head><body><div id="app"></div><script type="module">import{createApp,h}from'${vue}';import CodeView from'/src/views/CodeView.vue';import'/src/style.css';createApp({render:()=>h(CodeView,{user:{id:'file-path-fixture',username:'offline-fixture'},visible:true})}).mount('#app');setTimeout(async()=>{const runtime=await import('/src/lib/monacoRuntime.js');window.__filePathFixture={runtime,get editor(){return runtime.editor.getEditors().find(editor=>editor.getModel()&&!editor.getDomNode()?.closest('.monaco-diff-editor'))}}},0)</script></body></html>`
-  const loaded=await import(process.env.PLAYWRIGHT_CORE_PATH||'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
-  browser=await(loaded.default||loaded).chromium.launch({executablePath:process.env.CHROME_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true})
+  const loaded=await import(process.env.PLAYWRIGHT_CORE_PATH||'playwright-core')
+  browser=await(loaded.default||loaded).chromium.launch({executablePath:process.env.CHROME_PATH || undefined,headless:true})
   const fresh=async(snapshot=null)=>{
     await context?.close();context=await browser.newContext({viewport:{width:1440,height:960},serviceWorkers:'block'})
     await context.addInitScript(({snapshot})=>{

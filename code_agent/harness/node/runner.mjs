@@ -9,6 +9,10 @@ import { verifyCore } from './verify.mjs';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
+const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(Number);
+if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 14)) {
+  throw new Error('DeepSeek Harness 需要 Node.js 22.14+；请升级 Node.js。');
+}
 const build = await verifyCore();
 const {
   Context, AgentRegistry, AgentLoop, LlmRuntime, LlmAdapter,
@@ -26,6 +30,8 @@ const textOf = content => typeof content === 'string' ? content :
 /** Marshal durable native messages while preserving imported multimodal inputs. */
 class Messages {
   originals = new Map();
+  surfaceKinds = new Map();
+  messageNodes = new Map();
 
   fromWire(wire) {
     const content = [textBlock(textOf(wire.content))];
@@ -72,12 +78,74 @@ class Messages {
 
   append(session, wire, position = { turn: 0, step: 0 }) {
     const message = this.fromWire(wire);
-    if (wire.role === 'system') session.append('system/message', { ...position, message }, { surfaceOp: 'append' });
-    else if (wire.role === 'assistant') session.append('assistant/message', { ...position, message, stream: [] }, { surfaceOp: 'append' });
-    else if (wire.role === 'tool') session.append('tool/result', { ...position, message }, { surfaceOp: 'append' });
-    else if (wire.role === 'developer') session.append('developer/message', { ...position, message }, { surfaceOp: 'append' });
-    else session.append('user/message', message, { surfaceOp: 'append' });
+    let event;
+    if (wire.role === 'system') event = session.append('system/message', { ...position, message }, { surfaceOp: 'append' });
+    else if (wire.role === 'assistant') event = session.append('assistant/message', { ...position, message, stream: [] }, { surfaceOp: 'append' });
+    else if (wire.role === 'tool') event = session.append('tool/result', { ...position, message }, { surfaceOp: 'append' });
+    else if (wire.role === 'developer') event = session.append('developer/message', { ...position, message }, { surfaceOp: 'append' });
+    else event = session.append('user/message', message, { surfaceOp: 'append' });
+    this.messageNodes.set(message.id, event.seq);
+    this.surfaceKinds.set(event.seq, event.type);
     return message;
+  }
+
+  /** Land Python's fitted context on the native surface, retaining its audit log. */
+  checkpoint(session, snapshot, system, position) {
+    if (!Array.isArray(snapshot)) throw new Error('contextSnapshot must be an array');
+    const pending = new Set();
+    const rows = clone(snapshot);
+    const systems = rows.filter(row => row.role === 'system');
+    if (systems.map(row => textOf(row.content)).join('\n\n') !== system ||
+        rows.some((row, index) => row.role === 'system' && index !== 0)) {
+      throw new Error('contextSnapshot cannot change the system prompt');
+    }
+    for (const row of rows) {
+      if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(row.role)) throw new Error('Invalid contextSnapshot role');
+      if (row.role === 'tool') {
+        if (!pending.delete(row.tool_call_id)) throw new Error('Unmatched contextSnapshot tool result');
+      } else {
+        if (pending.size) throw new Error('Incomplete contextSnapshot tool group');
+        for (const call of row.tool_calls ?? []) {
+          if (row.role !== 'assistant' || !call.id || pending.has(call.id) || !call.function?.name) {
+            throw new Error('Invalid contextSnapshot tool call');
+          }
+          pending.add(call.id);
+        }
+      }
+    }
+    if (pending.size) throw new Error('Incomplete contextSnapshot tool group');
+    const native = session.deriveMessages();
+    const current = native.map(message => this.toWire(message));
+    let prefix = 0;
+    while (prefix < current.length && prefix < rows.length &&
+           JSON.stringify(current[prefix]) === JSON.stringify(rows[prefix])) prefix++;
+    if (prefix === current.length && prefix === rows.length) return;
+    // Node 0 is the protected system head. A native surface replacement hides
+    // the previous context, while the append-only events remain available for
+    // provenance. No tool is dispatched by applying a checkpoint.
+    const surface = session.surface.nodes;
+    const protectedHead = Boolean(system || this.surfaceKinds.get(surface[0]) === 'system/message');
+    let start = protectedHead ? 1 : 0;
+    if (prefix) {
+      const boundary = this.messageNodes.get(native[prefix - 1].id);
+      const index = surface.indexOf(boundary);
+      if (index < 0) throw new Error('Missing contextSnapshot prefix boundary');
+      start = index + 1;
+    }
+    const nodes = surface.slice(start);
+    if (nodes.length) {
+      const message = createDeveloperMessage({ content: [], source: { kind: 'code-agent-context' } });
+      session.append('developer/message', { ...position, message }, {
+        surfaceOp: { op: 'replace', startSeq: nodes[0], endSeq: nodes.at(-1) },
+        sourceEventSeqs: nodes,
+      });
+    }
+    for (const row of rows.slice(prefix)) if (row.role !== 'system') this.append(session, row, position);
+    const retained = new Set(session.deriveMessages().map(message => message.id));
+    for (const id of this.originals.keys()) if (!retained.has(id)) this.originals.delete(id);
+    const liveNodes = new Set(session.surface.nodes);
+    for (const seq of this.surfaceKinds.keys()) if (!liveNodes.has(seq)) this.surfaceKinds.delete(seq);
+    for (const [id, seq] of this.messageNodes) if (!liveNodes.has(seq)) this.messageNodes.delete(id);
   }
 }
 
@@ -86,6 +154,18 @@ export async function runHarness(start, request, signal = new AbortController().
   signal.throwIfAborted();
   const ctx = new Context();
   const messages = new Messages();
+  let pendingProtocolRef;
+  ctx.on('session/event', (_session, event) => {
+    if (event.surfaceOp !== undefined) {
+      messages.surfaceKinds.set(event.seq, event.type);
+      const message = event.type === 'user/message' ? event.data : event.data.message;
+      if (message?.id) messages.messageNodes.set(message.id, event.seq);
+      if (pendingProtocolRef && event.type === 'assistant/message' && event.data.stream?.length) {
+        messages.originals.set(message.id, { ...messages.toWire(message), _protocol_ref: pendingProtocolRef });
+        pendingProtocolRef = undefined;
+      }
+    }
+  });
   let handle;
   let calls = 0;
   let lastTurn = null;
@@ -127,10 +207,17 @@ export async function runHarness(start, request, signal = new AbortController().
         }, options.signal);
         options.signal?.throwIfAborted();
         lastTurn = result;
+        if (result.contextSnapshot !== undefined) {
+          messages.checkpoint(handle.agent.session, result.contextSnapshot, system, currentPosition);
+        }
         for (const context of result.contextMessages ?? []) {
           if (context.role !== 'user' && context.role !== 'developer') throw new Error('contextMessages must contain user or developer messages');
           messages.append(handle.agent.session, context, currentPosition);
         }
+        // Only an opaque identity crosses the pipe. Provider-private protocol
+        // content stays in Python; imported checkpoint messages keep their own
+        // identities and must never be rebound to the current model response.
+        pendingProtocolRef = result.protocolRef;
         let index = 0;
         if (result.text) {
           yield { type: 'block-start', index, blockType: 'text' };

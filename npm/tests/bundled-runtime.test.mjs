@@ -94,6 +94,21 @@ test('bundled manifest takes precedence over Git and uses explicit persistent da
   assert.equal(bundledDataHome({ home: join(directory, 'selected home'), env: { CODE_AGENT_HOME: 'ignored' } }), join(directory, 'selected home'))
 })
 
+test('Rust bundle selects its verified native engine without requiring the JS harness', async t => {
+  const { root, directory } = await fixture(t)
+  const rustHarness = 'rust-agent/plotline-engine.exe'
+  await mkdir(join(root, 'rust-agent'))
+  await writeFile(join(root, rustHarness), 'fixture binary')
+  await writeFile(join(root, 'desktop-runtime.json'), JSON.stringify({ ...manifest, rustHarness }))
+  await rm(join(root, 'code_agent/harness/node/runner.mjs'))
+  const services = new LauncherServices({ root, mode: 'bundled', home: join(directory, 'rust profile'), env: {} })
+  await services.initialize()
+  assert.equal(services.env.CODE_AGENT_RUST_HARNESS, join(root, rustHarness))
+  assert.equal(services.env.CODE_AGENT_HARNESS_NODE_DIR, undefined)
+  await rm(join(root, rustHarness))
+  await assert.rejects(loadBundledRuntime(root), /Rust 智能体内核/)
+})
+
 test('runtime paths survive relocation and never retain the original project location', async t => {
   const { root, directory } = await fixture(t)
   const original = await loadBundledRuntime(root)
@@ -264,13 +279,32 @@ test('bundled update checks official installer releases instead of npm or git', 
     request = args
     return { ok: true, json: async () => ({ tag_name: 'v0.10.3', assets: [{ name: 'Code-agent-Setup-0.10.3.exe', browser_download_url: 'https://github.com/luyiyanyumu/Code-agent/releases/download/v0.10.3/Code-agent-Setup-0.10.3.exe' }] }) }
   } })
-  assert.equal(request[0], 'https://api.github.com/repos/luyiyanyumu/Code-agent/releases/latest')
+  assert.equal(request[0], 'https://api.github.com/repos/luyiyanyumu/Plotline/releases/latest')
   assert.equal(request[1].redirect, 'error')
   assert.equal(report.mode, 'bundled')
   assert.equal(report.available, true)
   assert.equal(report.latest, '0.10.3')
   assert.equal(report.downloadPage, installerReleasePage)
   assert.match(report.downloadUrl, /^https:\/\/github.com\/luyiyanyumu\/Code-agent\/releases\/download\//)
+})
+
+test('split installer updates lead to the release page for the installed edition', async t => {
+  const { root } = await fixture(t)
+  const base = 'https://github.com/luyiyanyumu/Plotline/releases/download/v0.10.8/'
+  const check = names => checkUpdate({ root, fetchImpl: async () => ({ ok: true, json: async () => ({
+    tag_name: 'v0.10.8', assets: names.map(name => ({ name, browser_download_url: base + name })),
+  }) }) })
+  const original = 'Plotline-Setup-0.10.8-win-x64.exe.part01'
+  const rust = 'Plotline-Rust-Setup-0.10.8-win-x64.exe.part01'
+  assert.equal((await check([rust])).available, false)
+  const originalUpdate = await check([rust, original])
+  assert.equal(originalUpdate.downloadUrl, installerReleasePage)
+  assert.match(originalUpdate.message, /Restore-Plotline-Installers\.cmd.*原版/)
+  await writeFile(join(root, 'desktop-runtime.json'), JSON.stringify({ ...manifest, rustHarness: 'rust-agent/plotline-engine.exe' }))
+  assert.equal((await check([original])).available, false)
+  const rustUpdate = await check([original, rust])
+  assert.equal(rustUpdate.downloadUrl, installerReleasePage)
+  assert.match(rustUpdate.message, /Restore-Plotline-Installers\.cmd.*Rust 版/)
 })
 
 test('missing releases, failed checks and foreign installer URLs do not invent an update', async t => {

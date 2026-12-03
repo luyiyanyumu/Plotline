@@ -19,28 +19,36 @@ const expanded = ref({})       // { [dirPath]: true }
 const loading = ref({})        // { [dirPath]: true }
 const error = ref('')
 const selected = ref('')
+const currentPath = computed(() => props.activePath ?? selected.value)
 let generation = 0
 let disposed = false
 const requests = new Map()
 
-function loadDir(path) {
+function loadDir(path, { fresh = false, confirmedChild = null } = {}) {
   const key = path || ''
   if (disposed || !props.projectId) return Promise.resolve()
-  if (requests.has(key)) return requests.get(key)
+  if (!fresh && requests.has(key)) return requests.get(key)
   const version = generation, projectId = props.projectId
-  const current = () => !disposed && version === generation && projectId === props.projectId
+  const current = () => !disposed && version === generation && projectId === props.projectId && requests.get(key) === pending
   loading.value = { ...loading.value, [key]: true }
   error.value = ''
   const pending = Promise.resolve().then(() => api.code.tree(projectId, key)).then(body => {
     if (current()) {
+      const listing = { dirs: body.dirs || [], files: body.files || [], truncated: !!body.truncated }
+      if (listing.truncated && confirmedChild) {
+        const group = confirmedChild.kind === 'dir' ? 'dirs' : 'files'
+        if (!listing[group].some(child => child.path === confirmedChild.path)) {
+          listing[group] = [...listing[group], confirmedChild]
+        }
+      }
       children.value = {
         ...children.value,
-        [key]: { dirs: body.dirs || [], files: body.files || [], truncated: !!body.truncated },
+        [key]: listing,
       }
     }
   }).catch(e => { if (current()) error.value = e.message }).finally(() => {
-    if (requests.get(key) === pending) requests.delete(key)
     if (current()) loading.value = { ...loading.value, [key]: false }
+    if (requests.get(key) === pending) requests.delete(key)
   })
   requests.set(key, pending)
   return pending
@@ -83,7 +91,29 @@ async function refresh() {
   await loadDir('')
 }
 
-defineExpose({ refresh })
+function revealCreated(path, kind = 'file') {
+  const parts = path.split('/')
+  parts.pop()
+  const parent = parts.join('/')
+  const ancestors = ['']
+  for (const part of parts) {
+    const previous = ancestors[ancestors.length - 1]
+    ancestors.push(previous ? previous + '/' + part : part)
+  }
+  const next = { ...expanded.value }
+  for (const dir of ancestors) next[dir] = true
+  expanded.value = next
+  const reads = []
+  for (const [index, dir] of ancestors.entries()) {
+    const childPath = ancestors[index + 1] || path
+    if (dir !== parent && children.value[dir]?.dirs?.some(child => child.path === childPath)) continue
+    const child = { path: childPath, name: childPath.split('/').at(-1), kind: dir === parent ? kind : 'dir' }
+    reads.push(loadDir(dir, { fresh: true, confirmedChild: child }))
+  }
+  return Promise.all(reads)
+}
+
+defineExpose({ refresh, revealCreated })
 
 watch(() => props.projectId, refresh)
 onMounted(refresh)
@@ -114,15 +144,15 @@ function fmtSize(n) {
         :aria-label="`${row.dir ? '文件夹' : '文件'} ${row.name}`" :aria-expanded="row.dir ? !!expanded[row.path] : undefined"
         @keydown.enter.prevent="row.dir ? toggle(row.path) : openFile(row)"
         @keydown.space.prevent="row.dir ? toggle(row.path) : openFile(row)"
-        :class="{ selected: !row.dir && (activePath === null ? selected : activePath) === row.path }"
+        :aria-current="!row.dir && currentPath === row.path ? 'true' : undefined"
         :style="{ paddingLeft: `${6 + row.depth * 12}px` }"
         @click="row.dir ? toggle(row.path) : openFile(row)"
       >
         <span class="caret" :class="{ open: expanded[row.path] }"><UiIcon v-if="row.dir" name="chevron-right" :size="11" /></span>
-        <UiIcon :name="row.dir ? (expanded[row.path] ? 'folder-open' : 'folder') : 'file'" :size="15" class="file-icon" :class="{ folder: row.dir }" />
+        <UiIcon :name="row.dir ? (expanded[row.path] ? 'folder-open' : 'folder') : 'file'" :size="15" class="file-icon" />
         <span class="name" :title="row.path">{{ row.name }}</span>
         <span v-if="row.secret" class="badge secret" title="疑似含密钥：不会被索引，也不会随上下文发给模型">key</span>
-        <span v-else-if="!row.dir" class="size muted">{{ fmtSize(row.size) }}</span>
+        <span v-else-if="!row.dir" class="size">{{ fmtSize(row.size) }}</span>
       </li>
     </ul>
     <div v-if="!rows.length && !loading['']" class="muted loading">（空目录）</div>
@@ -131,17 +161,36 @@ function fmtSize(n) {
 
 <style scoped>
 .tree { display: flex; flex-direction: column; min-height: 0; flex: 1; min-width: 0; }
-.head { display: flex; align-items: center; justify-content: space-between; min-height: 37px; padding: 0 14px; font-size: var(--fs-2xs); color: var(--muted); }
-.title { font-weight: var(--fw-semibold); letter-spacing: .04em; }
-.ghost { display: grid; place-items: center; border: none; background: transparent; width: 25px; height: 25px; min-height: 0; padding: 0; color: var(--muted); }
+.head { display: flex; align-items: center; justify-content: space-between; min-height: 34px; padding: 0 8px 0 14px; font-size: var(--fs-xs); color: var(--text-2); }
+.title { font-weight: var(--fw-semibold); }
+.ghost { display: grid; place-items: center; border: none; background: transparent; width: 26px; height: 26px; min-height: 0; padding: 0; color: var(--muted); }
 .ghost:hover { background: var(--hover); color: var(--text); }
 .rows { list-style: none; margin: 0; padding: 0 6px 12px; overflow: auto; flex: 1; min-height: 0; }
-.row { display: flex; align-items: center; gap: 5px; min-height: 29px; padding: 3px 8px; border-radius: 4px; font-size: var(--fs-sm); cursor: pointer; white-space: nowrap; color: var(--text-2); }
-.row:hover { background: var(--hover); }.row.selected { background: var(--accent-soft); color: var(--accent); box-shadow: inset 2px 0 var(--accent); }
+.row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 27px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+.row:hover { background: var(--hover); color: var(--text); }
+.row[aria-current="true"] {
+  background: var(--ide-selection, var(--accent-soft));
+  color: var(--ide-selection-text, var(--text));
+  font-weight: var(--fw-semibold);
+}
 .row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.caret { width: 11px; display: flex; flex: none; color: var(--muted); transition: transform .12s; }.caret.open { transform: rotate(90deg); }
-.file-icon { flex: none; color: var(--faint); }.file-icon.folder { color: #8b9bb2; }.row.selected .file-icon { color: var(--accent); }
-.name { overflow: hidden; text-overflow: ellipsis; }.size { font-size: var(--fs-2xs); flex: none; margin-left: auto; color: var(--faint); padding-left: 6px; }
+.caret { width: 12px; display: grid; place-items: center; flex: none; color: var(--muted); transition: transform .12s; }
+.caret.open { transform: rotate(90deg); }
+.file-icon { flex: none; color: var(--muted); }
+.row[aria-current="true"] .file-icon { color: inherit; }
+.name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.size { flex: none; margin-left: auto; color: var(--muted); font-size: var(--fs-2xs); font-weight: var(--fw-regular); font-variant-numeric: tabular-nums; }
 .badge.secret { flex: none; margin-left: auto; font-size: var(--fs-2xs); padding: 0 5px; border-radius: 3px; background: var(--warn-soft); color: var(--warn); }
 .error { margin: 4px 10px; padding: 8px; border-radius: 5px; background: var(--err-soft); font-size: var(--fs-xs); color: var(--err); overflow-wrap: anywhere; }
 .loading { padding: 16px; font-size: var(--fs-xs); text-align: center; }

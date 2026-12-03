@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 
 // Real EditorPane + Monaco in Chrome, with in-memory LSP and business lookup. The fixture
 // cannot read a user project, write files, start language servers, or call AI.
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const origin = new URL(process.argv[2] || 'http://127.0.0.1:5175').origin
 const output = path.resolve(process.argv[3] || fileURLToPath(new URL('../.tmp/java-hover-browser', import.meta.url)))
 fs.mkdirSync(output, { recursive: true })
@@ -13,6 +13,8 @@ const checks = [], errors = [], unexpected = [], screenshots = [], observations 
 const source = `package demo;
 
 import org.springframework.web.bind.annotation.RequestParam;
+import org.apache.http.entity.StringEntity;
+import example.tools.Extension;
 
 public class DocumentService implements Repository {
     /** 保存创建时间 setter 的方法名。 */
@@ -125,7 +127,7 @@ Object.assign(state,{pane,active,modeRef:mode,nextTick,files,monaco:ensureMonaco
 Object.defineProperty(state,'editor',{get(){return state.monaco.editor.getEditors().find(editor=>!!editor.getModel())}});
 </script></body></html>`
 
-const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 let failure, page
 try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 930 }, serviceWorkers: 'block' })
@@ -177,6 +179,7 @@ try {
   }
 
   const cases = [
+    { needle: 'import example.tools', word: 'Extension', expected: /导入路径[\s\S]*example\.tools\.Extension/, rejected: /语义尚未解析/, label: 'Unknown dependency still displays its imported type path' },
     { needle: 'public class', word: 'public', expected: /修饰符/, label: 'public is explained as an access modifier' },
     { needle: 'public class', word: 'class', expected: /关键字/, label: 'class has a keyword explanation' },
     { needle: 'public class', word: 'DocumentService', expected: /DocumentService\s*·\s*类(?:\s|$)/, label: 'A class declaration has its class attribute' },
@@ -232,6 +235,18 @@ try {
   assert.match(await drawer.innerText(), /org\.springframework\.web\.bind\.annotation\.RequestParam/)
   assert.match(await drawer.innerText(), /spring-web-6\.2\.19\.jar/)
   checks.push('Full documentation uses the same enriched explanation and preserves server sections')
+  await drawer.getByRole('button', { name: '关闭完整说明' }).click()
+
+  await inspectHover({ needle: 'import org.apache.http.entity', word: 'StringEntity', expected: /可重复读取的 HTTP 消息体/, rejected: /语义尚未解析/, label: 'Apache import has an official summary even when the server returns null' })
+  await shot('java-hover-string-entity.png')
+  await page.keyboard.press('Escape'); await position('import org.apache.http.entity', 'StringEntity')
+  await openFullDocumentation(); await drawer.waitFor()
+  await page.waitForFunction(() => document.querySelector('.documentation-body')?.getAttribute('aria-busy') === 'false')
+  assert.match(await drawer.innerText(), /导入路径[\s\S]*org\.apache\.http\.entity\.StringEntity/)
+  await drawer.locator('.documentation-provenance summary').click()
+  assert.ok(await drawer.locator('a[href$="/org/apache/http/entity/StringEntity.html"]').isVisible())
+  await shot('java-documentation-string-entity.png')
+  checks.push('Full documentation displays the qualified import path and Apache Javadoc link')
   await drawer.getByRole('button', { name: '关闭完整说明' }).click()
 
   await page.keyboard.press('Escape'); await position('public static final String', 'SET_CREATE_TIME')

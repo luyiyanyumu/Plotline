@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // Real production Vue panels and shared host; every API request is intercepted.
-const module = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const module = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const playwright = module.default || module
 const base = process.argv[2] || 'http://127.0.0.1:5175', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || fileURLToPath(new URL('../.tmp/ide-dialogs', import.meta.url)))
@@ -29,7 +29,7 @@ import DialogHost from '/src/components/ui/DialogHost.vue';
 import '/src/style.css';
 createApp({ setup(){ const active = ref('task'); return () => h('div',{class:'fixture'},[h('nav',[['task','任务视图'],['git','Git 视图'],['parallel','并行视图']].map(([key,label])=>h('button',{onClick:()=>active.value=key},label))),h('main',[h(active.value==='task'?TaskPanel:active.value==='git'?SourceControl:ParallelPanel,{projectId:'fixture-project'})]),h(DialogHost)]) } }).mount('#fixture');
 </script><style>html,body,#fixture{margin:0;width:100%;height:100%;}.fixture{max-width:650px;margin:24px auto;display:flex;flex-direction:column;height:calc(100vh - 48px);background:var(--panel);border:1px solid var(--border);border-radius:8px;overflow:hidden;}nav{display:flex;gap:8px;padding:12px;border-bottom:1px solid var(--border);}main{min-height:0;flex:1;overflow:hidden;}@media(max-width:500px){.fixture{margin:0;border-radius:0;height:100vh;}}</style></html>`
-const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await playwright.chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 try {
   const context = await browser.newContext({ viewport: { width: 1160, height: 850 }, serviceWorkers: 'block' })
   await context.route('**/*', async route => {

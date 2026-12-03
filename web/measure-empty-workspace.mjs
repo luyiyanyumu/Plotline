@@ -33,9 +33,9 @@ const server=createServer(async(req,res)=>{
 })
 await new Promise(done=>server.listen(0,'127.0.0.1',done))
 const base=`http://127.0.0.1:${server.address().port}`
-const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'playwright-core')
 const {chromium}=pw.default||pw
-const browser=await chromium.launch({executablePath:process.env.CHROME_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true})
+const browser=await chromium.launch({executablePath:process.env.CHROME_PATH || undefined,headless:true})
 const samples=[],errors=[]
 try{
   for(let index=0;index<sampleCount;index++){

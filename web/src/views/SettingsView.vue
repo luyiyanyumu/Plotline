@@ -1,7 +1,8 @@
 <script setup>
-import { computed, defineAsyncComponent, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../api.js'
 import ExecutionSettings from '../components/settings/ExecutionSettings.vue'
+import GeneralSettings from '../components/settings/GeneralSettings.vue'
 import ToolsView from './ToolsView.vue'
 import { usePreferences } from '../lib/preferences.js'
 import { SETTINGS_GROUPS, SETTINGS_SECTIONS, WORKSPACE_SHORTCUTS, searchSettings } from '../lib/settingsCatalog.js'
@@ -23,17 +24,86 @@ const props = defineProps({
   initialSection: { type: String, default: 'general' },
   initialToolTab: { type: String, default: 'builtin' },
   desktopAvailable: { type: Boolean, default: false },
+  desktopState: { type: Object, default: null },
 })
 const isAdmin = computed(() => props.user?.role === 'admin')
-const emit = defineEmits(['close', 'section-change', 'open-desktop'])
+const accountName = computed(() => props.user?.username || '本地账户')
+const accountInitial = computed(() => Array.from(accountName.value.trim())[0]?.toLocaleUpperCase() || 'P')
+const accountRole = computed(() => isAdmin.value ? '工作区管理员' : props.user?.role === 'user' ? '工作区成员' : '本地工作区')
+const emit = defineEmits(['close', 'section-change', 'open-desktop', 'navigate'])
 const { preferences, updatePreference, resetPreferences, storageError } = usePreferences()
 const sections = SETTINGS_SECTIONS
 const groups = SETTINGS_GROUPS
+// Personal preferences are direct destinations. Other multi-page groups retain
+// their last selected child so returning to configuration never discards a draft.
+const sidebarItems = groups.flatMap(group => group.id === 'workspace'
+  ? group.sections.map(id => sections.find(section => section.id === id))
+  : [group])
 const initialSection = sections.some(item => item.id === props.initialSection) ? props.initialSection : groups.find(group => group.id === props.initialSection)?.sections[0] || 'general'
 const activeSection = ref(initialSection)
 const groupSelections = ref(Object.fromEntries(groups.map(group => [group.id, group.sections.includes(initialSection) ? initialSection : group.sections[0]])))
 const extensionsVisited = ref(activeSection.value === 'extensions')
 const modelsVisited = ref(activeSection.value === 'models')
+const permissionsVisited = ref(activeSection.value === 'permissions')
+const windowPanel = ref(null)
+const searchInput = ref(null)
+const navigation = ref(null)
+let previousFocus = null
+async function syncWindow() {
+  if (props.visible === false) {
+    windowPanel.value?.close()
+    if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true })
+    previousFocus = null
+    return
+  }
+  await nextTick()
+  const panel = windowPanel.value
+  if (props.visible !== false && panel && !panel.open) {
+    previousFocus = globalThis.document?.activeElement
+    panel.showModal()
+    searchInput.value?.focus({ preventScroll: true })
+  }
+}
+function windowKeyboard(event) {
+  // Native dialogs isolate focus. Prevent IDE shortcuts reaching the editor underneath.
+  if (event.isComposing) return
+  if ((event.ctrlKey || event.metaKey) && ['f', ','].includes(event.key.toLowerCase()) && !event.altKey) {
+    event.preventDefault()
+    searchInput.value?.focus({ preventScroll: true })
+    searchInput.value?.select()
+  }
+}
+function cancelWindow(event) {
+  event.preventDefault()
+  if (searchQuery.value) {
+    searchQuery.value = ''
+    searchInput.value?.focus({ preventScroll: true })
+  } else emit('close')
+}
+function searchKeyboard(event) {
+  if (event.isComposing) return
+  if (event.key === 'Escape' && searchQuery.value) {
+    event.preventDefault()
+    searchQuery.value = ''
+  } else if (event.key === 'ArrowDown' && searchResults.value.length) {
+    event.preventDefault()
+    contentPane.value?.querySelector('.search-result')?.focus({ preventScroll: true })
+  } else if (event.key === 'Enter' && searchResults.value.length) {
+    event.preventDefault()
+    selectSection(searchResults.value[0].section, searchResults.value[0].anchor)
+  }
+}
+function navigateCategories(event) {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+  event.preventDefault()
+  const items = [...navigation.value.querySelectorAll('[data-settings-nav]')].filter(item => item.getClientRects().length)
+  const index = items.indexOf(event.target)
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+  items[next]?.focus()
+}
+watch(() => props.visible, syncWindow, { flush: 'post' })
+onMounted(syncWindow)
+onBeforeUnmount(() => { windowPanel.value?.close() })
 const modelAnchor = ref('')
 const modelPanel = ref(null)
 // Load resource screens on first visit and keep their instances while settings are open or hidden.
@@ -47,7 +117,6 @@ const preferenceNotice = ref('')
 const searchResults = computed(() => searchSettings(searchQuery.value))
 const currentSection = computed(() => sections.find(item => item.id === activeSection.value) || sections[0])
 const currentGroup = computed(() => groups.find(group => group.sections.includes(activeSection.value)) || groups[0])
-const currentTabs = computed(() => currentGroup.value.sections.map(id => sections.find(section => section.id === id)))
 function sectionPath(id) {
   const group = groups.find(group => group.sections.includes(id))
   const section = sections.find(section => section.id === id)
@@ -56,16 +125,6 @@ function sectionPath(id) {
 async function selectGroup(id) {
   const group = groups.find(group => group.id === id)
   if (group) await selectSection(groupSelections.value[id] || group.sections[0])
-}
-async function navigateTabs(event) {
-  const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End']
-  if (!keys.includes(event.key)) return
-  event.preventDefault()
-  const tabs = currentTabs.value
-  const index = tabs.findIndex(tab => tab.id === activeSection.value)
-  const nextIndex = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (index + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length
-  await selectSection(tabs[nextIndex].id)
-  contentPane.value?.querySelector(`[id="settings-tab-${tabs[nextIndex].id}"]`)?.focus({ preventScroll: true })
 }
 const shortcuts = WORKSPACE_SHORTCUTS
 const themeOptions = [{ value: 'light', label: '浅色' }, { value: 'dark', label: '深色' }, { value: 'system', label: '跟随系统' }]
@@ -100,6 +159,11 @@ async function selectSection(id, anchor = '') {
   groupSelections.value[groups.find(group => group.sections.includes(id)).id] = id
   if (id === 'extensions') extensionsVisited.value = true
   if (id === 'models') { modelsVisited.value = true; modelAnchor.value = anchor }
+  if (id === 'permissions') permissionsVisited.value = true
+  if (id === 'agents') {
+    if (!teamConfig.value) void loadAgentTeam()
+    if (!teamBudgetConfig.value) void loadAgentTeamBudgets()
+  }
   if (resourceSections.includes(id)) visitedResources.value.add(id)
   refreshResource(resourcePanel)
   emit('section-change', id)
@@ -228,48 +292,70 @@ async function saveAgentTeamBudgets() {
   finally { teamBudgetSaving.value = false }
 }
 
-onMounted(loadAgentTeam)
-onMounted(loadAgentTeamBudgets)
-onMounted(() => { if (activeSection.value === 'system') checkService() })
+onMounted(() => {
+  if (activeSection.value === 'agents') { void loadAgentTeam(); void loadAgentTeamBudgets() }
+  if (activeSection.value === 'system') void checkService()
+})
 </script>
 
 <template>
-  <div class="page settings-page">
-    <header class="settings-header"><div><h1>设置</h1><p>管理工作区偏好、资源与服务。</p></div><div class="settings-header-actions"><span class="access-label"><UiIcon :name="isAdmin ? 'shield' : 'key'" :size="14" />{{ isAdmin ? '管理员' : '服务端配置只读' }}</span><button class="back-to-code" aria-label="返回代码工作区" @click="emit('close')"><UiIcon name="arrow-left" :size="16" /><span>返回代码</span></button></div></header>
+  <Teleport to="body">
+  <dialog ref="windowPanel" class="settings-window" aria-label="设置" @cancel="cancelWindow" @keydown.stop="windowKeyboard">
+  <div class="settings-page">
     <div class="settings-workspace">
       <aside class="settings-sidebar">
-        <div class="settings-search"><UiIcon name="search" :size="16" /><input v-model="searchQuery" type="search" aria-label="搜索设置" placeholder="搜索设置…" @keydown.esc="searchQuery = ''" /></div>
-        <nav aria-label="设置分类"><button v-for="group in groups" :key="group.id" class="settings-nav-item" :class="{ selected: currentGroup.id === group.id && !searchQuery.trim() }" :aria-current="currentGroup.id === group.id && !searchQuery.trim() ? 'page' : undefined" @click="selectGroup(group.id)"><UiIcon :name="group.icon" :size="17" /><span>{{ group.label }}</span></button></nav>
-        <div class="settings-sidebar-note"><span>Code-agent</span><span>你的工作区，你的偏好</span></div>
+        <div class="settings-account">
+          <span class="account-avatar" aria-hidden="true">{{ accountInitial }}</span>
+          <div><strong :title="accountName">{{ accountName }}</strong><span>{{ accountRole }}</span></div>
+        </div>
+        <div class="settings-search">
+          <UiIcon name="search" :size="18" />
+          <input ref="searchInput" v-model="searchQuery" type="search" aria-label="搜索设置" placeholder="搜索设置…" @keydown="searchKeyboard" />
+          <button v-if="searchQuery" class="search-clear" aria-label="清除设置搜索" @click="searchQuery = ''; searchInput?.focus()"><UiIcon name="close" :size="15" /></button>
+        </div>
+        <label class="settings-mobile-category"><span>设置分类</span><select :value="activeSection" @change="selectSection($event.target.value)"><optgroup v-for="group in groups" :key="group.id" :label="group.label"><option v-for="id in group.sections" :key="id" :value="id">{{ sections.find(section => section.id === id)?.label }}</option></optgroup></select></label>
+        <nav ref="navigation" aria-label="设置分类" @keydown="navigateCategories">
+          <div v-for="item in sidebarItems" :key="item.id" class="settings-nav-group" :class="{ 'settings-nav-break': item.id === 'activity' }">
+            <button class="settings-nav-item" data-settings-nav
+              :aria-current="!(item.sections?.length > 1) && activeSection === item.id && !searchQuery.trim() ? 'page' : undefined"
+              :aria-expanded="item.sections?.length > 1 ? currentGroup.id === item.id : undefined"
+              :aria-controls="item.sections?.length > 1 ? 'settings-group-' + item.id : undefined"
+              @click="item.sections ? selectGroup(item.id) : selectSection(item.id)">
+              <UiIcon :name="item.icon" :size="18" /><span>{{ item.label }}</span>
+              <UiIcon v-if="item.sections?.length > 1" name="chevron-right" class="nav-chevron" :size="13" />
+            </button>
+            <div v-if="item.sections?.length > 1" v-show="currentGroup.id === item.id" :id="'settings-group-' + item.id" class="settings-nav-children">
+              <button v-for="id in item.sections" :key="id" data-settings-nav :aria-current="activeSection === id && !searchQuery.trim() ? 'page' : undefined" @click="selectSection(id)">{{ sections.find(section => section.id === id)?.label }}</button>
+            </div>
+          </div>
+        </nav>
       </aside>
+      <header class="settings-header">
+        <h2 id="settings-section-title">{{ searchQuery.trim() ? '搜索结果' : currentSection.label }}</h2>
+        <button class="settings-close" aria-label="关闭设置" title="关闭设置 (Esc)" @click="emit('close')"><UiIcon name="close" :size="20" /></button>
+      </header>
       <section ref="contentPane" class="settings-content" aria-label="设置内容">
         <div class="settings-content-inner">
           <template v-if="searchQuery.trim()">
-            <div class="category-heading"><div><h2>搜索设置</h2><p role="status">找到 {{ searchResults.length }} 项与「{{ searchQuery.trim() }}」相关的设置</p></div></div>
+            <p class="search-summary" role="status">找到 {{ searchResults.length }} 项与「{{ searchQuery.trim() }}」相关的设置</p>
             <div v-if="searchResults.length" class="search-results"><button v-for="item in searchResults" :key="item.section + item.label" class="search-result" @click="selectSection(item.section, item.anchor)"><div><span>{{ sectionPath(item.section) }}</span><strong>{{ item.label }}</strong></div><UiIcon name="chevron-right" :size="16" /></button></div>
             <EmptyState v-else title="没有找到相关设置" description="试试“主题”“模型”“权限”或“字体”。" icon="search" />
           </template>
           <div v-show="!searchQuery.trim()">
-            <div class="category-heading" :class="{ 'has-subsections': currentTabs.length > 1 }"><div><h2>{{ currentGroup.label }}</h2><p>{{ currentSection.description }}</p></div><span class="scope-label">{{ currentSection.scope }}</span></div>
-            <div v-if="currentTabs.length > 1" class="settings-subsections" role="tablist" :aria-label="currentGroup.label + '分类'" @keydown="navigateTabs"><button v-for="tab in currentTabs" :id="'settings-tab-' + tab.id" :key="tab.id" type="button" role="tab" :aria-selected="activeSection === tab.id" aria-controls="settings-active-panel" :tabindex="activeSection === tab.id ? 0 : -1" @click="selectSection(tab.id)">{{ tab.label }}</button></div>
             <p v-if="storageError" class="feedback error" role="alert">{{ storageError }}</p>
             <p v-if="preferenceNotice" class="preference-notice" role="status"><UiIcon name="check" :size="14" />{{ preferenceNotice }}</p>
-            <div id="settings-active-panel" :role="currentTabs.length > 1 ? 'tabpanel' : undefined" :aria-labelledby="currentTabs.length > 1 ? 'settings-tab-' + activeSection : undefined">
+            <div id="settings-active-panel" role="region" aria-labelledby="settings-section-title">
             <section v-show="activeSection === 'general'" aria-label="通用设置">
-              <div class="setting-group"><h3>启动与代码助手</h3>
-                <div id="default-view" class="setting-row"><div><span class="setting-label">起始页面</span><p>启动后直接进入代码工作区。资源与管理功能统一从设置打开。</p></div><span class="subtle-badge">代码工作区</span></div>
-                <div class="setting-row"><div><label for="send-key">发送消息的按键</label><p>应用于代码助手。Shift + Enter 始终换行。</p></div><select id="send-key" :value="preferences.sendKey" @change="setPreference('sendKey', $event.target.value, $event)"><option value="enter">Enter 发送</option><option value="ctrl-enter">Ctrl / ⌘ + Enter 发送</option></select></div>
-              </div>
-              <div class="settings-callout"><UiIcon name="folder" :size="18" /><div><strong>个人偏好与服务配置各自保存</strong><p>外观、编辑器和输入习惯保存在此浏览器。模型、权限和协作配置保存在服务端，可供连接同一服务的工作区使用。</p></div></div>
-              <div class="group-actions"><button class="ghost" @click="resetSection(['sendKey'])">恢复本组默认值</button></div>
+              <GeneralSettings :preferences="preferences" :desktop-available="desktopAvailable" :desktop-state="desktopState"
+                :visible="visible && activeSection === 'general' && !searchQuery.trim()"
+                @preference="setPreference" @reset="resetSection" @navigate="selectSection" @open-desktop="emit('open-desktop')" />
             </section>
 
             <section v-show="activeSection === 'appearance'" aria-label="外观设置">
               <div class="setting-group"><h3>主题与体验</h3>
-                <div id="theme" class="setting-row"><div><span class="setting-label" id="theme-label">主题</span><p>应用于工作区界面与代码编辑器。</p></div><div class="segmented" role="group" aria-labelledby="theme-label"><button v-for="option in themeOptions" :key="option.value" :aria-pressed="preferences.theme === option.value" @click="setPreference('theme', option.value)">{{ option.label }}</button></div></div>
+                <div id="theme" class="theme-setting"><span class="setting-label" id="theme-label">配色主题</span><p>应用于工作区界面与代码编辑器。</p><div class="theme-options" role="group" aria-labelledby="theme-label"><button v-for="option in themeOptions" :key="option.value" class="theme-option" :class="'theme-' + option.value" :aria-pressed="preferences.theme === option.value" @click="setPreference('theme', option.value)"><span class="theme-thumbnail" aria-hidden="true"><span class="theme-title"><i></i><i></i><i></i></span><span class="theme-layout"><span class="theme-rail"></span><span class="theme-code"><i></i><i></i><i></i><i></i></span></span></span><span class="theme-option-label">{{ option.label }}<UiIcon v-if="preferences.theme === option.value" name="check" :size="15" /></span></button></div></div>
                 <div class="setting-row"><div><label for="reduced-motion">减少动态效果</label><p>减少界面动画和过渡，保留必要的状态反馈。</p></div><input id="reduced-motion" class="toggle" type="checkbox" role="switch" :checked="preferences.reducedMotion" @change="setPreference('reducedMotion', $event.target.checked, $event)" /></div>
               </div>
-              <div class="appearance-sample"><div class="sample-heading"><UiIcon name="code" :size="16" /><span>界面预览</span><span class="sample-status">已就绪</span></div><div class="sample-content"><strong>专注你的下一步</strong><p>清晰的层级、柔和的边界，以及适合长时间工作的配色。</p><div><span class="sample-tag">工作区</span><span class="sample-tag">Code-agent</span></div></div></div>
               <div class="group-actions"><button class="ghost" @click="resetSection(['theme', 'reducedMotion'])">恢复本组默认值</button></div>
             </section>
 
@@ -283,9 +369,10 @@ onMounted(() => { if (activeSection.value === 'system') checkService() })
                 <div class="setting-row"><div><label for="editor-line-numbers">行号</label><p>显示绝对行号、相对行号，或隐藏行号。</p></div><select id="editor-line-numbers" :value="preferences.editorLineNumbers" @change="setPreference('editorLineNumbers', $event.target.value, $event)"><option value="on">显示行号</option><option value="relative">相对行号</option><option value="off">隐藏行号</option></select></div>
                 <div class="setting-row"><div><label for="editor-minimap">代码缩略图</label><p>在编辑区右侧显示整个文件的概览。</p></div><input id="editor-minimap" type="checkbox" class="toggle" role="switch" :checked="preferences.editorMinimap" @change="setPreference('editorMinimap', $event.target.checked, $event)" /></div>
                 <div class="setting-row"><div><label for="editor-whitespace">空白字符</label><p>显示空格和制表符，方便检查缩进。</p></div><select id="editor-whitespace" :value="preferences.editorWhitespace" @change="setPreference('editorWhitespace', $event.target.value, $event)"><option value="none">隐藏</option><option value="boundary">仅边界</option><option value="all">全部显示</option></select></div>
+                <div class="setting-row"><div><label for="editor-ai-completion">AI 行内补全</label><p>使用代码助手当前模型，根据光标附近代码生成灰色建议。Tab 接受，Esc 取消；接受后保留为未保存草稿。</p></div><input id="editor-ai-completion" type="checkbox" class="toggle" role="switch" :checked="preferences.editorAiCompletion" @change="setPreference('editorAiCompletion', $event.target.checked, $event)" /></div>
               </div>
               <div class="code-preview"><div><UiIcon name="file-code" :size="15" />Workspace.java <span>字号与缩进预览</span></div><pre :style="{ fontSize: preferences.editorFontSize + 'px', whiteSpace: preferences.editorWordWrap === 'on' ? 'pre-wrap' : 'pre' }">{{ editorPreview }}</pre></div>
-              <div class="group-actions"><button class="ghost" @click="resetSection(['editorFontSize', 'editorTabSize', 'editorWordWrap', 'editorMinimap', 'editorLineNumbers', 'editorWhitespace'])">恢复编辑器默认值</button></div>
+              <div class="group-actions"><button class="ghost" @click="resetSection(['editorFontSize', 'editorTabSize', 'editorWordWrap', 'editorMinimap', 'editorLineNumbers', 'editorWhitespace', 'editorAiCompletion'])">恢复编辑器默认值</button></div>
             </section>
 
             <section v-show="activeSection === 'models'" aria-label="模型与连接设置">
@@ -327,13 +414,13 @@ onMounted(() => { if (activeSection.value === 'system') checkService() })
       </section>
               <div class="settings-callout"><UiIcon name="git-branch" :size="18" /><div><strong>让任务规模与机器能力相匹配</strong><p>更高并发会增加模型请求与本机资源占用。深度控制任务可以继续拆分的层数，并不代表同时运行数量。</p></div></div>
             </section>
-            <section v-show="activeSection === 'permissions'" id="execution-settings" aria-label="执行与权限设置"><ExecutionSettings :user="user" /></section>
+            <section v-show="activeSection === 'permissions'" id="execution-settings" aria-label="执行与权限设置"><ExecutionSettings v-if="permissionsVisited" :user="user" /></section>
             <section v-show="activeSection === 'extensions'" aria-label="工具与扩展设置">
-              <ToolsView v-if="extensionsVisited" ref="toolsPanel" embedded :initial-tab="initialToolTab" />
+              <ToolsView v-if="extensionsVisited" ref="toolsPanel" embedded :initial-tab="initialToolTab" :visible="visible !== false && activeSection === 'extensions' && !searchQuery.trim()" />
               <p class="section-footnote">工具是否开放给某个智能体，还取决于角色和会话权限。</p>
             </section>
             <section v-for="resourceSection in resourceSections" :id="`${resourceSection}-settings`" :key="resourceSection" v-show="activeSection === resourceSection" class="settings-resource" :aria-label="sections.find(section => section.id === resourceSection)?.label" tabindex="-1">
-              <component :is="resourceViews[resourceSection]" v-if="visitedResources.has(resourceSection)" :ref="panel => { resourcePanels[resourceSection] = panel }" :user="user" />
+              <component :is="resourceViews[resourceSection]" v-if="visitedResources.has(resourceSection)" :ref="panel => { resourcePanels[resourceSection] = panel }" :user="user" v-bind="resourceSection === 'knowledge' ? { visible: visible !== false && activeSection === resourceSection && !searchQuery.trim() } : {}" />
             </section>
             <section v-show="activeSection === 'shortcuts'" aria-label="快捷键列表">
               <div id="shortcut-list" class="setting-group shortcut-list"><div v-for="shortcut in shortcuts" :key="shortcut.label" class="shortcut-row"><div><strong>{{ shortcut.label }}</strong><span>{{ shortcut.scope }}</span></div><kbd>{{ shortcut.keys }}</kbd></div><div class="shortcut-row"><div><strong>发送消息</strong><span>可在通用设置中修改</span></div><kbd>{{ preferences.sendKey === 'enter' ? 'Enter' : 'Ctrl / ⌘ + Enter' }}</kbd></div></div>
@@ -355,104 +442,223 @@ onMounted(() => { if (activeSection.value === 'system') checkService() })
       </section>
     </div>
   </div>
+  </dialog>
+  </Teleport>
 </template>
 
 <style scoped>
-.page { min-width: 0; overflow-y: auto; padding: 24px; background: var(--bg, #f4f6f9); }
-.page-content { max-width: 1100px; margin: 0 auto; }
-.panel { min-width: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--panel, #fff); overflow: hidden; }
-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
-.access-label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; }
-.feedback { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid; border-radius: 8px; margin-bottom: 16px; font-size: 12px; }
-.feedback svg { flex: none; }.feedback span { flex: 1; overflow-wrap: anywhere; }
-.feedback.error { background: var(--err-soft); color: var(--err); border-color: var(--border); }.feedback.success { background: var(--ok-soft); color: var(--ok); border-color: var(--border); }
-.err { color: var(--err); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; margin: 0; }
-.active-panel { display: flex; align-items: center; gap: 24px; padding: 16px 20px; margin-bottom: 18px; }
-.active-model { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
-.active-model > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }.active-model strong { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.eyebrow { font-size: 11px; color: var(--muted); }
-.section-icon { height: 36px; width: 36px; display: grid; place-items: center; color: var(--accent); background: var(--accent-soft); border-radius: 9px; flex: none; }
-.status-chip { color: var(--ok); background: var(--ok-soft); font-size: 10px; border-radius: 5px; padding: 4px 7px; flex: none; }
-.active-capacity { display: flex; gap: 32px; padding-left: 24px; border-left: 1px solid var(--border); flex: none; }
-.active-capacity > div { display: flex; flex-direction: column; gap: 5px; }.active-capacity span { color: var(--muted); font-size: 11px; }.active-capacity strong { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.settings-layout { display: grid; grid-template-columns: minmax(260px, .8fr) minmax(0, 1.2fr); gap: 18px; align-items: start; }
-.team-panel { margin-top: 18px; }.team-form { max-width: 760px; }.team-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; }.team-footer button { min-height: 32px; font-size: 12px; padding: 6px 12px; flex: none; }.team-error { display: flex; align-items: center; gap: 10px; margin: 0; padding: 0 18px 16px; color: var(--err); font-size: 12px; }.team-error span { flex: 1; overflow-wrap: anywhere; }.team-success { margin: 10px 0 0; color: var(--ok); font-size: 12px; }
-.section-head { padding: 15px 18px; display: flex; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--border); }.section-head h3 { margin: 0; font-size: 13px; line-height: 1.5; font-weight: 600; }.section-note { font-size: 11px; color: var(--muted); }
-.count { margin-left: 4px; padding: 2px 6px; font-size: 10px; font-weight: 500; background: var(--panel-soft); color: var(--muted); border-radius: 4px; }
-.profile-list { display: flex; flex-direction: column; gap: 10px; padding: 16px; }.profile-card { border: 1px solid var(--border); border-radius: 8px; padding: 12px; min-width: 0; }.profile-card.active { border-color: var(--accent-border); background: var(--panel-soft); }.profile-card.editing { box-shadow: 0 0 0 1px var(--accent-border); }
-.profile-heading { display: flex; align-items: center; gap: 9px; }.provider-icon { width: 30px; height: 30px; border: 1px solid var(--border); background: var(--panel); border-radius: 7px; color: var(--muted); display: grid; place-items: center; flex: none; }.p-main { min-width: 0; flex: 1; }.p-title { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }.p-name { font-weight: 600; font-size: 12px; overflow-wrap: anywhere; }.p-model { display: block; font-size: 11px; color: var(--muted); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.p-badge { padding: 2px 5px; border-radius: 4px; font-size: 10px; background: var(--accent-soft); color: var(--accent); }.p-badge.local { color: var(--ok); background: var(--ok-soft); }
-.profile-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 11px 0 9px; color: var(--muted); font-size: 10px; }.profile-meta > span { display: inline-flex; align-items: center; gap: 5px; }.p-dot { height: 5px; width: 5px; border-radius: 50%; flex: none; }.p-dot.ok { background: #20a16d; }.p-dot.warn { background: #dba43e; }.p-actions { display: flex; gap: 6px; }.p-actions .del { margin-left: auto; }
-.mini { min-height: 28px; padding: 4px 9px; font-size: 11px; white-space: nowrap; }.mini.go { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-border); }.mini.del { color: var(--muted); border-color: transparent; background: transparent; }.mini.del:hover { color: var(--err); background: var(--err-soft); }
-.preset-section { border-top: 1px solid var(--border); padding: 16px; background: var(--panel-soft); }.preset-section h4 { margin: 0 0 10px; font-size: 11px; font-weight: 500; color: var(--muted); }.add-row { display: flex; flex-wrap: wrap; gap: 6px; }.add-row + .add-row { margin-top: 7px; }.add-btn { min-height: 28px; padding: 4px 8px; font-size: 11px; background: var(--panel); color: var(--text-2); }.add-btn:hover { color: var(--accent); border-color: var(--accent-border); }
-.form { padding: 18px; }.form-fields { border: 0; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: 15px; }.field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }.field label { color: var(--text-2); font-size: 12px; font-weight: 500; }.field label > span { margin-left: 4px; color: var(--muted); font-size: 10px; font-weight: 400; }.field label > .key-status { color: var(--ok); }
-.form input,.form select { width: 100%; min-width: 0; font-size: 12px; min-height: 34px; padding: 7px 10px; }.hint { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.6; overflow-wrap: anywhere; }.model-section { display: flex; flex-direction: column; gap: 13px; padding-top: 15px; border-top: 1px solid var(--border); }.model-row { display: flex; align-items: center; gap: 7px; }.model-row input { flex: 1; }.model-row .mini { flex: none; min-height: 34px; }.capacity-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }.capacity-grid input { font-variant-numeric: tabular-nums; }
-.network-field { padding-top: 15px; border-top: 1px solid var(--border); }.actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }.actions button { min-height: 32px; font-size: 12px; padding: 6px 12px; }.autofill-decoy { height: 0; overflow: hidden; margin: -7.5px 0; }.autofill-decoy input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }.loading-state { padding: 25px 16px; text-align: center; color: var(--muted); font-size: 12px; }.profile-error { padding: 16px; display: flex; align-items: center; gap: 8px; color: var(--err); font-size: 12px; }.profile-error span { flex: 1; overflow-wrap: anywhere; }
-@media (max-width: 900px) { .settings-layout { grid-template-columns: minmax(0, 1fr); }.connection-panel { scroll-margin-top: 16px; }.active-panel { gap: 16px; }.active-capacity { gap: 18px; padding-left: 16px; } }
-@media (max-width: 600px) { .page { padding: 18px 14px; }.active-panel { padding: 14px; flex-wrap: wrap; gap: 14px; }.active-model { flex-basis: 100%; }.active-capacity { border-left: 0; border-top: 1px solid var(--border); padding: 12px 0 0; flex: 1; justify-content: space-between; gap: 14px; }.section-head { padding: 14px; }.profile-list,.preset-section,.form { padding: 14px; }.section-note { font-size: 10px; }.access-label { font-size: 10px; } }
-@media (max-width: 380px) { .capacity-grid { grid-template-columns: minmax(0, 1fr); }.section-note { display: none; } }
 
-.settings-page { padding: 0; height: 100%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--panel); }
-.settings-header { flex: none; min-height: 96px; padding: 22px 32px; display: flex; align-items: center; justify-content: space-between; gap: 20px; border-bottom: 1px solid var(--border); }
-.settings-header h1 { margin: 0; font-size: 24px; line-height: 1.4; letter-spacing: -.5px; }
-.settings-header p { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
-.settings-header-actions { display: flex; align-items: center; gap: 18px; }
-.back-to-code { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
-.settings-workspace { flex: 1; min-height: 0; display: grid; grid-template-columns: 210px minmax(0, 1fr); }
-.settings-sidebar { background: var(--panel-soft); border-right: 1px solid var(--border); padding: 22px 14px 18px; display: flex; flex-direction: column; min-height: 0; overflow-y: auto; }
-.settings-search { display: flex; align-items: center; gap: 7px; margin: 0 2px 23px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--panel); color: var(--muted); }
-.settings-search:focus-within { border-color: var(--accent); box-shadow: var(--focus-ring); }
-.settings-search input { min-width: 0; width: 100%; border: 0; padding: 7px 0; background: transparent; font-size: 12px; box-shadow: none; }
-.settings-sidebar nav { display: flex; flex-direction: column; gap: 5px; }
-.settings-nav-item { justify-content: flex-start; gap: 11px; min-height: 40px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--text-2); font-size: 13px; padding: 0 11px; }
-.settings-nav-item.selected { background: var(--panel); color: var(--accent); border-color: var(--border); font-weight: 600; box-shadow: var(--shadow-sm); }
-.settings-sidebar-note { margin-top: auto; padding: 32px 11px 0; display: flex; flex-direction: column; gap: 3px; color: var(--faint); font-size: 10px; }
-.settings-sidebar-note span:first-child { color: var(--muted); font-size: 12px; font-weight: 600; }
-.settings-content { min-width: 0; min-height: 0; overflow-y: auto; padding: 32px 36px 48px; }
-.settings-content-inner { max-width: 980px; margin: 0 auto; }
-.settings-resource { min-width: 0; outline: none; }
-.settings-resource :deep(.page) { padding: 0; margin: 0; min-width: 0; max-width: none; height: auto; flex: initial; overflow: visible; background: transparent; }
-.settings-resource :deep(.page-content) { max-width: none; }
-.settings-resource :deep(.page-header) { justify-content: flex-end; margin-bottom: 20px; }
-.settings-resource :deep(.page-header-copy) { display: none; }
-.category-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 29px; }
-.category-heading h2 { margin: 0; font-size: 21px; font-weight: 600; letter-spacing: -.3px; }
-.category-heading p { margin: 7px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
-.category-heading.has-subsections { margin-bottom: 18px; }
-.settings-subsections { display: flex; gap: 4px; margin-bottom: 24px; border-bottom: 1px solid var(--border); overflow-x: auto; }
-.settings-subsections button { flex: none; min-height: 38px; padding: 0 14px 10px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--muted); font-size: 12px; }
-.settings-subsections button[aria-selected=true] { border-bottom-color: var(--accent); color: var(--accent); font-weight: 600; }
-.settings-subsections button:hover { color: var(--accent); background: var(--accent-soft); }
-.settings-subsections button:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+.settings-window {
+  --settings-gutter: clamp(22px, 1.65vw, 32px);
+  --settings-nav-size: clamp(14px, 1.02vw, 19px);
+  --settings-selection: color-mix(in srgb, var(--text) 6%, var(--panel));
+  width: min(72vw, 1382px);
+  min-width: min(900px, calc(100vw - 44px));
+  height: min(85.2dvh, 1142px);
+  max-width: calc(100vw - 44px);
+  max-height: calc(100dvh - 40px);
+  box-sizing: border-box;
+  padding: 0;
+  margin: auto;
+  overflow: hidden;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: clamp(13px, 1vw, 19px);
+  box-shadow: 0 22px 52px rgb(27 40 56 / 15%), 0 4px 15px rgb(27 40 56 / 7%);
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+:global(html:not([data-theme="dark"]) .settings-window) {
+  --text: #1f2328; --text-2: #434e5b; --muted: #596675;
+  --panel: #fff; --panel-soft: var(--panel); --bg: var(--panel);
+  --border: #dce3e9; --border-strong: #c9d3df;
+  --settings-card-outline: var(--border); --settings-nav-hover: var(--hover);
+  --accent: #0969da; --accent-hover: #075bbf; --accent-soft: #eaf2ff;
+}
+.settings-window::backdrop { background: rgb(109 133 153 / 23%); backdrop-filter: saturate(.58); }
+:global(html[data-theme="dark"] .settings-window::backdrop) { background: rgb(0 0 0 / 45%); }
+.settings-page, .settings-workspace { height: 100%; min-height: 0; }
+.settings-workspace {
+  display: grid;
+  grid-template: "sidebar header" auto "sidebar content" minmax(0, 1fr) / 26% minmax(0, 1fr);
+}
+button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; font-size: 13px; min-height: 32px; border-radius: 7px; }
+.settings-sidebar {
+  grid-area: sidebar;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: clamp(19px, 1.55vw, 30px) clamp(12px, .94vw, 18px) 20px;
+  border-right: 1px solid var(--border);
+  background: var(--panel);
+}
+.settings-account { display: flex; flex: none; gap: clamp(10px, .8vw, 15px); align-items: center; min-width: 0; padding: 0 clamp(7px, .6vw, 12px); }
+.account-avatar {
+  display: grid; place-items: center; flex: none;
+  width: clamp(34px, 2.15vw, 42px); aspect-ratio: 1;
+  border-radius: 50%; background: var(--panel-soft); border: 1px solid var(--border-strong);
+  color: var(--text-2); font-size: clamp(15px, 1.06vw, 20px); font-weight: 600;
+}
+.settings-account > div { display: grid; gap: 2px; min-width: 0; }
+.settings-account strong, .settings-account div > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.settings-account strong { font-size: clamp(14px, .98vw, 18px); font-weight: 600; line-height: 1.4; }
+.settings-account div > span { color: var(--muted); font-size: clamp(12px, .88vw, 16px); line-height: 1.4; }
+.settings-search {
+  flex: none; display: flex; align-items: center; gap: 10px;
+  height: clamp(34px, 2.23vw, 43px); margin-block: clamp(14px, 1vw, 20px);
+  min-width: 0; padding: 0 clamp(10px, .8vw, 16px); border: 1px solid var(--border-strong);
+  border-radius: 9px; background: var(--panel); color: var(--muted);
+}
+.settings-search:focus-within { border-color: color-mix(in srgb, var(--accent) 52%, var(--border-strong)); }
+.settings-search input { width: 100%; min-width: 0; height: 100%; min-height: 0; padding: 0; font-size: clamp(13px, .92vw, 17px); border: 0; background: transparent; color: var(--text); border-radius: 0; box-shadow: none; outline: none; }
+.settings-search input::-webkit-search-cancel-button { -webkit-appearance: none; }
+.search-clear, .settings-close { flex: none; padding: 0; border: 0; background: transparent; color: var(--muted); box-shadow: none; }
+.search-clear { width: 24px; height: 24px; min-height: 24px; }
+.settings-close { width: 32px; height: 32px; min-height: 32px; }
+.settings-close:hover, .search-clear:hover { color: var(--text); background: var(--settings-selection); }
+.settings-sidebar nav { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.settings-nav-group { margin: 0; }
+.settings-nav-break { margin-top: clamp(10px, 1.4vw, 26px); }
+.settings-nav-item {
+  justify-content: flex-start; width: 100%; min-height: clamp(36px, 2.5vw, 48px);
+  padding: 7px clamp(10px, .85vw, 16px); gap: clamp(9px, .7vw, 14px);
+  border: 0; border-radius: 8px; box-shadow: none; background: transparent;
+  text-align: start; color: var(--text); font-size: var(--settings-nav-size); font-weight: 400;
+}
+.settings-nav-item > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.settings-nav-item > svg { color: var(--muted); }
+.settings-nav-item > svg:first-child { width: clamp(17px, 1.12vw, 22px); height: auto; }
+.settings-nav-item:hover, .settings-nav-children button:hover { background: var(--settings-nav-hover, var(--panel-soft)); }
+.settings-nav-item[aria-current="page"], .settings-nav-children button[aria-current="page"] { background: var(--settings-selection); color: var(--text); }
+.settings-nav-item[aria-expanded="true"] .nav-chevron { transform: rotate(90deg); }
+.settings-nav-children { margin: 3px 0 6px 20px; padding-left: 7px; border-left: 1px solid var(--border); }
+.settings-nav-children button { display: flex; width: 100%; justify-content: flex-start; font-weight: 400; text-align: start; min-height: 33px; padding: 5px 12px; border: 0; box-shadow: none; background: transparent; color: var(--text-2); }
+.settings-mobile-category { display: none; }
+.settings-header { grid-area: header; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: clamp(14px, 1.22vw, 24px) calc(var(--settings-gutter) - 6px) clamp(10px, .85vw, 17px) var(--settings-gutter); }
+.settings-header h2 { margin: 0; font-size: clamp(16px, 1.1vw, 21px); line-height: 1.4; font-weight: 600; color: var(--text); }
+.settings-content { grid-area: content; min-width: 0; min-height: 0; padding: clamp(17px, 1.35vw, 26px) var(--settings-gutter) 32px; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; scrollbar-gutter: stable; }
+.settings-content-inner { width: 100%; min-width: 0; }
+.search-summary { margin: 0 0 18px; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
 #settings-active-panel { min-width: 0; }
-.scope-label { margin-top: 5px; padding: 3px 8px; border: 1px solid var(--border); border-radius: 5px; font-size: 10px; color: var(--muted); white-space: nowrap; }
-.setting-group { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin-bottom: 22px; background: var(--panel); }
-.setting-group > h3 { margin: 0; padding: 13px 20px; background: var(--panel-soft); border-bottom: 1px solid var(--border); color: var(--text-2); font-size: 12px; font-weight: 600; }
-.setting-row { display: flex; align-items: center; justify-content: space-between; gap: 28px; padding: 21px 20px; min-width: 0; }
-.setting-row + .setting-row { border-top: 1px solid var(--border); }
+.setting-group { margin-bottom: clamp(24px, 2vw, 40px); min-width: 0; }
+.setting-group > h3 { margin: 0; padding: 0 0 8px; font-size: clamp(14px, 1vw, 18px); line-height: 1.5; font-weight: 600; color: var(--text); }
+.setting-row { display: flex; align-items: center; justify-content: space-between; min-width: 0; gap: 24px; padding: clamp(14px, 1.25vw, 24px) 0; }
 .setting-row > div:first-child { flex: 1; min-width: 0; }
-.setting-row label, .setting-label { color: var(--text); font-size: 13px; font-weight: 500; }
-.setting-row p { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.65; max-width: 520px; }
-.setting-row select { width: 186px; max-width: 100%; flex: none; font-size: 12px; }
-.toggle { appearance: none; width: 36px; min-width: 36px; height: 21px; min-height: 21px; border-radius: 20px; padding: 2px; border: 0; background: var(--border-strong); cursor: pointer; flex: none; position: relative; }
-.toggle::after { content: ''; position: absolute; top: 3px; left: 3px; width: 15px; height: 15px; border-radius: 50%; background: white; box-shadow: 0 1px 3px #0002; transition: transform .15s ease; }
-.toggle:checked { background: var(--accent); }.toggle:checked::after { transform: translateX(15px); }.toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-.segmented { flex: none; display: flex; border: 1px solid var(--border); background: var(--panel-soft); border-radius: 7px; padding: 3px; gap: 3px; }
-.segmented button { min-height: 29px; padding: 0 11px; border: 1px solid transparent; background: transparent; font-size: 12px; color: var(--muted); }
-.segmented button[aria-pressed=true] { background: var(--panel); border-color: var(--border); box-shadow: var(--shadow-sm); color: var(--text); }
-.settings-callout { display: flex; align-items: flex-start; gap: 12px; padding: 16px 18px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft); color: var(--muted); margin: 22px 0; }
-.settings-callout > svg { margin-top: 2px; }.settings-callout strong { font-size: 12px; font-weight: 500; color: var(--text-2); }.settings-callout p { margin: 5px 0 0; font-size: 12px; line-height: 1.8; }
-.group-actions { display: flex; justify-content: flex-end; margin-top: 16px; }.group-actions button { font-size: 11px; }
-.preference-notice { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ok); margin: -12px 0 18px; }
-.appearance-sample { max-width: 540px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--bg); }
-.sample-heading { display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--border); padding: 12px 17px; font-size: 12px; color: var(--text-2); background: var(--panel-soft); }.sample-status { margin-left: auto; color: var(--ok); font-size: 10px; }.sample-content { padding: 24px; }.sample-content strong { font-size: 16px; font-weight: 600; }.sample-content p { color: var(--muted); font-size: 12px; margin: 8px 0 18px; }.sample-tag { display: inline-block; padding: 3px 9px; margin-right: 6px; border-radius: 5px; background: var(--accent-soft); color: var(--accent); font-size: 11px; }
-.code-preview { border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }.code-preview > div { display: flex; gap: 7px; align-items: center; font-size: 12px; padding: 10px 16px; background: var(--panel-soft); color: var(--text-2); border-bottom: 1px solid var(--border); }.code-preview > div span { color: var(--muted); font-size: 10px; margin-left: auto; }.code-preview pre { margin: 0; padding: 20px; line-height: 1.7; overflow-x: auto; color: var(--text); }
-.search-results { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }.search-result { width: 100%; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: var(--panel); justify-content: space-between; text-align: left; padding: 16px 20px; }.search-result:last-child { border-bottom: 0; }.search-result div { display: flex; flex-direction: column; gap: 4px; }.search-result span { color: var(--muted); font-size: 11px; }.search-result strong { font-size: 13px; font-weight: 500; }
-.extension-row { width: 100%; display: flex; align-items: center; justify-content: flex-start; gap: 16px; padding: 22px 20px; background: var(--panel); border: 0; border-radius: 0; white-space: normal; text-align: left; }.extension-row + .extension-row { border-top: 1px solid var(--border); }.extension-row > svg:first-child { color: var(--muted); }.extension-row div { flex: 1; min-width: 0; }.extension-row strong { font-size: 13px; font-weight: 500; }.extension-row p { margin: 5px 0 0; font-size: 12px; color: var(--muted); line-height: 1.6; }.extension-count { font-size: 11px; color: var(--muted); flex: none; }
-.shortcut-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 15px 20px; }.shortcut-row + .shortcut-row { border-top: 1px solid var(--border); }.shortcut-row div { display: flex; flex-direction: column; gap: 3px; }.shortcut-row strong { font-size: 12px; font-weight: 500; }.shortcut-row span { font-size: 10px; color: var(--muted); }.shortcut-row kbd { padding: 3px 7px; border-radius: 5px; border: 1px solid var(--border); background: var(--panel-soft); color: var(--text-2); font-size: 11px; white-space: nowrap; }
-.section-footnote { color: var(--muted); font-size: 11px; line-height: 1.8; }.subtle-badge { font-size: 10px; color: var(--muted); background: var(--panel-soft); border: 1px solid var(--border); border-radius: 5px; padding: 3px 8px; white-space: nowrap; }.diagnostic-links { display: flex; flex-wrap: wrap; gap: 10px; }.diagnostic-links button { font-size: 12px; }
-.team-panel { margin-top: 0; }.team-form { max-width: none; }.team-footer .hint { max-width: 480px; font-size: 11px; }.settings-layout { grid-template-columns: minmax(220px, .8fr) minmax(0, 1.2fr); gap: 18px; }.active-panel { flex-wrap: wrap; gap: 15px; padding: 16px; }.active-capacity { gap: 20px; padding-left: 14px; }.active-model strong { max-width: 240px; }.feedback { overflow-wrap: anywhere; }
-@media (max-width: 1250px) { .settings-content { padding: 28px 24px 40px; }.settings-workspace { grid-template-columns: 188px minmax(0, 1fr); }.scope-label { display: none; }.settings-layout { grid-template-columns: minmax(0, 1fr); }.active-capacity { border-left: 0; padding-left: 0; flex: 1; justify-content: flex-end; }.settings-header { padding: 20px 24px; } }
-@media (max-width: 820px) { .settings-workspace { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }.settings-sidebar { padding: 14px 16px 10px; border-right: 0; border-bottom: 1px solid var(--border); overflow: visible; gap: 10px; }.settings-search { max-width: 360px; margin: 0; }.settings-sidebar nav { flex-direction: row; overflow-x: auto; gap: 4px; padding: 1px 0 4px; }.settings-nav-item { flex: none; min-height: 34px; font-size: 12px; padding: 0 10px; gap: 6px; }.settings-sidebar-note { display: none; }.settings-content { padding: 24px 20px 40px; }.settings-header { min-height: 78px; padding: 16px 20px; }.settings-header h1 { font-size: 21px; }.category-heading { margin-bottom: 22px; }.setting-row { gap: 16px; } }
-@media (max-width: 520px) { .settings-header p { display: none; }.settings-header-actions .access-label { display: none; }.settings-content { padding: 22px 14px 32px; }.setting-row { align-items: flex-start; flex-wrap: wrap; padding: 16px; gap: 12px; }.setting-row > div:first-child { flex-basis: calc(100% - 70px); }.setting-row select { width: 100%; }.setting-group > h3 { padding: 12px 16px; }.settings-header { min-height: 66px; }.category-heading h2 { font-size: 19px; }.segmented { flex-wrap: wrap; }.active-model strong { max-width: 190px; }.extension-row { padding: 17px 14px; gap: 10px; }.extension-count { display: none; }.shortcut-row { padding: 14px; gap: 8px; }.shortcut-row kbd { font-size: 10px; }.team-footer { align-items: flex-start; flex-direction: column; }.team-footer button { align-self: flex-end; }.group-actions { justify-content: flex-start; } }
+.setting-row label, .setting-label { font-size: clamp(14px, .95vw, 18px); font-weight: 550; color: var(--text); }
+.setting-row p, .theme-setting > p { margin: 4px 0 0; color: var(--muted); font-size: clamp(13px, .9vw, 17px); line-height: 1.55; overflow-wrap: anywhere; }
+.setting-row select { width: 190px; flex: none; max-width: 100%; min-height: 34px; font-size: 13px; padding: 6px 30px 6px 10px; border-radius: 8px; }
+.toggle { --track: clamp(38px, 2.84vw, 54px); appearance: none; flex: none; position: relative; width: var(--track); min-width: 0; height: calc(var(--track) / 2); min-height: 0; border-radius: 999px; padding: 0; border: 1px solid var(--border-strong); background: var(--settings-selection); cursor: pointer; }
+.toggle::after { content: ''; position: absolute; inset-block: 2px; left: 2px; width: 52%; border-radius: 999px; background: white; box-shadow: 0 1px 3px #0002; transition: transform .15s ease; }
+.toggle:checked { background: var(--accent); border-color: var(--accent); }.toggle:checked::after { transform: translateX(calc(var(--track) * .48 - 5px)); }
+.toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.settings-callout { display: flex; gap: 10px; align-items: flex-start; padding: 13px 15px; margin: 18px 0; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--muted); }
+.settings-callout > svg { margin-top: 2px; }
+.settings-callout strong { color: var(--text-2); font-size: 12px; font-weight: 500; }
+.settings-callout p { margin: 5px 0 0; line-height: 1.7; font-size: 12px; }
+.group-actions { display: flex; justify-content: flex-end; margin: 14px 0 28px; }
+.group-actions button { font-size: 11px; color: var(--muted); border: 0; background: transparent; padding: 5px 0; }
+.group-actions button:hover { color: var(--accent); }
+.quick-settings { margin-top: 8px; }
+.quick-settings > button { width: 100%; justify-content: flex-start; text-align: left; padding: 12px 8px; gap: 12px; color: var(--muted); background: var(--panel); border: 0; border-bottom: 1px solid var(--border); border-radius: 0; }
+.quick-settings > button:hover { background: var(--hover); }
+.quick-settings button > span { flex: 1; display: grid; gap: 3px; }
+.quick-settings strong { font-size: 12px; font-weight: 500; color: var(--text); }
+.quick-settings small { font-size: 11px; color: var(--muted); }
+.theme-setting { padding: 17px 0 24px; }
+.theme-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 16px; }
+.theme-option { min-width: 0; padding: 7px; flex-direction: column; gap: 10px; border: 1px solid var(--border-strong); background: var(--panel); color: var(--text-2); border-radius: 7px; }
+.theme-option[aria-pressed=true] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); color: var(--accent); }
+.theme-thumbnail { display: block; width: 100%; height: 94px; overflow: hidden; border: 1px solid #dce1e9; border-radius: 4px; background: #fff; }
+.theme-title { display: flex; height: 15px; align-items: center; padding: 0 5px; gap: 3px; border-bottom: 1px solid #e2e6ed; background: #fff; }
+.theme-title i { width: 3px; height: 3px; border-radius: 50%; background: #a6b0bf; }
+.theme-layout { display: flex; height: calc(100% - 15px); }
+.theme-rail { width: 24%; border-right: 1px solid #e2e6ed; background: #fff; }
+.theme-code { flex: 1; padding: 13px 10px; display: flex; flex-direction: column; gap: 6px; }
+.theme-code i { width: 72%; height: 3px; border-radius: 3px; background: #b6c6f5; }
+.theme-code i:nth-child(2) { width: 51%; background: #b4d4c7; margin-left: 7px; }
+.theme-code i:nth-child(3) { width: 68%; margin-left: 7px; }
+.theme-code i:nth-child(4) { width: 36%; background: #d6bfeb; }
+.theme-dark .theme-thumbnail, .theme-dark .theme-title, .theme-dark .theme-rail { background: #252932; border-color: #414752; }
+.theme-system .theme-thumbnail { background: linear-gradient(90deg, #fff 50%, #252932 50%); }
+.theme-system .theme-title { background: linear-gradient(90deg, #fff 50%, #252932 50%); }
+.theme-option-label { display: flex; align-items: center; width: 100%; padding: 0 3px 3px; font-size: 12px; }
+.theme-option-label svg { margin-left: auto; }
+.code-preview { border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.code-preview > div { display: flex; align-items: center; gap: 7px; padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 12px; color: var(--text-2); }
+.code-preview > div span { margin-left: auto; color: var(--muted); font-size: 10px; }
+.code-preview pre { margin: 0; padding: 18px; line-height: 1.7; overflow-x: auto; background: var(--panel); }
+.preference-notice { display: flex; align-items: center; gap: 6px; margin: -12px 0 18px; font-size: 12px; color: var(--ok); }
+.feedback { border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; margin: 0 0 18px; font-size: 12px; overflow-wrap: anywhere; }
+.feedback.error { background: var(--err-soft); color: var(--err); }
+.err { color: var(--err); }
+.search-results { border-top: 1px solid var(--border); }
+.search-result { display: flex; justify-content: space-between; width: 100%; padding: 14px 8px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; text-align: left; background: var(--panel); color: var(--muted); }
+.search-result div { display: grid; gap: 5px; }
+.search-result span { font-size: 11px; color: var(--muted); }.search-result strong { font-size: 13px; font-weight: 500; color: var(--text); }
+.search-result:hover { background: var(--hover); }
+.panel { min-width: 0; margin-bottom: 28px; background: var(--panel); }
+.section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--border); padding: 0 0 11px; }
+.section-head h3 { margin: 0; font-size: 13px; font-weight: 600; }.section-note { color: var(--muted); font-size: 10px; }
+.form { padding: 18px 0 0; }.form-fields { border: 0; padding: 0; margin: 0; min-width: 0; display: grid; gap: 15px; }
+.capacity-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.field { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+.field label { font-size: 12px; color: var(--text); font-weight: 500; }.field input { min-height: 32px; padding: 6px 10px; font-size: 12px; width: 100%; min-width: 0; border-radius: 6px; font-variant-numeric: tabular-nums; }
+.hint { color: var(--muted); margin: 0; font-size: 11px; line-height: 1.7; overflow-wrap: anywhere; }
+.team-footer { margin-top: 18px; display: flex; align-items: center; gap: 18px; justify-content: space-between; }
+.team-footer .hint { max-width: 470px; }.team-footer button { flex: none; }
+.team-error { display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--err); padding-top: 12px; }.team-error span { flex: 1; overflow-wrap: anywhere; }.team-success { font-size: 12px; color: var(--ok); }
+.loading-state { padding: 24px 0; color: var(--muted); font-size: 12px; }
+.shortcut-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 13px 0; border-bottom: 1px solid var(--border); }
+.shortcut-row div { display: grid; gap: 3px; }.shortcut-row strong { font-size: 12px; font-weight: 500; }.shortcut-row span { color: var(--muted); font-size: 11px; }
+.shortcut-row kbd { border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 4px; padding: 3px 6px; font-size: 11px; white-space: nowrap; color: var(--text-2); background: var(--panel); }
+.section-footnote { font-size: 11px; line-height: 1.7; color: var(--muted); }
+.subtle-badge { flex: none; font-size: 11px; color: var(--muted); }
+.desktop-app-settings .hint { margin: 12px 0; }.diagnostic-links { display: flex; gap: 10px; flex-wrap: wrap; }
+.settings-resource { outline: none; min-width: 0; }
+.settings-resource :deep(.page) { padding: 0; margin: 0; min-width: 0; max-width: none; height: auto; flex: initial; overflow: visible; background: var(--panel); }
+.settings-resource :deep(.page-content) { max-width: none; }
+.settings-resource :deep(.page-header) { justify-content: flex-end; margin-bottom: 16px; }.settings-resource :deep(.page-header-copy) { display: none; }
+.settings-resource :deep(.card), .settings-resource :deep(.panel) { background: var(--panel); box-shadow: none; border-radius: 6px; }
+.settings-resource :deep(input), .settings-resource :deep(select), .settings-resource :deep(textarea), .settings-resource :deep(button) { font-size: 12px; border-radius: 6px; }
+.settings-content :deep(.tools-embedded .stats) { padding: 12px 0; background: var(--panel); box-shadow: none; border-radius: 6px; }
+.settings-content :deep(.tools-embedded .stat-value) { font-size: 20px; }
+.settings-content :deep(.tools-embedded .catalog-panel) { border-radius: 6px; box-shadow: none; }
+.settings-content :deep(.tools-embedded .item) { background: var(--panel); }
 
+@media (max-width: 960px) {
+  .settings-window { width: calc(100vw - 40px); height: min(90dvh, 1000px); }
+  .settings-workspace { grid-template-columns: clamp(168px, 25%, 228px) minmax(0, 1fr); }
+  .setting-row { gap: 16px; }
+  .setting-row select { width: 152px; }
+}
+@media (max-width: 740px) {
+  .settings-window { --settings-gutter: 18px; }
+  .capacity-grid { grid-template-columns: 1fr; }
+  .team-footer { flex-wrap: wrap; }
+  .team-footer button { margin-left: auto; }
+  .theme-options { gap: 8px; }
+  .theme-thumbnail { height: 70px; }
+  .theme-code { padding: 12px 6px; }
+}
+@media (max-width: 660px) {
+  .settings-window { --settings-gutter: 16px; width: calc(100vw - 20px); max-width: none; min-width: 0; height: calc(100dvh - 24px); max-height: none; border-radius: 12px; }
+  .settings-workspace { grid-template: "header" auto "sidebar" auto "content" minmax(0, 1fr) / minmax(0, 1fr); }
+  .settings-header { padding: 12px 10px 6px 16px; }
+  .settings-sidebar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(112px, 39%); gap: 8px; border: 0; padding: 0 16px 12px; border-bottom: 1px solid var(--border); }
+  .settings-account, .settings-sidebar nav { display: none; }
+  .settings-search { height: 35px; margin: 0; padding-inline: 9px; }
+  .settings-mobile-category { display: block; min-width: 0; }
+  .settings-mobile-category > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .settings-mobile-category select { display: flex; align-items: center; justify-content: space-between; width: 100%; max-width: 100%; height: 35px; min-height: 35px; padding: 4px 8px; font-size: 13px; border-radius: 8px; }
+  .settings-content { padding-block: 18px 24px; }
+  .setting-row { flex-wrap: wrap; }
+  .setting-row > div:first-child { flex-basis: calc(100% - 66px); }
+  .setting-row select { width: 100%; }
+  .section-head { align-items: flex-start; flex-direction: column; gap: 4px; }
+  .shortcut-row { gap: 8px; }
+  .shortcut-row kbd { font-size: 10px; }
+}
+@media (prefers-reduced-motion: reduce) { .toggle::after { transition: none; } }
 </style>

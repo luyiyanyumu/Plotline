@@ -31,7 +31,15 @@ export function usefulAttributes(symbol) {
     .map(item => ({ 'public（公开）': '公开', 'private（私有）': '私有', 'protected（受保护）': '受保护' })[item] || item))]
 }
 
+export function displayTypeLabel(symbol) {
+  if (symbol.returnType || symbol.typeLabel === '返回类型') return '返回类型'
+  return symbol.typeLabel === '导入路径' ? '导入路径' : '类型'
+}
+
 function leadingDeclaration(document) {
+  if (document.signature?.value && typeof document.signature.value === 'string') {
+    return { declaration: document.signature.value, language: document.signature.language }
+  }
   const base = document.businessBaseSections || document.sections || []
   for (const section of base) {
     if (!section || typeof section.value !== 'string') continue
@@ -62,7 +70,12 @@ export function compactSymbolHover(document) {
   }
   const metadata = []
   const type = text(symbol.returnType || symbol.type, 240)
-  if (type) metadata.push([symbol.returnType || symbol.typeLabel === '返回类型' ? '返回类型' : '类型', code(type).replace(/\|/g, '\\|')])
+  if (type) metadata.push([displayTypeLabel(symbol), code(type).replace(/\|/g, '\\|')])
+  if (symbol.typeExplanation) metadata.push(['类型说明', literal(text(symbol.typeExplanation)).replace(/\|/g, '\\|')])
+  if (Array.isArray(symbol.parameters) && symbol.parameters.length) {
+    const parameters = symbol.parameters.slice(0, 3).map(item => code(text(item.name, 32) + (item.type ? `: ${text(item.type, 48)}` : '')).replace(/\|/g, '\\|'))
+    metadata.push(['参数', parameters.join('、') + (symbol.parameters.length > 3 ? ` 等 ${symbol.parameters.length} 项` : '')])
+  }
   const attributes = usefulAttributes(symbol)
   if (attributes.length) metadata.push(['属性', attributes.map(item => literal(text(item, 64))).join(' · ')])
   if (metadata.length) paragraphs.push(`| | |\n| :--- | :--- |\n${metadata.map(([key, value]) => `| ${key} | ${value} |`).join('\n')}`)
@@ -76,9 +89,10 @@ export function compactSymbolHover(document) {
   }
   const translation = documentationTranslationPresentation(document,
     { missing: !purpose && !!(document.untranslated || symbol.purpose && !prose(symbol.purpose)) })
-  const notice = translation.status === 'pending' ? '正在翻译中文说明，完成后自动更新'
-    : translation.status === 'failed' ? '翻译失败，按 Ctrl+Q 可重试'
-      : translation.status === 'untranslated' ? '尚未翻译，按 Ctrl+Q 可翻译' : ''
+  const progress = translation.progress?.translated ? `已译 ${translation.progress.translated}/${translation.progress.total} 段` : ''
+  const notice = translation.status === 'pending' ? progress ? `${progress}，其余段落翻译中` : '正在翻译中文说明，完成后自动更新'
+    : translation.status === 'failed' ? `${progress ? `${progress}，其余段落` : ''}翻译失败，按 Ctrl+Q 可${translation.canRetry ? '重试' : '查看原文'}`
+      : translation.status === 'untranslated' ? translation.canRetry ? '尚未翻译，按 Ctrl+Q 可翻译' : '尚未翻译，按 Ctrl+Q 可查看原文' : ''
   paragraphs.push(`> ${notice ? literal(notice) + ' · ' : ''}完整说明 ${code('Ctrl+Q')}`)
   return { ...document, contents: hoverMarkdownStrings([{ kind: 'markdown', value: paragraphs.join('\n\n') }]) }
 }

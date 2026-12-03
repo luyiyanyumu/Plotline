@@ -17,7 +17,7 @@ async function tree(props, fetchTree) {
     defineExpose() {}, onMounted() {}, watch() {}, onBeforeUnmount: fn => unmount.push(fn),
     api: { code: { tree: fetchTree } },
   })
-  vm.runInContext(source + '\n;globalThis.subject = { refresh, loadDir, children, loading, error }', context)
+  vm.runInContext(source + '\n;globalThis.subject = { refresh, loadDir, revealCreated, expanded, rows, children, loading, error }', context)
   return { ...context.subject, dispose: () => unmount.forEach(fn => fn()) }
 }
 
@@ -66,5 +66,38 @@ test('manual refresh keeps an older failure from replacing the new tree', async 
     await first
     assert.equal(subject.error.value, '')
     assert.equal(subject.children.value[''].dirs[0].path, 'new-dir')
+  } finally { subject.dispose() }
+})
+
+test('creating a nested file reveals its directory chain and preserves other expanded folders', async () => {
+  const stale = deferred()
+  const calls = []
+  const subject = await tree({ projectId: 'a' }, (_pid, dir) => {
+    calls.push(dir)
+    if (dir === '') return { dirs: [{ path: 'src' }, { path: 'docs' }] }
+    if (dir === 'src') return { dirs: [{ path: 'src/features' }] }
+    if (calls.filter(path => path === dir).length === 1) return stale.promise
+    return { files: [{ path: 'src/features/stock.ts' }] }
+  })
+  try {
+    await subject.refresh()
+    subject.expanded.value = { docs: true }
+    const oldListing = subject.loadDir('src/features')
+    await subject.revealCreated('src/features/stock.ts')
+    stale.resolve({ files: [] })
+    await oldListing
+    assert.equal(calls.filter(dir => dir === '').length, 1)
+    assert.equal(subject.expanded.value.docs, true)
+    assert.equal(subject.rows.value.some(row => row.path === 'src/features/stock.ts'), true)
+  } finally { subject.dispose() }
+})
+
+test('a just-created folder stays visible when its parent listing is truncated', async () => {
+  const subject = await tree({ projectId: 'a' }, () => ({ dirs: [], files: [], truncated: true }))
+  try {
+    await subject.revealCreated('z-last-folder', 'dir')
+    assert.equal(subject.rows.value[0].path, 'z-last-folder')
+    assert.equal(subject.rows.value[0].dir, true)
+    assert.equal(subject.children.value[''].truncated, true)
   } finally { subject.dispose() }
 })

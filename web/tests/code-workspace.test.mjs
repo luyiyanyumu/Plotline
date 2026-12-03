@@ -17,6 +17,7 @@ import { WorkspaceLanguageService } from '../src/lib/workspaceLanguageService.js
 import { createDialogService } from '../src/composables/useDialog.js'
 import { useProjectAgentTeam } from '../src/lib/agentTeam.js'
 import { useProjectConversations } from '../src/composables/useProjectConversations.js'
+import { useComposerAttachments } from '../src/composables/useComposerAttachments.js'
 import { clearSemanticTokens, getJavaTokenTarget, registerTokenBusinessSource, subscribeHoverDocumentationUpdates, withTokenBusiness } from '../src/lib/tokenHover.js'
 import { createBusinessMeaningSource, subscribeBusinessMeaning } from '../src/lib/businessMeaning.js'
 import { usePreferences, editorPreferenceOptions, shouldSendMessage } from '../src/lib/preferences.js'
@@ -24,6 +25,7 @@ import { ideActions, ideActionState, ideCapability, ideKeybinding } from '../src
 import { desktopRuntime, createWorkbenchLeaveGuard } from '../src/lib/desktopRuntime.js'
 import { readIdeLayout, persistIdeLayout } from '../src/lib/ideLayout.js'
 import { flattenIdeCommands } from '../src/lib/ideCommands.js'
+import { MODEL_CHANGE_EVENT, MODEL_REVISION_KEY, readModelRevision } from '../src/lib/modelChangeEvents.js'
 
 const deferred = () => {
   let resolve, reject
@@ -56,7 +58,9 @@ async function component(path, props, api, exports, extra = {}) {
     useIndexRefresh, useFunctionDescriptions, useDialog: () => ({ open: async () => null }), document: { visibilityState: 'visible' },
     useProjectAgentTeam: options => { const scope = effectScope(); unmount.push(() => scope.stop()); return scope.run(() => useProjectAgentTeam(options)) },
     useProjectConversations: options => { const scope = effectScope(); unmount.push(() => scope.stop()); return scope.run(() => useProjectConversations(options)) },
+    useComposerAttachments: getKey => { const scope = effectScope(); unmount.push(() => scope.stop()); return scope.run(() => useComposerAttachments(getKey)) },
     window: { confirm: () => false, addEventListener() {}, removeEventListener() {} }, desktopRuntime, createWorkbenchLeaveGuard, readIdeLayout, persistIdeLayout, flattenIdeCommands,
+    MODEL_CHANGE_EVENT, MODEL_REVISION_KEY, readModelRevision,
     ...extra,
   }, exports)
   return { ...loaded, dispose: async () => { unmount.forEach((fn) => fn()); await nextTick() } }
@@ -67,11 +71,36 @@ const apiFor = (overrides = {}) => ({ code: {
   agentTeam: async (id, tree, conversationId) => ({ lead: { session_id: conversationId || `session-${id}`, role: 'lead', state: 'idle' }, agents: [], limits: { max_depth: 3, max_parallel: 2 }, running: 0, queued: 0 }),
   project: async (id) => project(id), projectSession: async (id) => ({ id: `session-${id}`, permission_mode: 'read-only' }),
   conversations: async id => ({ default_session_id: `session-${id}`, conversations: [{ id: `session-${id}`, kind: 'lead' }] }),
-  projectLsp: async () => ({ servers: [] }), diagnostics: async () => ({ counts: { error: 0, warning: 0 } }),
+  projectLsp: async () => ({ servers: [] }), documentationPrewarm: async () => {},
+  diagnostics: async () => ({ counts: { error: 0, warning: 0 } }),
   indexStatus: async () => ({ briefs: { state: 'idle', revision: 0, coverage_known: false } }),
   ...overrides,
 } })
 const viewExports = 'project, session, file, fileBusy, lspServers, diagnostics, activeTree, selectProject, openFile, refreshDiagnostics, saveFile, promptOpenProject, projectAccess, pickerOpen, openProjectFolder, pickProjectLocation, projectLocationSelection, dismissProjectForm, workbench, documents, editorRef, captureEditor, onEditorChange, closeDocument, closingDocument, finishClose, conflictDialog, resolveConflict, navigation, navigateHistory, onEditorSelection, runCurrent, runDebug, runtimeRef, debugRef, banner, onPatchesChanged, onLanguageEdit, applyLanguageEdit, undoLanguageEdit, languageEditPreview, languageEditUndo'
+
+test('map file links open a tree-scoped readonly preview without replacing main drafts', async () => {
+  const calls = []
+  const view = await component('../src/views/CodeView.vue', { user: { id: 1 } }, fileApi({
+    file: async (pid, path, start, end, options) => {
+      calls.push({ pid, path, options })
+      return { path, text: options?.tree ? 'task-only implementation' : 'main source', sha1: 'baseline', editable: true }
+    },
+  }), viewExports + ', openMapFile, mapCodePreview, closeMapCodePreview')
+  try {
+    const s = view.subject
+    await s.selectProject(project('p')); await s.openFile({ path: 'a.py' })
+    const key = s.file.value.key
+    s.onEditorChange({ key, text: 'unsaved main draft' })
+    assert.equal(await s.openMapFile({ path: 'a.py', line: 7, tree: 'task:one' }), true)
+    assert.equal(s.file.value.key, key)
+    assert.equal(s.file.value.text, 'unsaved main draft')
+    assert.equal(s.mapCodePreview.value.file.text, 'task-only implementation')
+    assert.equal(s.mapCodePreview.value.file.editable, false)
+    assert.equal(s.mapCodePreview.value.tree, 'task:one')
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1).options)), { tree: 'task:one' })
+    s.closeMapCodePreview(); assert.equal(s.mapCodePreview.value, null)
+  } finally { await view.dispose() }
+})
 
 test('a failed old path cannot remain above a healthy cached tab', async () => {
   const view = await component('../src/views/CodeView.vue', { user: { id: 1 } }, fileApi({
@@ -777,6 +806,108 @@ test('review changes refresh background tabs while keeping their later drafts', 
   } finally { await view.dispose() }
 })
 
+test('Git worktree operations reject an unsaved editor snapshot before changing files', async () => {
+  const view = await component('../src/views/CodeView.vue', { user: { id: 1 } }, fileApi(), viewExports + ', beforeGitWorktreeChange')
+  try {
+    const s = view.subject
+    await s.selectProject(project('p')); await s.openFile({ path: 'a.py' })
+    const key = s.file.value.key
+    await assert.rejects(s.beforeGitWorktreeChange({ projectId: 'other' }), /当前项目已变化/)
+    assert.equal(await s.beforeGitWorktreeChange({ projectId: 'p' }), true)
+    s.editorRef.value = { snapshot: () => ({ key, text: 'draft in Monaco' }) }
+    await assert.rejects(s.beforeGitWorktreeChange({ projectId: 'p' }), /1 个未保存的文件/)
+    assert.equal(s.documents.value[0].text, 'draft in Monaco')
+    assert.equal(s.documents.value[0].dirty, true)
+  } finally { await view.dispose() }
+})
+
+test('Git checkout refreshes the tree, map and clean tabs without marking a stale model as a draft', async () => {
+  let disk = 'initial'
+  const reads = [], refreshes = []
+  const view = await component('../src/views/CodeView.vue', { user: { id: 1 } }, fileApi({ file: async (_pid, path) => {
+    reads.push(path)
+    return { path, text: `${disk}:${path}`, sha1: disk, editable: true }
+  } }), viewExports + ', onGitChanged, treeRef, mapRef, activateDocument')
+  try {
+    const s = view.subject
+    await s.selectProject(project('p')); await s.openFile({ path: 'a.py' })
+    const a = s.file.value.key
+    await s.openFile({ path: 'b.py' }); s.activateDocument(a)
+    s.editorRef.value = { snapshot: () => ({ key: a, text: 'initial:a.py' }) }
+    s.treeRef.value = { refresh: () => refreshes.push('tree') }
+    s.mapRef.value = { loadMap: options => refreshes.push(options.keepExpand ? 'map' : 'unexpected') }
+    reads.length = 0
+    await s.onGitChanged({ action: 'fetch' })
+    await s.onGitChanged({ action: 'create', worktree_changed: false })
+    await s.onGitChanged({ action: 'merge', projectId: 'other' })
+    assert.deepEqual(reads, []); assert.deepEqual(refreshes, [])
+
+    disk = 'new branch'
+    await s.onGitChanged({ action: 'checkout', projectId: 'p' })
+    assert.deepEqual(reads, ['a.py', 'b.py'])
+    assert.deepEqual(refreshes, ['map', 'tree'])
+    assert.equal(s.file.value.text, 'new branch:a.py')
+    assert.equal(s.documents.value.find(doc => doc.path === 'b.py').text, 'new branch:b.py')
+    assert.ok(s.documents.value.every(doc => !doc.dirty))
+    s.editorRef.value = null
+  } finally { await view.dispose() }
+})
+
+test('Git branch metadata refresh updates the project label without touching the editor or another project', async () => {
+  const current = { ...project('p'), branch: 'main', base_branch: 'main', git: { branch: 'main' } }
+  const reads = []
+  const view = await component('../src/views/CodeView.vue', { user: { id: 1 } }, fileApi({
+    project: async () => current,
+    file: async (_pid, path) => { reads.push(path); return { path, text: 'saved', sha1: 'initial', editable: true } },
+  }), viewExports + ', onGitChanged')
+  try {
+    const s = view.subject
+    await s.selectProject(current); await s.openFile({ path: 'a.py' })
+    const doc = s.documents.value[0]
+    s.onEditorChange({ key: doc.key, text: 'draft' })
+    await s.onGitChanged({ action: 'rename', projectId: 'other', branch: 'other-name', worktree_changed: false })
+    assert.equal(s.project.value.branch, 'main')
+    await s.onGitChanged({ action: 'rename', projectId: 'p', branch: 'new-name', worktree_changed: false })
+    assert.equal(s.project.value.branch, 'new-name')
+    assert.equal(s.project.value.git.branch, 'new-name')
+    await s.onGitChanged({ action: 'fetch', projectId: 'p', branch: 'HEAD', worktree_changed: false })
+    assert.equal(s.project.value.branch, 'HEAD')
+    assert.equal(s.project.value.git.branch, 'HEAD')
+    assert.equal(s.project.value.base_branch, 'main')
+    assert.deepEqual(reads, ['a.py'])
+    assert.equal(s.documents.value[0], doc)
+    assert.equal(s.file.value.text, 'draft')
+    assert.equal(doc.dirty, true)
+  } finally { await view.dispose() }
+})
+
+test('a superseded Git refresh cannot overwrite a later branch or a draft typed while it ran', async () => {
+  const reads = []
+  let deferReads = false
+  const view = await component('../src/views/CodeView.vue', { user: { id: 1 } }, fileApi({ file: async (_pid, path) => {
+    if (!deferReads) return { path, text: 'initial', sha1: 'initial', editable: true }
+    const read = deferred()
+    reads.push(read)
+    return read.promise
+  } }), viewExports + ', onGitChanged')
+  try {
+    const s = view.subject
+    await s.selectProject(project('p')); await s.openFile({ path: 'a.py' })
+    deferReads = true
+    const checkout = s.onGitChanged({ action: 'checkout' })
+    const merge = s.onGitChanged({ action: 'merge' })
+    s.onEditorChange({ key: s.file.value.key, text: 'new local draft' })
+    reads[0].resolve({ path: 'a.py', text: 'stale checkout', sha1: 'old' })
+    await checkout
+    assert.equal(s.documents.value[0].conflict, null)
+    reads[1].resolve({ path: 'a.py', text: 'latest merge', sha1: 'new' })
+    await merge
+    assert.equal(s.file.value.text, 'new local draft')
+    assert.equal(s.file.value.dirty, true)
+    assert.equal(s.file.value.conflict.file.text, 'latest merge')
+  } finally { await view.dispose() }
+})
+
 test('capturing a model during rapid tab switches updates its own document', async () => {
   const view = await component('../src/views/CodeView.vue', { user: { id: 1 } }, fileApi(), viewExports)
   try {
@@ -894,30 +1025,36 @@ test('an old conflict overwrite cannot dismiss a new project conflict dialog', a
 
 test('late project/session responses cannot overwrite the newly selected project', async () => {
   const oldSession = deferred(), oldLsp = deferred()
+  const documentationProjects = []
   const api = apiFor({
     projectSession: (id) => id === 'old' ? oldSession.promise : Promise.resolve({ id: 'session-new' }),
-    projectLsp: (id) => id === 'old' ? oldLsp.promise : Promise.resolve({ servers: [{ name: 'new-lsp' }] }),
+    projectLsp: (id) => id === 'old' ? oldLsp.promise : Promise.resolve({ servers: [{ name: 'new-lsp' }], max_sessions: 3 }),
+    documentationPrewarm: async id => { documentationProjects.push(id) },
   })
-  const view = await component('../src/views/CodeView.vue', { user: { id: 1 } }, api, viewExports)
+  const view = await component('../src/views/CodeView.vue', { user: { id: 1 } }, api, viewExports + ', lspSessionLimit')
   try {
     const pending = view.subject.selectProject(project('old'))
     view.subject.activeTree.value = 'task:old'
     await view.subject.selectProject(project('new'))
     oldSession.resolve({ id: 'session-old' })
-    oldLsp.resolve({ servers: [{ name: 'old-lsp' }] })
+    oldLsp.resolve({ servers: [{ name: 'old-lsp' }], max_sessions: 1 })
     await pending
     assert.equal(view.subject.project.value.id, 'new')
     assert.equal(view.subject.session.value.id, 'session-new')
     assert.equal(view.subject.lspServers.value[0].name, 'new-lsp')
+    assert.equal(view.subject.lspSessionLimit.value, 3)
     assert.equal(view.subject.activeTree.value, 'main')
+    assert.deepEqual(documentationProjects, ['new'])
   } finally { await view.dispose() }
 })
 
 test('workspace activation completes while Lead, language probing and recovery remain pending', async () => {
-  const lead = deferred(), lsp = deferred(), disk = deferred(), counts = deferred()
+  const lead = deferred(), lsp = deferred(), disk = deferred(), counts = deferred(), documentation = deferred()
+  const documentationProjects = []
   let teamReads = 0, diagnosticsReads = 0
   const view = await component('../src/views/CodeView.vue', { user: { id: 1 } }, apiFor({
     projectSession: () => lead.promise, projectLsp: () => lsp.promise,
+    documentationPrewarm: id => { documentationProjects.push(id); return documentation.promise },
     file: () => disk.promise, diagnostics: () => { diagnosticsReads++; return counts.promise },
     agentTeam: async id => { teamReads++; return { lead: { session_id: `session-${id}`, role: 'lead' }, agents: [] } },
   }), viewExports + ', sessionBusy')
@@ -934,6 +1071,8 @@ test('workspace activation completes while Lead, language probing and recovery r
     assert.equal(s.file.value.needsReload, true)
     assert.equal(teamReads, 0, 'roster waits for canonical Lead instead of racing its creation')
     assert.equal(diagnosticsReads, 1, 'diagnostics start independently of the slow LSP probe')
+    assert.deepEqual(documentationProjects, ['p'])
+    documentation.reject(Object.assign(new Error('fixture access denied'), { status: 403 }))
     disk.resolve({ path: 'visible.py', text: 'original', sha1: 'disk', editable: true })
     counts.resolve({ counts: { error: 2, warning: 1 } })
     lead.resolve({ id: 'session-p', permission_mode: 'read-only' })
@@ -943,6 +1082,7 @@ test('workspace activation completes while Lead, language probing and recovery r
     assert.equal(s.file.value.text, 'my recovered draft')
     assert.equal(s.session.value.id, 'session-p')
     assert.equal(s.diagnostics.value.counts.error, 2)
+    assert.equal(s.banner.value, '')
     assert.equal(teamReads, 1)
   } finally { await view.dispose() }
 })
@@ -1047,15 +1187,21 @@ test('hidden cached workspace pauses recovery, team polling and shortcuts withou
 
 test('a workspace activated while hidden defers its language probing until visible', async () => {
   const props = reactive({ user: { id: 1 }, visible: false })
-  let lspReads = 0
-  const view = await component('../src/views/CodeView.vue', props, apiFor({ projectLsp: async () => { lspReads++; return { servers: [] } } }), viewExports)
+  let lspReads = 0, documentationReads = 0
+  const view = await component('../src/views/CodeView.vue', props, apiFor({
+    projectLsp: async () => { lspReads++; return { servers: [] } },
+    documentationPrewarm: async () => { documentationReads++ },
+  }), viewExports)
   try {
     await view.subject.selectProject(project('p')); await new Promise(setImmediate)
     assert.equal(lspReads, 0)
+    assert.equal(documentationReads, 0)
     props.visible = true; await new Promise(setImmediate)
     assert.equal(lspReads, 1)
+    assert.equal(documentationReads, 1)
     props.visible = false; await nextTick(); props.visible = true; await new Promise(setImmediate)
     assert.equal(lspReads, 1, 'module navigation retains completed probe data')
+    assert.equal(documentationReads, 1, 'module navigation keeps the existing prewarm job')
   } finally { await view.dispose() }
 })
 
@@ -1317,4 +1463,24 @@ test('switching files during lazy import mounts only the newest file', async () 
     assert.equal(created.length, 1)
     assert.equal(created[0].model.path, 'new.py')
   } finally { await pane.dispose() }
+})
+
+test('creating from the structure map reveals only current main-tree paths and keeps the map open', async () => {
+  const view = await component('../src/views/CodeView.vue', { user: { id: 1 } }, fileApi({}), viewExports + ', centerView, treeRef, mapRef, onStructureCreated')
+  try {
+    const s = view.subject
+    await s.selectProject(project('p'))
+    const revealed = [], changed = []
+    s.treeRef.value = { revealCreated: path => revealed.push(path) }
+    s.mapRef.value = { notifyPathsChanged: paths => changed.push(...paths) }
+    s.centerView.value = 'map'
+    const entry = { projectId: 'p', tree: 'main', kind: 'file', path: 'src/note.md' }
+    s.onStructureCreated({ ...entry, projectId: 'previous' })
+    s.onStructureCreated({ ...entry, tree: 'task:other' })
+    s.onStructureCreated({ ...entry, kind: 'dir', path: 'src' })
+    s.onStructureCreated(entry)
+    assert.deepEqual(revealed, ['src', 'src/note.md'])
+    assert.deepEqual(changed, [])
+    assert.equal(s.centerView.value, 'map')
+  } finally { await view.dispose() }
 })

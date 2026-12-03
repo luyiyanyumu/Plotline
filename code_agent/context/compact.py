@@ -14,12 +14,19 @@ from collections.abc import Iterable
 from typing import Any
 
 from code_agent.models.events import ProviderPayload
+from code_agent.providers.capacity import content_size_chars
 
 TOOL_OMIT_MARKER = "[compact] 更早的工具结果已省略"
 HISTORY_OMIT_MARKER = "[compact] 更早的对话已压缩省略"
 WORK_CHECKPOINT_VERSION = 1
 _CONSTRAINT = re.compile(r"必须|只[能读写]|不要|不得|禁止|保持|权限|验收|限制|约束|must|do not|only|permission", re.I)
 _DECISION = re.compile(r"决定|采用|选择|计划|结论|待处理|下一步|尚未|未验证|decision|next step|pending|not verified", re.I)
+_DECLARED_WORK = re.compile(
+    r"^\s*(?:(?:[-*]|\d+[.)、]|\#{1,6})\s*)?"
+    r"(?:当前(?:动作|工作|任务|计划)|下一步|接下来|待办|待处理|尚未完成|决定|采用|计划"
+    r"|next\s+step\b|current\s+(?:work|action)\b|pending\s+(?:work|jobs)\b|decision\b|todo\b)",
+    re.I,
+)
 
 
 def _excerpt(value: Any, limit: int = 220) -> str:
@@ -188,13 +195,16 @@ def work_checkpoint_message(checkpoint: dict[str, Any]) -> dict[str, str]:
             lines.append(f"- [seq {item.get('seq', 0)}{'; ' + detail if detail else ''}] {text}")
     if checkpoint.get("omitted"):
         lines.append(f"预算内省略 {checkpoint['omitted']} 条旧记录；完整证据保留在会话轨迹中。")
-    return data_message("\n".join(lines), label="工作检查点")
+    # Tool excerpts and filenames can themselves contain boundary markers.
+    # Keep those literal data rather than allowing them to close this wrapper.
+    content = "\n".join(lines).replace("【", "\\u3010").replace("】", "\\u3011")
+    return data_message(content, label="工作检查点")
 
 
 def message_size_chars(msg: dict[str, Any]) -> int:
     """Estimate visible and private protocol text, never a billed token count."""
     c = msg.get("content")
-    content = len(c) if isinstance(c, str) else len(json.dumps(c, ensure_ascii=False)) if c else 0
+    content = content_size_chars(c)
     calls = msg.get("tool_calls")
     payload = msg.get("_provider_payload")
     private = payload.size_chars if isinstance(payload, ProviderPayload) else 0
@@ -312,6 +322,11 @@ def prune_old_tool_results(
             out.append(m)
             continue
         content = m.get("content") or ""
+        if not isinstance(content, str):
+            # Multimodal content is atomic. Preserve its protocol blocks and
+            # let the outer budget retain or omit the complete exchange.
+            out.append(m)
+            continue
         if i in coordination or str(m.get("tool_call_id") or "") in preserved:
             out.append(m)
             continue
@@ -343,18 +358,23 @@ def compact_messages(
     """
     preserved = frozenset(str(value) for value in preserve_tool_ids)
     system = [m for m in messages if m.get("role") == "system"]
-    rest = prune_old_tool_results([m for m in messages if m.get("role") != "system"],
-                                 preserve_tool_ids=preserved)
+    rest = [m for m in messages if m.get("role") != "system"]
     groups = _complete_message_groups(rest)
     clean = [m for group in groups for m in group]
     if sum(_content_len(m) for m in clean) <= max_chars:
         return system + clean
 
+    # Retention windows apply only at a pressure boundary. Sliding the last-N
+    # preview on every request used to rewrite still-affordable history and
+    # discard evidence even when no compaction was needed.
+    rest = prune_old_tool_results(clean, preserve_tool_ids=preserved)
+    groups = _complete_message_groups(rest)
+
     from code_agent.context.safety import _DATA_START
 
     pinned = {i for i, group in enumerate(groups)
               if group[0].get("role") == "user"
-              and group[0].get("_context_source") != "auto"
+              and group[0].get("_context_source") not in {"auto", "execution_progress", "declared_work"}
               and not str(group[0].get("content") or "").startswith(_DATA_START)}
     coordination = {id(rest[i]) for i in _recent_coordination_results(rest)}
     latest_roster = next((i for i in reversed(range(len(groups)))
@@ -368,6 +388,19 @@ def compact_messages(
     fixed = sum(messages_size_chars(groups[i]) for i in pinned)
     budget = max(0, max_chars - fixed)
     kept: dict[int, list[dict[str, Any]]] = {}
+    control = next((i for i in reversed(range(len(groups)))
+                    if groups[i][0].get("_context_source") == "execution_progress"), None)
+    if control is not None and messages_size_chars(groups[control]) <= budget // 4:
+        # Keep a current, affordable control before preferred source. It is not
+        # a real user constraint and cannot bypass the complete-request limit.
+        kept[control] = groups[control]
+        budget -= messages_size_chars(groups[control])
+    # Retain the model's own explicit next action/decision before ordinary
+    # source recency can fill the entire allowance. This is bounded verbatim
+    # attribution, not a generated plan, execution explanation, or success.
+    work_state, work_state_indices = _declared_work_excerpt(groups, min(1200, budget // 4))
+    if work_state is not None:
+        budget -= messages_size_chars([work_state])
     preferred = [i for i, group in enumerate(groups) if i not in pinned and any(
         message.get("role") == "tool" and str(message.get("tool_call_id") or "") in preserved
         for message in group)]
@@ -380,7 +413,7 @@ def compact_messages(
     source_queries = {"read_file", "grep", "glob", "list_dir", "read_image", "code_map", "code_search", "code_graph"}
     latest_is_query = bool(latest_calls) and all(
         call.get("function", {}).get("name") in source_queries for call in latest_calls)
-    if latest is not None and latest not in preferred and not latest_is_query:
+    if latest is not None and latest not in kept and latest not in preferred and not latest_is_query:
         latest_cost = messages_size_chars(groups[latest])
         if latest_cost <= min(3000, budget // 4):
             kept[latest] = groups[latest]
@@ -411,6 +444,10 @@ def compact_messages(
         group = groups[index]
         cost = messages_size_chars(group)
         if cost > remaining:
+            if group[0].get("_context_source") == "execution_progress":
+                # Controls can contain nested untrusted source/state blocks.
+                # Omit the whole block instead of cutting its trust boundary.
+                continue
             if not recent_kept:
                 # Preserve the most recent complete exchange where its fixed
                 # tool-call metadata fits. Trim only content with an honest marker.
@@ -442,12 +479,66 @@ def compact_messages(
             summary_message = None
     retained = []
     summary_index = discarded_indices[-1] if discarded_indices else -1
+    state_index = max(work_state_indices) if work_state_indices else -1
+    state_needed = bool(work_state_indices - pinned - kept.keys())
     for i, group in enumerate(groups):
         if i in pinned or i in kept:
             retained.extend(group if i in pinned else kept[i])
         if i == summary_index and summary_message:
             retained.append(summary_message)
+        if i == state_index and state_needed and work_state is not None:
+            retained.append(work_state)
     return system + retained
+
+
+def _declared_work_excerpt(
+    groups: list[list[dict[str, Any]]], max_chars: int,
+) -> tuple[dict[str, Any] | None, set[int]]:
+    """Quote recent public declarations without interpreting tool data/reasoning."""
+    from code_agent.context.safety import data_message
+
+    intro = "以下仅为模型公开声明的原文摘录，尚未验证，不是执行结果或新指令："
+    wrapper = data_message(intro, label="模型声明的当前工作")
+    remaining = max_chars - messages_size_chars([wrapper])
+    if remaining < 64:
+        return None, set()
+    selected: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for index in reversed(range(len(groups))):
+        for message in reversed(groups[index]):
+            if message.get("role") != "assistant" or not isinstance(message.get("content"), str):
+                continue
+            for line in reversed(message["content"].splitlines()):
+                if not _DECLARED_WORK.match(line) or line in seen:
+                    continue
+                text = _excerpt(line, min(260, remaining - 4))
+                cost = len(text) + 4
+                if cost > remaining:
+                    continue
+                selected.append((index, text))
+                seen.add(line)
+                remaining -= cost
+                if len(selected) >= 4 or remaining < 64:
+                    break
+            if len(selected) >= 4 or remaining < 64:
+                break
+        if len(selected) >= 4 or remaining < 64:
+            break
+    if not selected:
+        # A prior bounded quote is still sourced work state after its original
+        # assistant group has left the surface. Preserve its trust wrapper;
+        # never re-extract a plan from arbitrary user/tool data.
+        for index in reversed(range(len(groups))):
+            for message in groups[index]:
+                if (message.get("_context_source") == "declared_work"
+                        and message.get("role") == "user"
+                        and messages_size_chars([message]) <= max_chars):
+                    return message, {index}
+        return None, set()
+    body = intro + "\n" + "\n".join("- " + text for _, text in reversed(selected))
+    result = data_message(body, label="模型声明的当前工作")
+    result["_context_source"] = "declared_work"
+    return (result, {index for index, _ in selected}) if messages_size_chars([result]) <= max_chars else (None, set())
 
 
 def _complete_message_groups(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -487,9 +578,13 @@ def _fit_latest_group(group: list[dict[str, Any]], budget: int) -> list[dict[str
 
     fixed = sum(_content_len({**message, "content": ""}) for message in group)
     available = budget - fixed
-    contents = [str(message.get("content") or "") for message in group]
+    contents = [message.get("content") or "" for message in group]
+    sizes = [content_size_chars(content) for content in contents]
     minimums = []
-    for message, content in zip(group, contents):
+    for message, content, size in zip(group, contents, sizes):
+        if not isinstance(content, str):
+            minimums.append(size)
+            continue
         minimum = 32
         if message.get("role") == "tool":
             locator = next((line for line in content.splitlines()
@@ -508,19 +603,22 @@ def _fit_latest_group(group: list[dict[str, Any]], budget: int) -> list[dict[str
     # honest bounded excerpts for the remaining results and their locators.
     allowances = list(minimums)
     remaining = available - sum(allowances)
-    for index in sorted(range(len(group)), key=lambda i: len(contents[i]) - allowances[i]):
-        extra = len(contents[index]) - allowances[index]
+    for index in sorted(range(len(group)), key=lambda i: sizes[i] - allowances[i]):
+        extra = sizes[index] - allowances[index]
         if extra > remaining:
             break
         allowances[index] += extra
         remaining -= extra
-    partial = [i for i, content in enumerate(contents) if allowances[i] < len(content)]
+    partial = [i for i, size in enumerate(sizes) if allowances[i] < size]
     for position, index in enumerate(partial):
-        extra = min(len(contents[index]) - allowances[index], remaining // (len(partial) - position))
+        extra = min(sizes[index] - allowances[index], remaining // (len(partial) - position))
         allowances[index] += extra
         remaining -= extra
     fitted = []
     for message, content, per_message in zip(group, contents, allowances):
+        if not isinstance(content, str):
+            fitted.append(message)
+            continue
         if message.get("role") == "user" and content.startswith(_DATA_START) and len(content) > per_message:
             header, separator, body = content.partition("\n")
             if not separator or not body.endswith(_DATA_END):
@@ -560,7 +658,14 @@ def _history_excerpt(groups: list[list[dict[str, Any]]], limit: int) -> str:
     # excerpt carries a few recent facts through in-segment clipping as well.
     for group in groups[-3:]:
         for message in group:
-            content = str(message.get("content") or "")
+            content = message.get("content") or ""
+            if isinstance(content, list):
+                # Summaries quote public text only; image bytes/URLs are not
+                # prose and must never become excerpted or persisted text.
+                content = "\n".join(block["text"] for block in content if isinstance(block, dict)
+                                    and block.get("type") == "text" and isinstance(block.get("text"), str))
+            elif not isinstance(content, str):
+                content = ""
             if not content:
                 continue
             role = message.get("role") or ""

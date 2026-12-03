@@ -12,6 +12,14 @@ function escapeAttribute(value) {
   return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
+// Native views use the same editor in an offline, nonce-protected document.
+// The Odoo fixture supplies its own environment, including its mock transport.
+export function nativeDesignBridgeScript(channel, mode, kind) {
+  if (typeof channel !== 'string' || !/^[\w-]{8,160}$/.test(channel) || !['form', 'list'].includes(kind)) return ''
+  const config = JSON.stringify({ channel, mode: mode === 'edit' ? 'edit' : 'acceptance', nativeKind: kind })
+  return `(${createFrontendDesignRuntime.toString()})(${config});`
+}
+
 /** Locate actual HTML tags without changing strings in scripts or comments. */
 function prepareHtml(input) {
   const removals = []

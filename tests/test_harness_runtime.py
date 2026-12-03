@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -36,7 +37,9 @@ def test_official_core_does_not_force_answers_or_shrink_tools(workspace):
             return await super().chat(messages, tools)
 
     provider = Recording(script=[
-        *[OfflineProvider.tool_call_turn("read_file", {"path": "source.txt"}) for _ in range(8)],
+        *[OfflineProvider.tool_call_turn("read_file", {"path": "source.txt", "_approval": {
+            "purpose": "验证合法读取由 Harness 自然调度和结束。", "effects": ["读取临时 source.txt，不修改文件。"],
+        }}) for _ in range(8)],
         OfflineProvider.text_turn("已有证据，可以回答。"),
     ])
     loop = make_loop(workspace, provider, ReadFileTool())
@@ -50,7 +53,10 @@ def test_official_core_does_not_force_answers_or_shrink_tools(workspace):
 
 def test_unknown_tool_has_one_synthetic_receipt_and_can_recover(workspace):
     provider = OfflineProvider(script=[
-        OfflineProvider.tool_call_turn("not_registered", {}),
+        OfflineProvider.tool_call_turn("not_registered", {"_approval": {
+            "purpose": "验证未注册工具返回一次真实不可用记录。",
+            "effects": ["调用合成未知工具，不产生实际文件操作。"],
+        }}),
         OfflineProvider.text_turn("工具不可用，已说明具体阻碍。"),
     ])
     loop = make_loop(workspace, provider)
@@ -77,7 +83,8 @@ def test_native_driver_keeps_long_frames_and_context_notices(workspace):
     }, host))
     assert seen[-1]["content"] == payload
     assert any(message.get("content") == "background tool finished" for message in result["messages"])
-    assert result["harness"]["package"] == "@deepseek-ai/dsh-agent-loop"
+    expected = "plotline-engine" if os.environ.get("CODE_AGENT_RUST_HARNESS") else "@deepseek-ai/dsh-agent-loop"
+    assert result["harness"]["package"] == expected
 
 
 def test_lifecycle_baseexception_and_independent_provider_cancel_propagate():
@@ -110,7 +117,9 @@ def test_cancel_running_python_tool_releases_host_task(workspace):
                 released.set()
 
     async def scenario():
-        loop = make_loop(workspace, OfflineProvider(script=[OfflineProvider.tool_call_turn("read_file", {})]), WaitingRead())
+        loop = make_loop(workspace, OfflineProvider(script=[OfflineProvider.tool_call_turn("read_file", {"_approval": {
+            "purpose": "验证取消正在等待的合成读取。", "effects": ["等待测试释放或取消，不修改项目文件。"],
+        }})]), WaitingRead())
         task = asyncio.create_task(loop.run("read"))
         await asyncio.wait_for(entered.wait(), 5)
         task.cancel()

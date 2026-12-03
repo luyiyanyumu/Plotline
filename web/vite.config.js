@@ -1,19 +1,22 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { readFileSync } from 'node:fs'
+import { monacoInlineCancellationVitePlugin, monacoInlineCancellationEsbuildPlugin } from './build/monacoInlineCancellation.mjs'
 
 // 开发期把 /api 代理到本地后端，生产由 nginx 反代（见根目录 nginx.conf）
 // 目标可用 CODE_AGENT_API_TARGET 覆盖：联调/冒烟时后端常常不在 8765，
 // 否则只能临时改这个文件（或再写一份配置），容易忘了改回来。
 const API_TARGET = process.env.CODE_AGENT_API_TARGET || 'http://127.0.0.1:8765'
-// Pre-bundle the same lightweight Monaco entries used by the workbench. Keep
-// this derived from its static imports so adding an editor feature cannot cause
-// Vite to discover a dependency and reload an unsaved workspace on first use.
-const monacoEntries = [...readFileSync(new URL('./src/lib/monacoRuntime.js', import.meta.url), 'utf8')
-  .matchAll(/(?:import|from)\s+['"](monaco-editor\/[^'"]+)['"]/g)].map(match => match[1])
+// Pre-bundle editor entries and lazy built-in hover adapters alike. Discovering
+// one of these modules on the first hover would otherwise reload an unsaved
+// development workspace. Derive both static and dynamic import paths from the
+// actual workbench modules instead of maintaining a second dependency list.
+const monacoEntries = ['./src/lib/monacoRuntime.js', './src/lib/monacoSetup.js', './src/lib/builtinHover.js'].flatMap(path =>
+  [...readFileSync(new URL(path, import.meta.url), 'utf8')
+    .matchAll(/(?:\bimport\s*(?:\(\s*)?|\bfrom\s*)['"](monaco-editor\/[^'"]+)['"]/g)].map(match => match[1]))
 
 export default defineConfig({
-  plugins: [vue(), {
+  plugins: [monacoInlineCancellationVitePlugin(), vue(), {
     name: 'code-agent-frontend-health',
     configureServer(server) {
       // Health must not wait for HTML transforms, dependency optimization or
@@ -29,6 +32,7 @@ export default defineConfig({
   // Vite 现场重新预构建 → 整页刷新"（那会打断用户当前的选择与编辑状态）
   optimizeDeps: {
     include: [...new Set([...monacoEntries, 'monaco-editor/languages/definitions/html/html'])],
+    esbuildOptions: { plugins: [monacoInlineCancellationEsbuildPlugin()] },
   },
   server: {
     port: 5173,

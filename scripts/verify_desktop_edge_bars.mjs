@@ -36,7 +36,7 @@ try {
   app = spawn(executable, ['--root', root, '--diagnostics-file', diagnostics, '--diagnostics-port', String(debug), '--diagnostics-exit-after-ms', '120000'], { cwd: out, env, windowsHide: true, stdio: 'ignore' })
   const ready = await wait(async () => { const state = await native(); if (state.state === 'failed') throw Error(state.error); return state.state === 'ready' ? state : null }, 'isolated workbench', 50000)
   report.pid = app.pid; report.controllerPid = ready.controllerPid
-  const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+  const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
   browser = await (pw.default || pw).chromium.connectOverCDP(`http://127.0.0.1:${debug}`)
   page = await wait(() => browser.contexts().flatMap(context => context.pages()).find(page => page.url().startsWith(`http://127.0.0.1:${frontend}/`)), 'embedded page')
   page.setDefaultTimeout(15000)

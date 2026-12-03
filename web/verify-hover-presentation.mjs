@@ -9,7 +9,7 @@ const origin = new URL(process.argv[2] || 'http://127.0.0.1:5200').origin
 const output = path.resolve(process.argv[3] || '../.tmp/hover-polish-20261031/browser')
 const baselineOnly = process.argv.includes('--baseline')
 fs.mkdirSync(output, { recursive: true })
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const report = { passed: false, mode: baselineOnly ? 'identity-projection-baseline' : 'compact', checks: [], errors: [], unexpected: [], screenshots: [], measurements: {}, observations: {} }
 const component = await (await fetch(`${origin}/src/components/code/EditorPane.vue`)).text()
 const vue = component.match(/from ["']([^"']*\/vue\.js[^"']*)["']/)?.[1]
@@ -65,7 +65,7 @@ createApp({setup(){return()=>h('div',{id:'app'},[h('header',{class:'fixture-head
 Object.assign(state,{pane,lang,generation,nextTick,monaco:ensureMonaco(),files});Object.defineProperty(state,'editor',{get(){return state.monaco.editor.getEditors().find(e=>e.getModel())}});
 </script></body></html>`
 
-const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 let page
 const checks = report.checks
 try {

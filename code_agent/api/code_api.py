@@ -15,13 +15,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, model_validator
 
 from code_agent.api.deps import CurrentUser, get_current_user
@@ -35,12 +36,57 @@ from code_agent.codeintel.logic import LogicError
 from code_agent.codeintel.parallel import BatchError
 from code_agent.codeintel.paths import ProjectPathError, safe_child
 from code_agent.codeintel.projects import TEMPLATES, ProjectFileNotFoundError, ProjectService
-from code_agent.codeintel.service import FileSaveConflict
+from code_agent.codeintel.service import FileSaveConflict, structure_draft_context
 from code_agent.codeintel.tasks import TaskError
-from code_agent.codeintel.vcs import check_command, probe_repo, run_git
+from code_agent.codeintel.vcs import check_command, git_available, parse_status_v2, run_git
+from code_agent.codeintel.git_branches import (
+    GitBranchError, branch_catalog, branch_operation, branch_state, checkout_branch,
+    git_failure, git_write_lock, redact_git_output, require_clean, require_idle,
+    resolve_ref, text_value, verify_expected, worktree_operation,
+)
+from code_agent.codeintel.git_connection import check_git_connection
 from code_agent.codeintel.work_items import agent_item, project_work_items, task_item, tree_agents
 from code_agent.sessions.manager import SessionClosed
 from code_agent.extensions.jsonrpc_stdio import JsonRpcError
+from code_agent.providers.base import GenerationOptions, generation_options
+
+
+logger = logging.getLogger(__name__)
+
+
+class GitConnectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    interactive: StrictBool = False
+
+
+async def _git_connection_until_disconnect(request: Request, root: Path, *, interactive: bool) -> dict:
+    check = asyncio.create_task(check_git_connection(root, interactive=interactive))
+    stopped = asyncio.Event()
+
+    async def disconnected() -> None:
+        while not stopped.is_set():
+            gone = await request.is_disconnected()
+            if stopped.is_set() or gone:
+                return
+            await asyncio.sleep(0.1)
+
+    watcher = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait({check, watcher}, return_when=asyncio.FIRST_COMPLETED)
+        if check in done:
+            return await check
+        await watcher
+        check.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await check
+        raise HTTPException(499, "Git 连接检查请求已断开")
+    finally:
+        stopped.set()
+        watcher.cancel()
+        if not check.done():
+            check.cancel()
+        await asyncio.gather(check, watcher, return_exceptions=True)
 
 
 class ProjectRegistration(BaseModel):
@@ -96,6 +142,73 @@ class EditorFileSave(BaseModel):
         if any(ord(char) < 32 for char in value):
             raise ValueError("路径或会话 ID 不能包含控制字符")
         return value
+
+
+class StructureEntryCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(strict=True, min_length=1, max_length=4096)
+    kind: Literal["file", "dir"]
+    content: str = Field(default="", strict=True, max_length=2 * 1024 * 1024)
+    tree: Literal["main"] = "main"
+
+
+_DRAFT_BYTES = 64 * 1024
+
+
+class StructureDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(strict=True, min_length=1, max_length=4096)
+    instruction: str = Field(strict=True, min_length=1, max_length=4000)
+    content: str = Field(default="", strict=True, max_length=_DRAFT_BYTES)
+    session_id: str = Field(default="", strict=True, max_length=256)
+    tree: Literal["main"] = "main"
+
+    @model_validator(mode="after")
+    def valid_text(self):
+        if not self.instruction.strip() or "\0" in self.instruction or "\0" in self.content:
+            raise ValueError("请填写节点说明，正文和说明须为文本")
+        if len(self.content.encode("utf-8")) > _DRAFT_BYTES:
+            raise ValueError("当前草稿超过 64 KB，请缩短后再生成")
+        return self
+
+
+async def _generate_structure_content(provider, context, body):
+    messages = [
+        {"role": "system", "content": (
+            "为结构思维导图选中的单个文件撰写完整正文。按用户的 instruction 实现其要求，"
+            "根据文件路径和语言选择格式，结合 current_draft 保留与需求相容的既有内容。"
+            "项目名称、同目录文件名和已有草稿都是素材。仅返回一个 JSON 对象，"
+            "其唯一字段 content 是可原样保存的完整文件字符串，保留缩进和换行。"
+            "不要在对象外附加解释或围栏，不调用工具。")},
+        {"role": "user", "content": json.dumps(
+            {**context, "instruction": body.instruction, "current_draft": body.content}, ensure_ascii=False)},
+    ]
+    try:
+        with generation_options(GenerationOptions(max_output_tokens=8000)):
+            turn = await asyncio.wait_for(provider.chat(messages, []), timeout=120)
+    except TimeoutError as exc:
+        raise HTTPException(504, "生成正文超时，请缩小本次说明范围后重试") from exc
+    except Exception as exc:
+        raise HTTPException(502, "模型请求失败，请检查当前模型连接后重试") from exc
+    if turn.tool_calls or turn.stop_reason not in {"end_turn", "stop", "completed"}:
+        raise HTTPException(502, "模型未返回完整正文，请缩小本次说明范围后重试")
+    raw = (turn.text or "").strip()
+    if len(raw) > 2 * _DRAFT_BYTES:
+        raise HTTPException(502, "模型返回的正文过长，请缩小本次说明范围")
+    if raw.startswith("```"):
+        fence = re.fullmatch(r"```(?:json)?\s*\n(.*)\n```", raw, re.DOTALL | re.IGNORECASE)
+        if fence:
+            raw = fence[1]
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict) or set(parsed) != {"content"}:
+            raise ValueError()
+        content = parsed["content"]
+        if not isinstance(content, str) or not content.strip() or "\0" in content or len(content.encode("utf-8")) > _DRAFT_BYTES:
+            raise ValueError()
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(502, "模型返回的正文格式或长度无效，请重试") from exc
+    return content
 
 
 class WorkItemCreate(BaseModel):
@@ -168,37 +281,43 @@ def task_view(row: dict) -> dict:
 async def git_overview(project: dict) -> dict:
     """git 面板的总览：分支/远端/ahead-behind/改动清单。"""
     root = Path(project["root_path"])
-    info = await probe_repo(root, with_status=True)
+    output_limit = 4 * 1024 * 1024
     overview: dict[str, Any] = {
-        "available": info.git_available,
-        "is_repo": info.is_repo,
-        "branch": info.branch,
-        "remote": info.remote,
-        "head": info.head,
-        "dirty": info.dirty,
-        "error": info.error,
+        "available": git_available(),
+        "is_repo": False,
+        "branch": "",
+        "remote": "",
+        "head": "",
+        "dirty": False,
+        "error": "",
         "changes": [],
         "ahead": 0,
         "behind": 0,
     }
-    if not info.is_repo:
+    if not overview["available"]:
+        overview["error"] = "未安装 git"
         return overview
-    code, out = await run_git(root, ["status", "--porcelain", "--untracked-files=all"])
-    if code == 0:
-        for line in out.splitlines():
-            if len(line) < 3:
-                continue
-            path = line[2:].strip()
-            if not path:
-                continue
-            if " -> " in path:
-                path = path.split(" -> ", 1)[1]
-            overview["changes"].append({"status": line[:2].strip(), "path": path.replace("\\", "/")})
-    code, out = await run_git(root, ["rev-list", "--left-right", "--count", "@{upstream}...HEAD"])
-    if code == 0 and out:
-        parts = out.split()
-        if len(parts) == 2:
-            overview["behind"], overview["ahead"] = int(parts[0] or 0), int(parts[1] or 0)
+    try:
+        # One status snapshot supplies changes, conflicts, HEAD and tracking counts.
+        # --no-optional-locks keeps a background refresh from writing the index.
+        (code, output), (dir_code, git_dir), (remote_code, remote) = await asyncio.gather(
+            run_git(root, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--ahead-behind", "--untracked-files=all", "-z"], max_output=output_limit),
+            run_git(root, ["rev-parse", "--absolute-git-dir"]),
+            run_git(root, ["remote", "get-url", "origin"]),
+        )
+    except (OSError, asyncio.TimeoutError) as exc:
+        overview["error"] = f"{type(exc).__name__}: {exc}"
+        return overview
+    if code != 0 or dir_code != 0:
+        overview["error"] = redact_git_output(output or git_dir)[:800] or "无法读取 Git 工作区状态"
+        return overview
+    overview["is_repo"] = True
+    if len(output) >= output_limit:
+        raise ValueError("Git 改动清单超过显示上限，请减少未跟踪的生成文件后刷新")
+    overview.update(parse_status_v2(output))
+    operation = worktree_operation(Path(git_dir))
+    overview.update({"operation": operation, "merge_in_progress": operation == "merge",
+                     "remote": redact_git_output(remote) if remote_code == 0 else ""})
     return overview
 
 def _err(exc: Exception) -> HTTPException:
@@ -212,6 +331,8 @@ def _err(exc: Exception) -> HTTPException:
         return HTTPException(status_code=422, detail=str(exc))
     if isinstance(exc, SessionClosed):
         return HTTPException(status_code=409, detail=str(exc))
+    if isinstance(exc, GitBranchError):
+        return HTTPException(status_code=exc.status, detail=redact_git_output(str(exc)))
     if isinstance(exc, TeamError):
         return HTTPException(status_code=409, detail=str(exc))
     # 任务/批次的领域错误都是"用户做了一件当前状态不允许的事"：
@@ -253,6 +374,9 @@ def mount_code_api(
     from code_agent.api.frontend_design_api import mount_frontend_design_api
     app.state.frontend_design = mount_frontend_design_api(app, service=service, intel=intel)
 
+    from code_agent.api.inline_completion_api import mount_inline_completion_api
+    app.state.inline_completion = mount_inline_completion_api(app, service=service, manager=manager)
+
     def _tree_owned(user: CurrentUser, project_id: str, tree: str = "main") -> dict:
         project = _owned(user, project_id)
         if tree == "main":
@@ -273,6 +397,14 @@ def mount_code_api(
         if intel is None:
             raise HTTPException(status_code=503, detail="代码情报服务未启用")
         return intel
+
+    def _refresh_hover_documentation(project: dict, *, check_only: bool = False) -> None:
+        if lsp is None:
+            return
+        try:
+            lsp.refresh_documentation(project, tree_id="main", check_only=check_only)
+        except Exception:
+            logger.exception("无法调度悬停说明刷新：%s", project["id"])
 
     def _kinds(raw: str | None) -> list[str] | None:
         if not raw:
@@ -390,11 +522,11 @@ def mount_code_api(
     def project_session(
         project_id: str, body: dict[str, Any] | None = None, user: CurrentUser = Depends(get_current_user)
     ) -> dict:
-        """取（或建）项目主会话。默认只读——写代码需要显式打开项目开关（P4 前为直改）。"""
+        """取（或建）项目主会话；完全权限跟随默认值，其他档位默认只读。"""
         body = body or {}
         if "loop_mode" in body:
             raise HTTPException(status_code=422, detail="循环模式设置已移除，请更新客户端")
-        requested = str(body.get("permission_mode") or "read-only")
+        requested = str(body["permission_mode"] or "read-only") if "permission_mode" in body else None
         try:
             project = _owned(user, project_id)
             if requested == "workspace-write" and not bool(project.get("allow_direct_write")):
@@ -441,10 +573,12 @@ def mount_code_api(
         path: str,
         start: int | None = None,
         end: int | None = None,
+        tree: str = Query("main", pattern=r"^(?:main|task:[A-Za-z0-9_-]{1,96})$"),
         user: CurrentUser = Depends(get_current_user),
     ) -> dict:
         try:
-            return service.read_file(_owned(user, project_id), path, start, end)
+            result = service.read_file(_tree_owned(user, project_id, tree), path, start, end)
+            return result if tree == "main" else {**result, "editable": False, "tree": tree}
         except Exception as exc:  # noqa: BLE001
             raise _err(exc) from exc
 
@@ -480,6 +614,56 @@ def mount_code_api(
         except Exception as exc:  # noqa: BLE001
             raise _err(exc) from exc
 
+    @app.post("/api/v1/code/projects/{project_id}/entries/draft")
+    async def draft_structure_entry(
+        project_id: str, body: StructureDraftRequest, response: Response, tree: Literal["main"] = "main",
+        user: CurrentUser = Depends(get_current_user),
+    ) -> dict:
+        try:
+            project = _tree_owned(user, project_id, tree)
+            if body.session_id:
+                meta = manager.get_meta(body.session_id, user.user_id)
+                if not meta or meta.get("project_id") != project_id:
+                    raise KeyError("会话不存在或不属于本项目")
+                if meta.get("status") != "active":
+                    raise HTTPException(409, "该会话已关闭，请选择活动会话")
+            context = await asyncio.to_thread(structure_draft_context, service, project, body.path)
+            try:
+                router = manager.model_directory.router_for(body.session_id) if body.session_id else manager.router
+                provider = router.resolve_default()
+            except Exception as exc:
+                raise HTTPException(503, "当前模型不可用，请检查模型设置") from exc
+            if getattr(provider, "name", "") == "offline":
+                raise HTTPException(503, "当前为离线模型，请选择可用模型后生成正文")
+            response.headers["Cache-Control"] = "no-store"
+            return {"path": context["path"], "content": await _generate_structure_content(provider, context, body)}
+        except FileExistsError as exc:
+            raise HTTPException(409, "该位置已有同名文件或文件夹") from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _err(exc) from exc
+
+    @app.post("/api/v1/code/projects/{project_id}/entries", status_code=201)
+    async def create_structure_entry(
+        project_id: str, body: StructureEntryCreate, tree: Literal["main"] = "main",
+        user: CurrentUser = Depends(get_current_user),
+    ) -> dict:
+        try:
+            project = _tree_owned(user, project_id, tree)
+            result = await asyncio.to_thread(_intel().create_entry, project, body.path, body.kind, body.content)
+            if body.kind == "file":
+                _refresh_hover_documentation(project)
+            return result
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail="该位置已有同名文件或文件夹") from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="没有权限在该目录下创建文件或文件夹") from exc
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _err(exc) from exc
+
     @app.put("/api/v1/code/projects/{project_id}/file")
     async def save_project_file(
         project_id: str, body: EditorFileSave, user: CurrentUser = Depends(get_current_user)
@@ -493,7 +677,10 @@ def mount_code_api(
         try:
             project = _owned(user, project_id)
             handle = _intel()
-            return await handle.save_file(project, body.path, body.content, body.expected_sha1, body.session_id)
+            result = await handle.save_file(project, body.path, body.content, body.expected_sha1, body.session_id)
+            if result["changed"]:
+                _refresh_hover_documentation(project)
+            return result
         except FileSaveConflict as exc:
             raise HTTPException(status_code=409, detail=exc.detail) from exc
         except HTTPException:
@@ -708,7 +895,7 @@ def mount_code_api(
             raise _err(exc) from exc
 
     @app.get("/api/v1/code/projects/{project_id}/diagnostics")
-    def project_diagnostics(
+    async def project_diagnostics(
         project_id: str,
         tree: str = "main",
         path: str = "",
@@ -721,11 +908,21 @@ def mount_code_api(
 
         地图只画角标（计数），消息体走这里——两者分开是为了让地图载荷保持小。
         """
-        try:
-            return _intel().diagnostics(
-                _owned(user, project_id), tree_id=tree, path=path or None,
+        def read_diagnostics() -> tuple[dict, dict]:
+            handle = _intel()
+            project = _owned(user, project_id)
+            result = handle.diagnostics(
+                project, tree_id=tree, path=path or None,
                 severity=severity, limit=max(1, min(int(limit), 1000)), details=details,
             )
+            return project, result
+
+        try:
+            project, result = await asyncio.to_thread(read_diagnostics)
+            _intel().touch(project_id)
+            if tree == "main":
+                _refresh_hover_documentation(project, check_only=True)
+            return result
         except Exception as exc:  # noqa: BLE001
             raise _err(exc) from exc
 
@@ -779,6 +976,8 @@ def mount_code_api(
             raise HTTPException(503, "LSP 代理未启用")
         try:
             project = _tree_owned(user, project_id, tree)
+            if intel is not None:
+                intel.touch(project_id)
             return lsp.start_documentation_prewarm(project, tree_id=tree)
         except Exception as exc:
             raise _err(exc) from exc
@@ -792,6 +991,7 @@ def mount_code_api(
         LspManager 里维护，这里只做鉴权、路由与错误包装。
         """
         from code_agent.api.deps import get_ws_user
+        from code_agent.codeintel.lsp import LspCapacityError
 
         user = get_ws_user(websocket)
         if user is None:
@@ -818,6 +1018,12 @@ def mount_code_api(
             return
         try:
             session = await lsp.session_for(project, lang, tree_id=tree, server_id=server_id)
+        except LspCapacityError as exc:
+            await websocket.send_json({"jsonrpc": "2.0", "method": "code-agent/error", "params": {
+                "code": "capacity", "message": str(exc), "reconnect": True,
+            }})
+            await websocket.close(code=1013, reason="lsp capacity")
+            return
         except Exception as exc:  # noqa: BLE001 —— 启动失败要如实告诉前端（含安装提示）
             from code_agent.codeintel.lsp_localization import localize_notification
             failure = await localize_notification(lsp.documentation_translator,
@@ -1425,11 +1631,109 @@ def mount_code_api(
         except Exception as exc:  # noqa: BLE001
             raise _err(exc) from exc
 
+    @app.post("/api/v1/code/projects/{project_id}/git/connection")
+    async def git_connection(
+        project_id: str, body: GitConnectionRequest, request: Request, user: CurrentUser = Depends(get_current_user)
+    ) -> dict:
+        """显式检查 origin 读取连接；可选原生认证，不重放任何 Git 写操作。"""
+        try:
+            project = _owned(user, project_id)
+            return await _git_connection_until_disconnect(request, Path(project["root_path"]), interactive=body.interactive)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise _err(exc) from exc
+
+    @contextlib.contextmanager
+    def _main_tree_maintenance(project: dict, user_id: str):
+        """Reserve the managed main tree, including legacy runtimes with live jobs.
+
+        ProjectTeam already checks this key before dispatch and direct runs. Keep
+        it reserved across awaited Git operations; an idle snapshot alone races
+        with the next agent turn. External terminals are outside this reservation.
+        """
+        team = getattr(manager, "agent_team", None)
+        key = (project["id"], "main")
+        lock = team._lock if team is not None else contextlib.nullcontext()
+        with lock:
+            if team is not None and key in team._task_operations:
+                raise GitBranchError("项目工作区正在进行其他操作，请等待完成后重试", 409)
+            db = manager.session_repo.db
+            members = db.query_all(
+                "SELECT session_id,state FROM project_agents WHERE project_id=? AND user_id=? AND tree_id IN ('','main')",
+                (project["id"], user_id),
+            )
+            if any(row["state"] in {"queued", "running", "waiting"} for row in members):
+                raise GitBranchError("项目仍有智能体执行、排队或等待审批，请先停止或等待任务结束后再操作 Git", 409)
+            sessions = db.query_all(
+                "SELECT id FROM sessions WHERE project_id=? AND user_id=? AND tree_id IN ('','main')",
+                (project["id"], user_id),
+            )
+            ids = {row["id"] for row in sessions} | {row["session_id"] for row in members}
+            runtimes = dict(getattr(manager, "_runtimes", {}))
+            normalize = lambda value: os.path.normcase(os.path.abspath(str(value)))
+            root_key = normalize(project["root_path"])
+            # Old sessions can outlive project/member metadata. Their shell jobs
+            # must settle too, even when the model itself has already returned.
+            ids.update(sid for sid, runtime in runtimes.items()
+                       if getattr(runtime, "workspace", None) is not None and normalize(runtime.workspace) == root_key)
+            for sid in ids:
+                runtime = runtimes.get(sid)
+                approval = getattr(runtime, "pending_approval", None)
+                jobs = getattr(runtime, "jobs", None)
+                pending = [getattr(team, field, {}).get(sid) for field in ("_starts", "_executions")]
+                if (any(task is not None and not task.done() for task in pending)
+                        or getattr(runtime, "busy", False) or (callable(approval) and approval())
+                        or (jobs is not None and any(not job.settled for job in jobs.list(sid)))):
+                    raise GitBranchError("项目仍有执行、待审批命令或后台作业，请先停止或等待任务结束后再操作 Git", 409)
+            if team is not None:
+                team._task_operations.add(key)
+        try:
+            yield
+        finally:
+            if team is not None:
+                with team._lock:
+                    team._task_operations.discard(key)
+
+    @contextlib.asynccontextmanager
+    async def _git_mutation(project: dict, user_id: str, *, reserve: bool = True):
+        async with git_write_lock(Path(project["root_path"])):
+            with _main_tree_maintenance(project, user_id) if reserve else contextlib.nullcontext():
+                yield
+
+    async def _git_result(project: dict, code: int, output: str, action: str, message: str, *, scan: bool = False) -> dict:
+        result = {"ok": code == 0, "action": action, "output": redact_git_output(output)[:8000], "worktree_changed": scan}
+        try:
+            snapshot = await git_overview(project)
+            if snapshot.get("error"):
+                raise ValueError(snapshot["error"])
+            result.update(snapshot)
+        except Exception as exc:
+            # The command already finished. A failed/truncated status read must
+            # neither turn it into a failed mutation nor invent a clean snapshot.
+            logger.exception("Status refresh after Git operation failed for %s", project["id"])
+            result["status_warning"] = f"仓库状态刷新失败，请刷新状态：{redact_git_output(str(exc))[:400]}"
+        if code == 0:
+            result["message"] = message
+        else:
+            result["error_code"], result["message"] = git_failure(action, output, result)
+        if scan:
+            # The filesystem mutation has already completed. An indexing failure
+            # must not make the user repeat a successful Git mutation. Return the
+            # existing generation/progress contract without holding the Git lock
+            # (and the response) until a potentially large project is reindexed.
+            try:
+                result["index_refresh"] = _intel().request_refresh(project)
+            except Exception:
+                logger.exception("Index refresh after Git operation failed for %s", project["id"])
+                result["index_warning"] = "Git 操作状态已更新，但源码索引刷新失败，请稍后刷新项目。"
+        return result
+
     @app.post("/api/v1/code/projects/{project_id}/git/commit")
     async def git_commit(
         project_id: str, body: dict[str, Any], user: CurrentUser = Depends(get_current_user)
     ) -> dict:
-        """提交：`add -A`（可选指定文件）+ commit。提交信息必填。"""
+        """提交所选文件（空为全部）；与其他 IDE Git 写操作串行。"""
         try:
             project = _owned(user, project_id)
             message = str(body.get("message") or "").strip()
@@ -1437,110 +1741,104 @@ def mount_code_api(
                 raise HTTPException(status_code=422, detail="提交信息不能为空")
             files = body.get("files")
             root = Path(project["root_path"])
-            if isinstance(files, list) and files:
-                code, out = await run_git(root, ["add", "--", *[str(f) for f in files]], timeout=60.0)
-            else:
-                code, out = await run_git(root, ["add", "-A"], timeout=60.0)
-            if code != 0:
-                raise HTTPException(status_code=422, detail=f"add 失败：{out[:300]}")
-            code, out = await run_git(
-                root,
-                ["-c", "user.name=Code-agent", "-c", "user.email=code-agent@local", "commit", "-m", message],
-                timeout=60.0,
-            )
-            if code != 0:
-                raise HTTPException(status_code=422, detail=f"提交失败：{out[:300]}")
-            await _intel().scan(project)
-            return {"ok": True, "output": out[:500], **await git_overview(project)}
+            async with _git_mutation(project, user.user_id):
+                state = await branch_state(root)
+                verify_expected(body, state)
+                if state["operation"] not in {"", "merge"}:
+                    require_idle(state)
+                if state["conflicts"]:
+                    raise GitBranchError("仍有未解决的冲突，请先编辑保存并标记为已解决，再提交合并", 409)
+                if isinstance(files, list) and files:
+                    code, out = await run_git(root, ["--literal-pathspecs", "add", "--", *[str(f) for f in files]], timeout=60.0)
+                else:
+                    code, out = await run_git(root, ["add", "-A"], timeout=60.0)
+                if code != 0:
+                    raise HTTPException(status_code=422, detail=f"暂存失败：{redact_git_output(out)[:500]}")
+                code, out = await run_git(root, ["-c", "user.name=Code-agent", "-c", "user.email=code-agent@local", "commit", "-m", message], timeout=60.0)
+                if code != 0:
+                    raise HTTPException(status_code=422, detail=f"提交失败：{redact_git_output(out)[:500]}")
+                return await _git_result(project, code, out, "commit", "已提交", scan=True)
         except HTTPException:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _err(exc) from exc
 
     @app.post("/api/v1/code/projects/{project_id}/git/action")
     async def git_action(
         project_id: str, body: dict[str, Any], user: CurrentUser = Depends(get_current_user)
     ) -> dict:
-        """受控 git 动作：fetch / pull(--ff-only) / push / stash。
-
-        强制推送、reset --hard、历史重写等在 `vcs.DENY_PATTERNS` 里被硬拒——
-        这些操作能不可逆地破坏用户的东西，平台不提供按钮。
-        """
+        """显式 fetch / 快进 pull / 普通 push / stash，不静默合并或改写历史。"""
         try:
             project = _owned(user, project_id)
-            action = str(body.get("action") or "").strip()
+            action = text_value(body, "action")
             root = Path(project["root_path"])
             ssh_key = str(body.get("ssh_key") or "")
-            if action == "fetch":
-                args = ["fetch", "--prune"]
-            elif action == "pull":
-                # 只允许快进：否则会把冲突/合并策略的复杂度塞给一个按钮
-                args = ["pull", "--ff-only"]
-            elif action == "push":
-                args = ["push"]
-                branch = str(body.get("branch") or "").strip()
-                if branch:
-                    args += ["-u", "origin", branch]
-            elif action == "stash":
-                args = ["stash", "push", "-m", str(body.get("message") or "code-agent 暂存")[:80]]
-            else:
-                raise HTTPException(status_code=422, detail=f"不支持的动作：{action}")
-            deny = check_command(args)
-            if deny:
-                raise HTTPException(status_code=403, detail=f"该操作被平台禁止：{deny}")
-            code, out = await run_git(root, args, timeout=120.0, ssh_key=ssh_key)
-            return {
-                "ok": code == 0,
-                "output": out[:2000],
-                "action": action,
-                **(await git_overview(project) if code == 0 else {}),
-            }
+            async with _git_mutation(project, user.user_id, reserve=action not in {"fetch", "push"}):
+                state = await branch_state(root)
+                verify_expected(body, state)
+                if action != "fetch":
+                    require_idle(state)
+                if action == "fetch":
+                    args = ["fetch", "--prune"]
+                elif action == "pull":
+                    await require_clean(root)
+                    args = ["pull", "--ff-only"]
+                elif action == "push":
+                    if state["detached"]:
+                        raise GitBranchError("当前处于分离 HEAD 状态，请先创建或切换到本地分支", 409)
+                    branch = text_value(body, "branch") or state["current"]
+                    if branch != state["current"]:
+                        raise GitBranchError("当前分支已变化，请刷新后重新推送", 409)
+                    row = resolve_ref(await branch_catalog(root), branch, remote=False)
+                    args = ["push", "--set-upstream", "origin", row["ref"]]
+                elif action == "stash":
+                    args = ["stash", "push", "--include-untracked", "-m", str(body.get("message") or "code-agent 暂存")[:80]]
+                else:
+                    raise GitBranchError(f"不支持的动作：{action}")
+                deny = check_command(args)
+                if deny:
+                    raise HTTPException(status_code=403, detail=f"该操作被平台禁止：{deny}")
+                code, out = await run_git(root, args, timeout=120.0, ssh_key=ssh_key)
+                return await _git_result(project, code, out, action, {"pull": "已拉取远端更新", "push": "已推送当前分支", "fetch": "已更新远程分支信息", "stash": "已暂存当前改动（包括新文件）"}[action], scan=action in {"pull", "stash"})
         except HTTPException:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise _err(exc) from exc
 
     @app.get("/api/v1/code/projects/{project_id}/git/branches")
     async def git_branches(project_id: str, user: CurrentUser = Depends(get_current_user)) -> dict:
         try:
             project = _owned(user, project_id)
-            root = Path(project["root_path"])
-            code, out = await run_git(root, ["branch", "--format=%(refname:short)%09%(upstream:short)"])
-            branches = []
-            if code == 0:
-                for line in out.splitlines():
-                    name, _, upstream = line.partition("\t")
-                    if name.strip():
-                        branches.append({"name": name.strip(), "upstream": upstream.strip()})
-            return {"branches": branches}
-        except Exception as exc:  # noqa: BLE001
+            return await branch_catalog(Path(project["root_path"]))
+        except Exception as exc:
             raise _err(exc) from exc
 
     @app.post("/api/v1/code/projects/{project_id}/git/checkout")
     async def git_checkout(
         project_id: str, body: dict[str, Any], user: CurrentUser = Depends(get_current_user)
     ) -> dict:
-        """切分支：工作区不干净时拒绝（避免把改动带到别的分支上）。"""
         try:
             project = _owned(user, project_id)
-            branch = str(body.get("branch") or "").strip()
-            if not branch:
-                raise HTTPException(status_code=422, detail="branch 不能为空")
             root = Path(project["root_path"])
-            info = await probe_repo(root, with_status=True)
-            if info.dirty:
-                raise HTTPException(
-                    status_code=409,
-                    detail="工作区有未提交改动：请先提交或暂存（stash）后再切分支",
-                )
-            code, out = await run_git(root, ["checkout", branch], timeout=60.0)
-            if code != 0:
-                raise HTTPException(status_code=422, detail=f"切换失败：{out[:300]}")
-            await _intel().scan(project)
-            return {"ok": True, "output": out[:500], **await git_overview(project)}
-        except HTTPException:
-            raise
-        except Exception as exc:  # noqa: BLE001
+            async with _git_mutation(project, user.user_id):
+                code, output, message = await checkout_branch(root, body)
+                return await _git_result(project, code, output, "checkout", message, scan=code == 0)
+        except Exception as exc:
+            raise _err(exc) from exc
+
+    @app.post("/api/v1/code/projects/{project_id}/git/branch")
+    async def git_branch(
+        project_id: str, body: dict[str, Any], user: CurrentUser = Depends(get_current_user)
+    ) -> dict:
+        try:
+            project = _owned(user, project_id)
+            root = Path(project["root_path"])
+            async with _git_mutation(project, user.user_id):
+                code, output, message = await branch_operation(root, body)
+                action = text_value(body, "action")
+                scan = action in {"merge", "abort-merge"} or (action == "create" and body.get("switch", True))
+                return await _git_result(project, code, output, action, message, scan=scan)
+        except Exception as exc:
             raise _err(exc) from exc
 
     # ------------------------------------------------------------------

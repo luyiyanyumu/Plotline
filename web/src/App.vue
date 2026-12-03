@@ -1,5 +1,5 @@
 <script setup>
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, getToken, setToken } from './api.js'
 import DialogHost from './components/ui/DialogHost.vue'
 import AgentLogo from './components/ui/AgentLogo.vue'
@@ -33,7 +33,6 @@ const settingsInitialToolTab = ref('builtin')
 // 启动始终进入代码工作区，旧资源页面只迁移为设置中的分类。
 const view = ref('code')
 const settingsVisited = ref(false)
-const activeLabel = computed(() => view.value === 'settings' ? '设置' : '代码')
 let returnFocus = null
 
 function settingsSectionChanged(section) {
@@ -44,13 +43,15 @@ function settingsSectionChanged(section) {
 function openSettings(section = '', tab = '') {
   if (typeof section === 'string' && section) settingsSectionChanged(section)
   if (['builtin', 'mcp', 'plugin', 'off', 'skill', 'expert'].includes(tab)) settingsInitialToolTab.value = tab
-  if (view.value === 'code') returnFocus = globalThis.document?.activeElement || null
+  if (view.value === 'code' && !returnFocus) returnFocus = globalThis.document?.activeElement || null
   settingsVisited.value = true
   view.value = 'settings'
 }
 async function closeSettings() {
+  if (view.value !== 'settings') return
   view.value = 'code'
   await nextTick()
+  if (view.value !== 'code') return
   const target = returnFocus?.isConnected ? returnFocus : globalThis.document?.querySelector('[aria-label="打开设置"]')
   target?.focus?.({ preventScroll: true })
   returnFocus = null
@@ -108,12 +109,12 @@ onMounted(restore)
       <span v-else class="boot-spinner" aria-hidden="true"></span>
     </div>
   </div>
-  <div v-else class="shell" :class="{ 'desktop-titlebar-shell': integratedTitlebar }">
+  <div v-else class="shell">
     <a class="skip-link" href="#main-workspace">跳转到主要内容</a>
-    <main id="main-workspace" class="content" :aria-label="activeLabel" tabindex="-1">
-      <CodeView v-show="view === 'code'" :key="user.id || user.user_id" :user="user" :visible="view === 'code'" :desktop-state="desktopState" @open-settings="openSettings" @open-desktop="desktopPanelOpen = true" />
-      <SettingsView v-if="settingsVisited" v-show="view === 'settings'" :user="user" :visible="view === 'settings'" :desktop-available="desktopAvailable" :initial-section="settingsInitialSection" :initial-tool-tab="settingsInitialToolTab" @close="closeSettings" @section-change="settingsSectionChanged" @navigate="settingsNavigate" @open-desktop="desktopPanelOpen = true" />
+    <main id="main-workspace" class="content" aria-label="代码" tabindex="-1">
+      <CodeView :key="user.id || user.user_id" :user="user" :visible="view === 'code'" :desktop-state="desktopState" @open-settings="openSettings" @open-desktop="desktopPanelOpen = true" />
     </main>
+    <SettingsView v-if="settingsVisited" :user="user" :visible="view === 'settings'" :desktop-available="desktopAvailable" :desktop-state="desktopState" :initial-section="settingsInitialSection" :initial-tool-tab="settingsInitialToolTab" @close="closeSettings" @section-change="settingsSectionChanged" @navigate="settingsNavigate" @open-desktop="desktopPanelOpen = true" />
   </div>
   <DialogHost />
   <DesktopWindowControls v-if="integratedTitlebar" />
@@ -134,7 +135,5 @@ onMounted(restore)
 .skip-link { position: fixed; top: 8px; left: 12px; z-index: 1000; padding: 8px 14px; background: var(--panel); border-radius: 8px; box-shadow: var(--shadow-pop); transform: translateY(-160%); }
 .skip-link:focus { transform: translateY(0); }
 .desktop-boot::before { content: ''; position: fixed; top: 0; left: 0; right: 138px; height: 35px; -webkit-app-region: drag; app-region: drag; }
-.desktop-titlebar-shell :deep(.settings-header) { padding-right: 158px; -webkit-app-region: drag; app-region: drag; user-select: none; }
-.desktop-titlebar-shell :deep(.settings-header button), .desktop-titlebar-shell :deep(.settings-header a), .desktop-titlebar-shell :deep(.settings-header input) { -webkit-app-region: no-drag; app-region: no-drag; }
 @media (prefers-reduced-motion: reduce) { .boot-spinner { animation: none; } }
 </style>

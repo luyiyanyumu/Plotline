@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const { chromium } = pw.default || pw
 const base = process.argv[2] || 'http://127.0.0.1:15175'
 const chatBase = process.env.CHAT_BASE_URL || 'http://127.0.0.1:5174'
@@ -13,7 +13,7 @@ for (const target of new Set([base, chatBase])) {
   assert.equal(model.provider, 'offline', `Visual QA requires a disposable offline backend: ${target}`)
 }
 fs.mkdirSync(output, { recursive: true })
-const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 const issues = [], failures = [], checks = [], screenshots = []
 const names = { chat: '对话', code: '代码', memory: '记忆', knowledge: '知识库', tools: '工具', usage: '用量', automations: '自动化', audit: '审计', settings: '设置' }
 let page, failure

@@ -5,8 +5,8 @@ import {join,resolve} from 'node:path'
 const base=process.argv[2]||'http://127.0.0.1:62485',origin=new URL(base).origin,out=resolve(process.argv[3]||'../.tmp/model-providers-browser')
 await mkdir(out,{recursive:true})
 const source=await(await fetch(`${base}/src/views/SettingsView.vue`)).text(),vuePath=source.match(/from ["']([^"']*vue\.js[^"']*)["']/)?.[1];assert.ok(vuePath,'Vite server required')
-const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js'),{chromium}=pw.default||pw
-const browser=await chromium.launch({executablePath:process.env.CHROME_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true})
+const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'playwright-core'),{chromium}=pw.default||pw
+const browser=await chromium.launch({executablePath:process.env.CHROME_PATH || undefined,headless:true})
 const report={passed:false,checks:[],screenshots:[],errors:[],unexpected:[],mutations:[]},reads=[]
 let cfg={provider:'deepseek',base_url:'https://api.deepseek.com',model_default:'flash',active_model:'flash',api_key_set:true,proxy_mode:'direct',context_window:131072,max_output_tokens:8192}
 let profiles=[{id:'ds',name:'DeepSeek 工作连接',provider:'deepseek',base_url:cfg.base_url,model_default:'flash',models:[{id:'flash',name:'Flash'},{id:'pro',name:'自己的 Pro'}],api_key_set:true,active:true,proxy_mode:'direct',context_window:131072,max_output_tokens:8192},
@@ -22,7 +22,8 @@ await context.route('**/*',async route=>{
   const body=method==='GET'?null:req.postDataJSON();let data
   if(method==='GET')reads.push(path);else report.mutations.push({method,path,body:{...body,...(body&&Object.hasOwn(body,'api_key')?{api_key:'[fixture-key-redacted]'}:{})}})
   const reply=(value,status=200)=>route.fulfill({status,contentType:'application/json; charset=utf-8',body:JSON.stringify(value)})
-  if(path==='/api/v1/settings/model'&&method==='GET')data=cfg
+  if(path==='/api/v1/code/meta'&&method==='GET')data={projects_root:'C:/Fixture/Projects'}
+  else if(path==='/api/v1/settings/model'&&method==='GET')data=cfg
   else if(path==='/api/v1/model-profiles'&&method==='GET')data=profiles
   else if(path==='/api/v1/settings/agent-team')data={max_depth:3,max_parallel:4}
   else if(path==='/api/v1/settings/agent-team/budgets')data={task_tokens:0,task_seconds:0,team_tokens:0,team_seconds:0}
@@ -51,7 +52,7 @@ const form=()=>page.locator('.provider-editor')
 const advanced=()=>page.locator('.custom-provider-settings > summary')
 try{
   page=await context.newPage();page.setDefaultTimeout(15000);page.on('pageerror',error=>report.errors.push(error.message));page.on('dialog',dialog=>{report.unexpected.push(`native-dialog:${dialog.type()}`);void dialog.dismiss()})
-  await page.goto(`${base}/model-providers-fixture`);await page.getByRole('heading',{name:'工作区与外观',exact:true}).waitFor()
+  await page.goto(`${base}/model-providers-fixture`);await page.getByRole('heading',{name:'通用',exact:true}).waitFor()
   assert.equal(reads.includes('/api/v1/settings/model'),false);assert.equal(reads.includes('/api/v1/model-profiles'),false)
   await page.getByRole('button',{name:'模型与连接',exact:true}).click();await row('ds').locator('.provider-row-trigger').waitFor()
   await page.locator('#provider-api-key').waitFor();assert.equal(await page.locator('#provider-api-key').inputValue(),'');assert.equal(await page.locator('#provider-api-key').getAttribute('autocomplete'),'new-password')
@@ -83,9 +84,9 @@ try{
   const creation=report.mutations.find(m=>m.method==='POST'&&m.path==='/api/v1/model-profiles');assert.equal(creation.body.provider,'openai_compat');assert.equal(creation.body.models[0].id,'custom/local');assert.equal(Object.hasOwn(creation.body,'api_key'),false)
   await row('created-1').getByRole('button',{name:'设为全局默认',exact:true}).click();await page.locator('.model-default-summary').filter({hasText:'团队自定义 API'}).waitFor();assert.equal(cfg.model_default,'custom/local')
   report.checks.push('one add-provider entry preserves tab drafts, supports IPv6 local APIs, and changes global default only on an explicit action')
-  await row('created-1').locator('.provider-row-trigger').click();await form().getByRole('button',{name:'删除提供商',exact:true}).click();await page.getByRole('dialog').waitFor();assert.match(await page.getByRole('dialog').innerText(),/团队自定义 API/)
-  await page.getByRole('dialog').getByRole('button',{name:'取消',exact:true}).click();assert.equal(report.mutations.some(m=>m.method==='DELETE'),false)
-  await form().getByRole('button',{name:'删除提供商',exact:true}).click();await page.getByRole('dialog').getByRole('button',{name:'删除提供商',exact:true}).click();await row('created-1').waitFor({state:'detached'})
+  await row('created-1').locator('.provider-row-trigger').click();await form().getByRole('button',{name:'删除提供商',exact:true}).click();await page.getByRole('dialog',{name:'删除模型提供商',exact:true}).waitFor();assert.match(await page.getByRole('dialog',{name:'删除模型提供商',exact:true}).innerText(),/团队自定义 API/)
+  await page.getByRole('dialog',{name:'删除模型提供商',exact:true}).getByRole('button',{name:'取消',exact:true}).click();assert.equal(report.mutations.some(m=>m.method==='DELETE'),false)
+  await form().getByRole('button',{name:'删除提供商',exact:true}).click();await page.getByRole('dialog',{name:'删除模型提供商',exact:true}).getByRole('button',{name:'删除提供商',exact:true}).click();await row('created-1').waitFor({state:'detached'})
   assert.equal(report.mutations.find(m=>m.method==='DELETE').path,'/api/v1/model-profiles/created-1')
   report.checks.push('deletion names the provider, supports safe cancellation, and removes only the confirmed target')
   await row('__current').locator('.provider-row-trigger').click();failNextActivate=true
@@ -96,7 +97,7 @@ try{
   assert.equal(report.mutations.filter(m=>m.path==='/api/v1/model-profiles/created-2/activate').length,2)
   assert.equal(report.mutations.filter(m=>m.path==='/api/v1/model-profiles/created-2'&&m.method==='PUT').length,1)
   report.checks.push('saved-current migration retains its new provider ID and safely retries activation after a real HTTP failure')
-  await row('ds').locator('.provider-row-trigger').click();await page.locator('#provider-api-key').fill('fixture-only-unsaved-key');await page.getByRole('button',{name:'工作区与外观',exact:true}).click();await page.getByRole('button',{name:'模型与连接',exact:true}).click();assert.equal(await page.locator('#provider-api-key').inputValue(),'fixture-only-unsaved-key')
+  await row('ds').locator('.provider-row-trigger').click();await page.locator('#provider-api-key').fill('fixture-only-unsaved-key');await page.getByRole('navigation',{name:'设置分类'}).getByRole('button',{name:'通用',exact:true}).click();await page.getByRole('button',{name:'模型与连接',exact:true}).click();assert.equal(await page.locator('#provider-api-key').inputValue(),'fixture-only-unsaved-key')
   await page.getByRole('searchbox',{name:'搜索设置',exact:true}).fill('base URL');await page.locator('.search-result').filter({hasText:'服务地址'}).click();await page.locator('#provider-base-url').waitFor();assert.equal(await page.locator(':focus').getAttribute('id'),'provider-base-url')
   await screenshot('providers-advanced.png')
   for(const width of [768,390,320]){await page.setViewportSize({width,height:900});await page.waitForTimeout(100);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false,`overflow at${width}`);await screenshot(`providers-${width}.png`)}

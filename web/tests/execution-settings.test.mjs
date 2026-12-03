@@ -57,7 +57,20 @@ test('execution settings only load and save permission defaults without requesti
   assert.deepEqual(calls[1], { method: 'PUT', id: 'permission', mode: 'read-only' })
   assert.equal(configs.permission.mode, 'read-only')
   assert.equal(s.changed(permission), false)
-  assert.equal(permission.notice, '已保存，新会话生效')
+  assert.equal(permission.notice, '已保存，新会话生效，已有会话保留自己的设置')
+})
+
+test('full access applies existing sessions and can be reapplied without changing the selected mode', async () => {
+  const { s, calls } = await setup()
+  const permission = s.settings.value[0]
+  permission.draft = 'full-access'
+  await s.saveSetting(permission)
+  assert.equal(permission.config.mode, 'full-access')
+  assert.equal(s.changed(permission), false)
+  assert.match(permission.notice, /全部会话免审批/)
+  assert.match(permission.notice, /待审批操作将继续执行/)
+  await s.saveSetting(permission)
+  assert.equal(calls.filter(call => call.method === 'PUT' && call.mode === 'full-access').length, 2)
 })
 
 test('load failures remain local to their row and can be retried without writing defaults', async () => {
@@ -137,7 +150,8 @@ test('execution settings compile with labelled controls and separate scope expla
   const script = compileScript(descriptor, { id: 'execution-settings' })
   const template = compileTemplate({ source: descriptor.template.content, filename: 'ExecutionSettings.vue', id: 'execution-settings', compilerOptions: { bindingMetadata: script.bindings } })
   assert.deepEqual(template.errors, [])
-  assert.match(descriptor.template.content, /已有会话保留自己的设置/)
+  assert.match(descriptor.template.content, /已有会话和新会话全部免审批/)
+  assert.match(descriptor.template.content, /其他档位仅作为新会话默认值/)
   assert.match(descriptor.template.content, /由角色单独控制/)
   assert.match(descriptor.template.content, /手动修改，与智能体的执行权限分别设置/)
   assert.doesNotMatch(component, /CAGE|loop-mode|默认任务推进方式/i)

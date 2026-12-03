@@ -1,9 +1,18 @@
 const CHANNEL = 'code-agent-desktop'
 const WINDOW_METHODS = new Set(['window-state', 'window-minimize', 'window-toggle-maximize', 'window-close', 'window-drag'])
-const METHODS = new Set(['status', 'action', 'logs', 'exit', ...WINDOW_METHODS])
+const METHODS = new Set(['status', 'action', 'logs', 'exit', 'open-local-browser', ...WINDOW_METHODS])
+
+export function localBrowserAddress(value) {
+  if (typeof value !== 'string' || value.length > 4096) return ''
+  try {
+    const url = new URL(value.trim())
+    if (!['http:', 'https:'].includes(url.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)) return ''
+    return url.username || url.password ? '' : url.href
+  } catch { return '' }
+}
 
 export function createDesktopBridge(host = globalThis.window) {
-  const pending = new Map(), guards = new Set(), closing = new Set(), windowListeners = new Set()
+  const pending = new Map(), guards = new Set(), closing = new Set(), windowListeners = new Set(), menuFocusListeners = new Set()
   let counter = 0, listening = false
   let windowState = null
   const available = () => Boolean(host?.__CODE_AGENT_DESKTOP__?.integrated && host?.chrome?.webview?.postMessage)
@@ -23,6 +32,10 @@ export function createDesktopBridge(host = globalThis.window) {
     try { if (typeof data === 'string') data = JSON.parse(data) } catch { return }
     if (data?.channel !== CHANNEL) return
     if (data.event === 'window-state') { acceptWindowState(data.state); return }
+    if (data.event === 'focus-menubar') {
+      if (integratedTitlebar()) for (const listener of menuFocusListeners) listener()
+      return
+    }
     if (typeof data.id !== 'string') return
     if (data.event === 'before-close') {
       if (closing.has(data.id)) return
@@ -51,7 +64,7 @@ export function createDesktopBridge(host = globalThis.window) {
   }
   function request(method, params = {}, options = {}) {
     if (!METHODS.has(method)) return Promise.reject(new Error('不支持的应用操作。'))
-    if (!connect()) return Promise.reject(new Error('此功能仅在 Code-agent 桌面应用中可用。'))
+    if (!connect()) return Promise.reject(new Error('此功能仅在 Plotline 桌面应用中可用。'))
     const id = `web-${Date.now().toString(36)}-${++counter}`
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { pending.delete(id); reject(new Error('应用操作超时。请检查运行状态和日志，避免重复提交。')) }, options.timeout ?? (method === 'action' || method === 'exit' ? 185000 : 20000))
@@ -65,11 +78,12 @@ export function createDesktopBridge(host = globalThis.window) {
     if (host?.__CODE_AGENT_DESKTOP__) host.__CODE_AGENT_DESKTOP__.closeReady = false
     listening = false
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new Error('应用窗口已关闭。')) }
-    pending.clear(); guards.clear(); windowListeners.clear(); windowState = null
+    pending.clear(); guards.clear(); windowListeners.clear(); menuFocusListeners.clear(); windowState = null
   }
   connect()
   return { available, integratedTitlebar, connect, request, prepareLeave, dispose,
     subscribeWindowState(listener) { windowListeners.add(listener); if (windowState) listener(windowState); return () => windowListeners.delete(listener) },
+    subscribeMenuFocus(listener) { menuFocusListeners.add(listener); return () => menuFocusListeners.delete(listener) },
     registerLeaveGuard(guard) { guards.add(guard); return () => guards.delete(guard) } }
 }
 

@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from code_agent.agent.loop import AgentLoop
+from code_agent.models.events import ToolCall
 from code_agent.permissions.hooks import PermissionManager
 from code_agent.permissions.policy import Decision
 from code_agent.providers.offline import OfflineProvider
@@ -27,7 +28,11 @@ class RecordingTool(Tool):
 def _loop(workspace, permissions, registry, calls):
     return AgentLoop(
         provider=OfflineProvider(script=[
-            *(OfflineProvider.tool_call_turn(name, args) for name, args in calls),
+            *(OfflineProvider.tool_call_turn(name, {
+                "_approval": {"purpose": f"核查 {name} 的只读权限边界。",
+                              "effects": ["仅调用本地权限测试夹具，核对放行或拒绝结果。"]},
+                **args,
+            }) for name, args in calls),
             OfflineProvider.text_turn("finished"),
         ]),
         registry=registry,
@@ -148,9 +153,20 @@ def test_unavailable_tool_is_rejected_before_approval(workspace, mode, unavailab
     assert requests == [] and tool.calls == []
     assert not _events(loop, "approval_request")
     result = _events(loop, "tool_result")[0].payload["result"]
-    assert "not available" in result
-    assert ("委派" in result) is delegation_enabled
-    assert "申请权限不能使它可用" in result
+    # The official scheduler rejects missing registry entries before Python
+    # dispatch. Its genuine synthetic error remains visible to the model.
+    assert result.startswith("[tool error]") and f'unknown tool "{name}"' in result
+    # Programmatic runtime entry independently enforces availability and keeps
+    # Code-agent's actionable capability hint without entering approval.
+    direct = asyncio.run(loop._execute_tool(ToolCall(name=name, arguments={
+        "command": "echo harmless", "_approval": {
+            "purpose": "核查不可用工具不会进入审批。", "effects": ["仅核对本地模拟工具可用性。"],
+        },
+    }), ToolContext(loop.session_id, workspace)))
+    assert "not available" in direct
+    assert ("委派" in direct) is delegation_enabled
+    assert "申请权限不能使它可用" in direct
+    assert requests == [] and tool.calls == []
 
 
 def test_switch_to_read_only_changes_the_next_tool_in_the_same_loop(workspace):

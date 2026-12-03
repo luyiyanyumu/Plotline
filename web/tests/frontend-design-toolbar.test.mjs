@@ -20,7 +20,7 @@ function astPath(node, predicate, parents = []) {
 
 // Compile the production script and its actual inline toolbar subtree. The canvas
 // is covered elsewhere; this fixture needs no browser DOM, iframe or live API.
-async function setup(t) {
+async function setup(t, { services = [{ url: 'http://localhost:3200/', label: '项目服务', source: 'README.md' }] } = {}) {
   const url = new URL('../src/components/code/FrontendDesign.vue', import.meta.url)
   const { descriptor, errors } = parse(await readFile(url, 'utf8'))
   assert.deepEqual(errors, [])
@@ -38,10 +38,19 @@ async function setup(t) {
   const fixtureDescriptor = { ...descriptor, template: { ...descriptor.template, content: toolbar.loc.source, ast: undefined } }
   const compiled = compileScript(fixtureDescriptor, { id: 'frontend-design-toolbar', inlineTemplate: true })
   const calls = [], warnings = [], apps = [], storage = new Map()
-  const fakeApi = { code: new Proxy({}, { get: (_, name) => async projectId => {
+  const fakeApi = { code: new Proxy({}, { get: (_, name) => async (projectId, payload) => {
     calls.push({ name, projectId })
-    assert.equal(name, 'designInfo', 'toolbar fixture must never request preview, writes or model work')
-    return { entries: [] }
+    if (name === 'designInfo') return projectId === 'browser-only'
+      ? { entries: [], service_entries: services }
+      : { entries: [{ path: 'index.html' }], default_entry_path: 'index.html' }
+    if (name === 'designServiceStatus') {
+      assert.equal(payload, 'http://localhost:3200/')
+      return { status: 'online', frame_policy: 'restricted' }
+    }
+    if (name === 'designSourceLayouts') return {views: [], default_id: ''}
+    assert.equal(name, 'designPreview', 'toolbar fixture must never request writes or model work')
+    assert.equal(payload.entry_path, 'index.html')
+    return { html: '<html><body>Fixture</body></html>', entry_path: 'index.html' }
   } }) }
   const bindings = {
     window: { addEventListener() {}, removeEventListener() {} },
@@ -106,8 +115,11 @@ test('page operations follow the source controls inline and mode buttons update 
   await settle()
   assert.equal(button(view.root, '编辑').props['aria-pressed'], true)
   assert.equal(button(view.root, '验收').props['aria-pressed'], false)
-  assert.ok(button(view.root, '保存样式').props.disabled, 'no fake preview enables a save')
-  assert.deepEqual(fixture.calls, [{ name: 'designInfo', projectId: 'toolbar-project' }])
+  assert.ok(button(view.root, '保存样式').props.disabled, 'a clean preview cannot save')
+  assert.deepEqual(fixture.calls, [
+    { name: 'designInfo', projectId: 'toolbar-project' },
+    { name: 'designPreview', projectId: 'toolbar-project' },
+  ])
 })
 
 test('hiding the inline toolbar actually hides its DOM and showing it preserves mode and status', async t => {
@@ -126,7 +138,33 @@ test('hiding the inline toolbar actually hides its DOM and showing it preserves 
   assert.equal(toolbar.style.display, '')
   assert.equal(button(view.root, '编辑').props['aria-pressed'], true)
   assert.equal(text(status), originalStatus)
-  assert.equal(fixture.calls.length, 1, 'showing the existing toolbar does not reload the project')
+  assert.equal(fixture.calls.length, 2, 'showing the existing toolbar does not reload the project')
+})
+
+test('a browser entry keeps the toolbar status without file editing controls', async t => {
+  const fixture = await setup(t), view = fixture.mount({ projectId: 'browser-only' })
+  await settle()
+  const toolbar = toolbarNode(view.root), status = descendants(toolbar).find(node => node.props.role === 'status')
+  assert.equal(text(status), '浏览器入口')
+  assert.equal(button(view.root, '编辑'), undefined)
+  assert.equal(button(view.root, '保存样式'), undefined)
+  assert.deepEqual(fixture.calls, [
+    { name: 'designInfo', projectId: 'browser-only' },
+    { name: 'designServiceStatus', projectId: 'browser-only' },
+  ])
+})
+
+test('only a ready project integration wins automatically among multiple service addresses', async t => {
+  const services = [{ url: 'http://localhost:4400/' }, { url: 'http://localhost:3200/' }]
+  const unranked = await setup(t, { services })
+  unranked.mount({ projectId: 'browser-only' })
+  await settle()
+  assert.deepEqual(unranked.calls.map(call => call.name), ['designInfo'])
+
+  const ready = await setup(t, { services: [services[0], { ...services[1], ready: true }] })
+  ready.mount({ projectId: 'browser-only' })
+  await settle()
+  assert.deepEqual(ready.calls.map(call => call.name), ['designInfo', 'designServiceStatus'])
 })
 
 test('two instances keep independent inline state and unmounting removes only their own toolbar', async t => {

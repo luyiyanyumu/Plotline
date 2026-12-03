@@ -106,7 +106,7 @@ def test_discover_bounded_ignores_hidden_and_dependencies(fixture):
         path.mkdir(parents=True)
         (path / "index.html").write_text("<html>fixture</html>")
     result = fixture.client.get("/api/v1/code/projects/p/frontend-design").json()
-    assert [item["path"] for item in result["entries"]] == ["index.html", "dist/index.html", "web/index.html"]
+    assert [item["path"] for item in result["entries"]] == ["index.html", "web/index.html", "dist/index.html"]
     assert result["stylesheet"] == {"path": DESIGN_CSS, "text": "", "sha1": ""}
     assert not fixture.patches and not fixture.scans and not fixture.requests
 
@@ -114,6 +114,68 @@ def test_discover_bounded_ignores_hidden_and_dependencies(fixture):
 def test_discover_missing_project_root_is_honest(fixture, tmp_path):
     fixture.projects["p"]["root_path"] = str(tmp_path / "moved")
     assert fixture.client.get("/api/v1/code/projects/p/frontend-design").status_code == 409
+
+
+def test_discover_only_explicit_local_readme_web_entries(fixture):
+    (fixture.root / "README.md").write_text("""# 企业管理 V4.0
+
+## V4.0 开发入口
+- 独立模拟项目：`scm_v40_sim`；数据库：`scm_sim`；入口：`http://127.0.0.1:18070`。
+- 本地开发入口：[备用预览](https://localhost:18071/preview)。
+- 生产部署；页面入口：`http://localhost:8093`。
+- 后端 API 地址：`http://localhost:8081`。
+- 前端预览地址：`https://external.example:18070`。
+- Web: `http://[::1]:18072`.
+- 前端预览地址：`http://localhost:18073`。
+- 前端预览地址：`http://user:secret@localhost:18076`。
+- 前端预览地址：`http://localhost:18077/preview?token=secret`。
+- 前端预览地址：`http://localhost:8765`。
+- 本机预览地址：`http://[::1]wrong:18078/`。
+<!-- 本机预览地址：`http://localhost:18079`。 -->
+```text
+浏览器地址：http://localhost:18080
+```
+## 历史资料
+### 开发入口
+- 入口：`http://localhost:18081`。
+""", encoding="utf-8")
+    info = fixture.client.get("/api/v1/code/projects/p/frontend-design", headers={"Host": "testserver:18073"}).json()
+    assert info["service_entries"] == [
+        {"url": "http://127.0.0.1:18070/", "label": "项目开发入口", "source": "README.md"},
+        {"url": "https://localhost:18071/preview", "label": "项目开发入口", "source": "README.md"},
+        {"url": "http://[::1]:18072/", "label": "项目开发入口", "source": "README.md"},
+    ]
+    assert not fixture.requests and not fixture.design.tickets
+
+
+def test_manifest_with_views_offers_local_layouts_without_html_or_service(fixture):
+    (fixture.root / "index.html").unlink()
+    addon = fixture.root / "custom_addons" / "work_orders"
+    (addon / "views").mkdir(parents=True)
+    (addon / "__manifest__.py").write_text("{'data': ['views/orders.xml']}", encoding="utf-8")
+    info = fixture.client.get("/api/v1/code/projects/p/frontend-design").json()
+    assert info["supports_source_layouts"] is True
+    assert info["default_entry_path"] == ""
+    assert info["service_entries"] == []
+
+
+def test_discover_prioritizes_app_and_preserves_build_fallback(fixture):
+    (fixture.root / "index.html").unlink()
+    for directory in ("dist", "examples", "docs", "frontend", "vendor/example_addon"):
+        (fixture.root / directory).mkdir(parents=True)
+    for directory in ("dist", "examples", "docs", "frontend"):
+        (fixture.root / directory / "index.html").write_text("<html>Page</html>", encoding="utf-8")
+    for name in ("__init__.py", "__manifest__.py"):
+        (fixture.root / "vendor" / "example_addon" / name).write_text("{}", encoding="utf-8")
+    info = fixture.client.get("/api/v1/code/projects/p/frontend-design").json()
+    assert info["project_kind"] == ""
+    assert info["default_entry_path"] == "frontend/index.html"
+    assert [entry["path"] for entry in info["entries"]] == ["frontend/index.html", "dist/index.html", "examples/index.html", "docs/index.html"]
+    assert info["entries"][-1]["kind"] == "documentation"
+    (fixture.root / "frontend/index.html").unlink()
+    assert fixture.client.get("/api/v1/code/projects/p/frontend-design").json()["default_entry_path"] == "dist/index.html"
+    (fixture.root / "dist/index.html").unlink()
+    assert fixture.client.get("/api/v1/code/projects/p/frontend-design").json()["default_entry_path"] == ""
 
 
 def _source_project(fixture, main='import {createApp} from "vue"; import App from "./App.vue"; createApp(App).mount("#app")', script="/src/main.js", package=None, config="export default {server:{port:5174}}"):
@@ -200,6 +262,50 @@ def test_discovery_reports_entry_limit(fixture, monkeypatch):
     assert info["truncated"] is True and info["warnings"]
 
 
+def test_odoo_addon_documentation_is_available_only_as_a_manual_entry(fixture):
+    (fixture.root / "index.html").unlink()
+    addon = fixture.root / "custom_addons" / "account_assets"
+    description = addon / "static" / "description"
+    description.mkdir(parents=True)
+    (addon / "__manifest__.py").write_text("{'name': 'Assets'}", encoding="utf-8")
+    doc = description / "index.html"
+    doc.write_text("<h1>Assets documentation</h1>", encoding="utf-8")
+    doc_path = doc.relative_to(fixture.root).as_posix()
+    (description / DESIGN_CSS).write_text("body { color: blue; }", encoding="utf-8")
+
+    result = fixture.client.get("/api/v1/code/projects/p/frontend-design").json()
+    assert result["project_kind"] == "odoo"
+    assert result["default_entry_path"] == ""
+    assert [(row["path"], row["kind"]) for row in result["entries"]] == [(doc_path, "documentation")]
+    assert result["stylesheet"] == {"path": "", "text": "", "sha1": ""}
+    assert not fixture.requests
+    assert "Assets documentation" in preview(fixture, entry_path=doc_path)["html"]
+
+
+def test_odoo_docs_do_not_fill_the_entry_limit_ahead_of_an_app(fixture, monkeypatch):
+    import code_agent.codeintel.frontend_design as design_module
+
+    (fixture.root / "index.html").unlink()
+    monkeypatch.setattr(design_module, "MAX_DISCOVERY_ENTRIES", 2)
+    for i in range(3):
+        addon = fixture.root / "addons" / f"module_{i}"
+        page = addon / "static" / "description" / "index.html"
+        page.parent.mkdir(parents=True)
+        page.write_text("<h1>Addon notes</h1>", encoding="utf-8")
+        (addon / "__manifest__.py").write_text("{'name': 'Addon'}", encoding="utf-8")
+    app = fixture.root / "web" / "static" / "description" / "index.html"
+    app.parent.mkdir(parents=True)
+    app.write_text("<h1>Normal app</h1>", encoding="utf-8")
+
+    result = fixture.client.get("/api/v1/code/projects/p/frontend-design").json()
+    assert result["truncated"] is True
+    assert result["default_entry_path"] == app.relative_to(fixture.root).as_posix()
+    assert result["entries"][0]["path"] == result["default_entry_path"]
+    assert result["entries"][0].get("kind") != "documentation"
+    assert result["entries"][1]["kind"] == "documentation"
+    assert result["stylesheet"]["path"] == f"web/static/description/{DESIGN_CSS}"
+
+
 @pytest.mark.parametrize("script", ["/src/main.ts", "/src/main.tsx", "/src/main.jsx", "/src/App.vue", "/src/App.svelte"])
 def test_preflight_compiler_module_extensions(fixture, script):
     _source_project(fixture, script=script)
@@ -275,6 +381,239 @@ def test_vite_nonstatic_port_is_not_evaluated_or_probed(fixture, config):
 def test_runtime_without_existing_dev_script_does_not_invent_command(fixture):
     _source_project(fixture, package={"scripts": {"build": "vite build"}})
     assert preview(fixture, entry_path="frontend/index.html")["runtime"]["command"] == ""
+
+
+def test_selected_discovery_reports_real_vite_config_without_connecting(fixture):
+    directory = _source_project(fixture, config="""export default defineConfig({
+      plugins:[vue()], server:{port:5173,host:true,proxy:{'/api':{target:'http://localhost:8080',changeOrigin:true}}}
+    })""")
+    nested = fixture.root / "travel-reimbursement"
+    nested.mkdir()
+    directory.rename(nested / "frontend")
+    result = preview(fixture, entry_path="travel-reimbursement/frontend/index.html")
+    assert result["discovery"] == {
+        "frontend": {"url": "http://127.0.0.1:5173/", "source": "travel-reimbursement/frontend/vite.config.js · server.port", "ready": False},
+        "api": {"url": "http://127.0.0.1:8080/api/", "source": "travel-reimbursement/frontend/vite.config.js · server.proxy /api", "ready": False},
+    }
+    assert result["runtime"]["working_dir"] == "travel-reimbursement/frontend"
+    assert result["runtime"]["command"] == "npm run dev"
+    assert not fixture.requests and not fixture.design.tickets
+
+
+@pytest.mark.parametrize("script,expected", [
+    ("vite --host 0.0.0.0 --port 5190", "http://127.0.0.1:5190/"),
+    ("vite --port=$PORT", ""),
+    ("vite --port 5190 --port 5191", ""),
+    ("cross-env PORT=5192 next dev", "http://127.0.0.1:5192/"),
+    ("cross-env PORT=$UNKNOWN next dev", ""),
+])
+def test_selected_script_port_overrides_static_config_without_guessing(fixture, script, expected):
+    _source_project(fixture, package={"scripts": {"dev": script}})
+    result = preview(fixture, entry_path="frontend/index.html")
+    assert result["discovery"]["frontend"]["url"] == expected
+    assert not fixture.requests
+
+
+@pytest.mark.parametrize("framework,expected", [("vite", 8102), ("next dev", 8101)])
+def test_endpoint_environment_priority_is_framework_specific_and_redacts_secrets(fixture, framework, expected):
+    directory = _source_project(fixture, package={"scripts": {"dev": framework}}, config="")
+    key = "NEXT_PUBLIC_API_URL" if framework == "next dev" else "VITE_API_URL"
+    for filename, port in ((".env", 8100), (".env.local", 8101), (".env.development", 8102)):
+        (directory / filename).write_text(f"{key}=http://localhost:{port}/api\nPRIVATE_API_KEY=must-never-escape\n", encoding="utf-8")
+    result = preview(fixture, entry_path="frontend/index.html")
+    assert result["discovery"]["api"]["url"] == f"http://127.0.0.1:{expected}/api/"
+    assert "must-never-escape" not in json.dumps(result)
+    assert not fixture.requests
+    # Explicit custom modes must not borrow the development URL.
+    (directory / "package.json").write_text(json.dumps({"scripts": {"dev": "vite --mode staging"}}))
+    assert preview(fixture, entry_path="frontend/index.html")["discovery"]["api"]["url"] == ""
+
+
+@pytest.mark.parametrize("filename,config,script,expected", [
+    ("vue.config.js", "module.exports={devServer:{port:5199,proxy:{'/api':{target:'http://localhost:8100'}}}}", "vue-cli-service serve", "http://127.0.0.1:8100/api/"),
+    ("next.config.mjs", "export default {async rewrites(){return [{source:'/api/:path*',destination:'http://localhost:8101/api/:path*'}]}}", "next dev", "http://127.0.0.1:8101/api/"),
+    ("next.config.js", "module.exports={async rewrites(){return [{source:'/api/:path*',destination:'http://localhost:8101/:path*'}]}}", "next dev", ""),
+    ("vue.config.js", "module.exports={devServer:{proxy:{'/api':{target:'http://localhost:8100',pathRewrite:{'^/api':''}}}}}", "vue-cli-service serve", ""),
+])
+def test_selected_static_framework_proxies_preserve_api_mapping(fixture, filename, config, script, expected):
+    directory = _source_project(fixture, package={"scripts": {"dev": script}}, config="")
+    (directory / filename).write_text(config, encoding="utf-8")
+    result = preview(fixture, entry_path="frontend/index.html")
+    assert result["discovery"]["api"]["url"] == expected
+    assert not fixture.requests
+
+
+def test_selected_backend_config_is_bounded_and_ambiguous_backends_are_not_guessed(fixture):
+    _source_project(fixture)
+    backend = fixture.root / "backend/src/main/resources"
+    backend.mkdir(parents=True)
+    (backend / "application.yml").write_text("server:\n  port: 8182\n  servlet:\n    context-path: /api\nspring:\n  datasource:\n    password: must-never-escape\n", encoding="utf-8")
+    result = preview(fixture, entry_path="frontend/index.html")
+    assert result["discovery"]["api"]["url"] == "http://127.0.0.1:8182/api/"
+    assert "must-never-escape" not in json.dumps(result)
+    other = fixture.root / "server/src/main/resources"
+    other.mkdir(parents=True)
+    (other / "application.properties").write_text("server.port=8183\n", encoding="utf-8")
+    assert preview(fixture, entry_path="frontend/index.html")["discovery"]["api"]["url"] == ""
+    assert not fixture.requests
+
+
+def test_explicit_api_rewrite_blocks_backend_environment_and_package_fallbacks(fixture):
+    directory = _source_project(fixture,
+        package={"scripts": {"dev": "vite"}, "proxy": "http://localhost:8184"},
+        config="export default {server:{proxy:{'/api':{target:'http://localhost:8182',rewrite:path=>path.replace(/^\\/api/,'')}}}}")
+    (directory / ".env").write_text("VITE_API_URL=http://localhost:8183/api\n", encoding="utf-8")
+    backend = fixture.root / "backend/src/main/resources"
+    backend.mkdir(parents=True)
+    (backend / "application.properties").write_text("server.port=8182\n", encoding="utf-8")
+    assert preview(fixture, entry_path="frontend/index.html")["discovery"]["api"]["url"] == ""
+    assert not fixture.requests
+
+
+def test_selected_live_context_is_lazy_filtered_and_does_not_connect(fixture):
+    _source_project(fixture)
+    calls = []
+    def context(project_id, user_id, cwd):
+        calls.append((project_id, user_id, cwd))
+        return {"frontend": {"url": "http://localhost:5193", "source": "当前项目联调", "ready": True},
+                "api": {"url": "http://localhost:8081/api", "source": "当前项目联调", "ready": False}}
+    fixture.app.state.ide_integration = SimpleNamespace(design_context=context)
+    fixture.client.get("/api/v1/code/projects/p/frontend-design")
+    assert not calls
+    result = preview(fixture, entry_path="frontend/index.html")
+    assert calls == [("p", "owner", "frontend")]
+    assert result["discovery"]["frontend"] == {"url": "http://127.0.0.1:5193/", "source": "当前项目联调", "ready": True}
+    assert result["runtime"]["suggested_url"] == "http://127.0.0.1:5193"
+    assert result["api_suggested_url"] == "http://127.0.0.1:8081/api/"
+    assert not fixture.requests
+    fixture.app.state.ide_integration.design_context = lambda *args: {"frontend": {"url": "http://localhost:80/private?token=secret", "source": "不应显示", "ready": True}}
+    assert preview(fixture, entry_path="frontend/index.html")["discovery"]["frontend"]["url"] == "http://127.0.0.1:5174/"
+
+
+def test_service_only_discovery_suggests_owned_integration_without_connecting(fixture):
+    (fixture.root / "index.html").unlink()
+    (fixture.root / "README.md").write_text("Development URL: http://localhost:5193\n", encoding="utf-8")
+    calls = []
+
+    def context(project_id, user_id, cwd):
+        calls.append((project_id, user_id, cwd))
+        return {"frontend": {"url": "http://localhost:5193", "source": "当前项目联调", "ready": True}}
+
+    fixture.app.state.ide_integration = SimpleNamespace(design_context=context)
+    info = fixture.client.get("/api/v1/code/projects/p/frontend-design").json()
+    assert calls == [("p", "owner", ".")]
+    assert info["service_entries"] == [{"url": "http://localhost:5193/", "label": "项目联调入口", "source": "当前项目联调", "ready": True}]
+    assert not fixture.requests
+
+
+SERVICE_STATUS = "/api/v1/code/projects/p/frontend-design/service-status"
+SERVICE_URL = "http://localhost:18070/"
+
+
+def test_service_status_reads_only_anonymous_same_origin_headers(fixture):
+    (fixture.root / "README.md").write_text(f"Development URL: {SERVICE_URL}\n", encoding="utf-8")
+    calls = []
+
+    class UnreadPage(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            pytest.fail("A service-status check must never read the document body")
+            yield b""
+
+    def head(request):
+        assert request.method == "HEAD" and request.headers["host"] == "localhost:18070"
+        assert request.url.host == "127.0.0.1"
+        assert not ({"cookie", "authorization", "referer"} & set(request.headers))
+        calls.append(request.url.path)
+        if request.url.path == "/web/login":
+            return httpx.Response(200, headers={"Content-Type": "text/html; charset=utf-8",
+                                                "X-Frame-Options": "SAMEORIGIN"}, stream=UnreadPage())
+        target = "/app" if request.url.path == "/" else "/web/login?redirect=private-route"
+        return httpx.Response(303, headers={"Location": target, "Set-Cookie": "session=private; Path=/"})
+
+    fixture.design.transport = httpx.MockTransport(head)
+    response = fixture.client.post(SERVICE_STATUS, json={"url": SERVICE_URL},
+                                   headers={"Authorization": "Bearer desktop", "Cookie": "desktop=private"})
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert response.json() == {"status": "online", "frame_policy": "restricted"}
+    assert calls == ["/", "/app", "/web/login"]
+
+
+@pytest.mark.parametrize(("headers", "policy"), [
+    ({}, "no_restriction_detected"),
+    ({"X-Frame-Options": "DENY"}, "restricted"),
+    ({"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'"}, "restricted"),
+    ({"Content-Security-Policy": "frame-ancestors *, frame-ancestors 'self'"}, "restricted"),
+    ({"Content-Security-Policy": "frame-ancestors https://studio.example"}, "unknown"),
+    ({"Content-Security-Policy-Report-Only": "frame-ancestors 'none'"}, "no_restriction_detected"),
+])
+def test_service_status_reports_final_html_frame_policy(fixture, headers, policy):
+    (fixture.root / "README.md").write_text(f"Development URL: {SERVICE_URL}\n", encoding="utf-8")
+    fixture.design.transport = httpx.MockTransport(lambda _: httpx.Response(200, headers={"Content-Type": "text/html", **headers}))
+    assert fixture.client.post(SERVICE_STATUS, json={"url": SERVICE_URL}).json() == {"status": "online", "frame_policy": policy}
+
+
+@pytest.mark.parametrize(("outcome", "status"), [
+    ("http://localhost:18071/login", "unknown"), ("https://external.example/login", "unknown"),
+    ("/", "unknown"), ("/api/account", "unknown"), ("timeout", "unknown"), ("refused", "offline"),
+])
+def test_service_status_stops_at_unconfirmed_or_unavailable_entry(fixture, outcome, status):
+    (fixture.root / "README.md").write_text(f"Development URL: {SERVICE_URL}\n", encoding="utf-8")
+    paths = []
+
+    def head(request):
+        paths.append(request.url.path)
+        if outcome == "timeout":
+            raise httpx.ReadTimeout("timed out", request=request)
+        if outcome == "refused":
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(302, headers={"Location": outcome})
+
+    fixture.design.transport = httpx.MockTransport(head)
+    assert fixture.client.post(SERVICE_STATUS, json={"url": SERVICE_URL}).json() == {"status": status, "frame_policy": "unknown"}
+    assert paths == ["/"]
+
+
+def test_service_status_requires_owned_selected_project_entry(fixture):
+    (fixture.root / "README.md").write_text(f"Development URL: {SERVICE_URL}\n", encoding="utf-8")
+    fixture.app.state.ide_integration = SimpleNamespace(design_context=lambda *args: {"frontend": {"url": "http://localhost:18071"}})
+    for url in ("http://localhost:18071", "http://localhost:8765", "http://other.example", SERVICE_URL + "?token=private"):
+        assert fixture.client.post(SERVICE_STATUS, json={"url": url}).status_code == 422
+    assert fixture.client.post(SERVICE_STATUS, json={"url": SERVICE_URL}, headers={"Origin": SERVICE_URL.rstrip("/")}).status_code == 422
+    assert fixture.client.post(SERVICE_STATUS.replace("/p/", "/unknown/"), json={"url": SERVICE_URL}).status_code == 404
+    assert not fixture.requests and not fixture.design.tickets
+
+
+def test_service_status_limits_total_redirects_and_elapsed_time(fixture):
+    (fixture.root / "README.md").write_text(f"Development URL: {SERVICE_URL}\n", encoding="utf-8")
+    paths = []
+    delay = 0
+
+    async def another_hop(request):
+        paths.append(request.url.path)
+        await asyncio.sleep(delay)
+        return httpx.Response(303, headers={"Location": f"/step{len(paths)}"})
+
+    fixture.design.transport = httpx.MockTransport(another_hop)
+    expected = {"status": "unknown", "frame_policy": "unknown"}
+    assert fixture.client.post(SERVICE_STATUS, json={"url": SERVICE_URL}).json() == expected
+    assert paths == ["/", "/step1", "/step2", "/step3", "/step4"]
+    paths.clear()
+    delay = 0.8
+    assert fixture.client.post(SERVICE_STATUS, json={"url": SERVICE_URL}).json() == expected
+    assert 1 <= len(paths) < 5
+
+
+def test_selected_discovery_survives_unavailable_integration_metadata(fixture):
+    _source_project(fixture)
+    def unavailable(*args):
+        raise RuntimeError("integration settings unreadable")
+    fixture.app.state.ide_integration = SimpleNamespace(design_context=unavailable)
+    assert preview(fixture, entry_path="frontend/index.html")["discovery"]["frontend"]["url"] == "http://127.0.0.1:5174/"
+    (fixture.root / "index.html").unlink()
+    (fixture.root / "frontend/index.html").unlink()
+    (fixture.root / "README.md").write_text("Development URL: http://localhost:5193\n", encoding="utf-8")
+    info = fixture.client.get("/api/v1/code/projects/p/frontend-design").json()
+    assert [entry["url"] for entry in info["service_entries"]] == ["http://localhost:5193/"]
 
 
 def test_source_runtime_with_live_url_uses_transformed_page(fixture):

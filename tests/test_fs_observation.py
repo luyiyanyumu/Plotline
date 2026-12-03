@@ -300,7 +300,10 @@ def test_agent_loop_enforces_the_policy_end_to_end(agent_home) -> None:
     provider = OfflineProvider(
         script=[
             OfflineProvider.tool_call_turn(
-                "write_file", {"path": "existing.py", "content": "clobbered\n"}
+                "write_file", {"path": "existing.py", "content": "clobbered\n", "_approval": {
+                    "purpose": "验证未先读取已有文件时会拒绝覆盖。",
+                    "effects": ["尝试覆盖测试夹具 existing.py，检查文件观察门禁。"],
+                }}
             ),
             OfflineProvider.text_turn("好，我改完了"),
         ]

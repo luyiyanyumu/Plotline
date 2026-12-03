@@ -202,14 +202,35 @@ test('failed and late deletion cannot discard current dialogue or affect another
 
 const all = node => [node, ...node.children.flatMap(all)]
 const nodeText = node => node.type === '#comment' ? '' : node.text + node.children.map(nodeText).join('')
-const byClass = (root, name) => all(root).find(node => String(node.props.class || '').split(/\s+/).includes(name))
+const hasClass = (node, name) => String(node.props.class || '').split(/\s+/).includes(name)
+const byClass = (root, name) => all(root).find(node => hasClass(node, name))
 const byText = (root, text) => all(root).find(node => node.type === 'button' && nodeText(node) === text)
+
+async function openConversations(root) {
+  if (!byClass(root, 'conversation-list')) {
+    byClass(root, 'conversation-trigger').props.onClick()
+    await settle()
+  }
+  assert.equal(byClass(root, 'conversation-trigger').props['aria-expanded'], true)
+  const list = byClass(root, 'conversation-list')
+  assert.ok(list)
+  return list
+}
+
+async function chooseConversation(root, title) {
+  const list = await openConversations(root)
+  byText(list, title).props.onClick()
+  await settle()
+  assert.equal(byClass(root, 'conversation-trigger').props['aria-expanded'], false)
+}
 
 // Real compiled AiPanel + ConversationTabs + real websocket/session composable.
 // Everything that could call HTTP or a model is a local fixture or a hard error.
 async function renderPanel(t) {
-  const savedApi = { ...api }, globals = Object.fromEntries(['WebSocket', 'location', 'localStorage', 'window', 'fetch'].map(key => [key, globalThis[key]]))
+  const savedApi = { ...api }, globals = Object.fromEntries(['WebSocket', 'location', 'localStorage', 'document', 'window', 'fetch'].map(key => [key, globalThis[key]]))
   const storage = memory(), histories = new Map(), sockets = [], sessions = [], warnings = [], unexpected = [], deleteRequests = [], promptDelivery = deferred()
+  const document = Object.assign(new EventTarget(), { activeElement: null })
+  const window = Object.assign(new EventTarget(), { localStorage: storage, innerWidth: 1024, innerHeight: 768 })
   class Socket {
     static OPEN = 1
     constructor(url) { this.url = url; this.readyState = 0; this.sent = []; sockets.push(this) }
@@ -221,7 +242,7 @@ async function renderPanel(t) {
   const fail = name => async () => { unexpected.push(name); throw new Error(`Unexpected real operation ${name}`) }
   for (const [name, value] of Object.entries(api)) if (typeof value === 'function') api[name] = fail(name)
   Object.assign(api, { events: async id => histories.get(id) || [], pendingApproval: async () => null, pendingQuestions: async () => ({ questions: [] }), checkpoints: async () => ({ busy: false }), webCapability: async () => ({ available: false }), prompt: () => promptDelivery.promise })
-  Object.assign(globalThis, { WebSocket: Socket, location: { protocol: 'http:', host: 'offline-conversations' }, localStorage: storage, window: { localStorage: storage }, fetch: fail('fetch') })
+  Object.assign(globalThis, { WebSocket: Socket, location: { protocol: 'http:', host: 'offline-conversations' }, localStorage: storage, document, window, fetch: fail('fetch') })
   const stub = Vue.defineComponent({ render: () => Vue.h('span') })
   const team = Vue.defineComponent({ render: () => Vue.h('div', { 'data-background-tasks': true }) })
   async function compile(file, full = false) {
@@ -250,7 +271,16 @@ async function renderPanel(t) {
     return new Function(...Object.keys(bindings), source.replace('export default', 'return'))(...Object.values(bindings))
   }
   const Panel = await compile('AiPanel.vue')
-  const node = (type, text = '') => Vue.markRaw({ type, text, props: {}, style: { display: '' }, children: [], parent: null, scrollTop: 0, scrollHeight: 400, clientHeight: 200 })
+  const node = (type, text = '') => Vue.markRaw({
+    type, text, props: {}, style: { display: '' }, children: [], parent: null, scrollTop: 0, scrollHeight: 400, clientHeight: 200,
+    getBoundingClientRect: () => ({ left: 540, right: 780, top: 80, bottom: 110, width: 240, height: 30 }),
+    focus() { document.activeElement = this },
+    contains(target) { return all(this).includes(target) },
+    querySelectorAll(selector) {
+      assert.equal(selector, '.select-conversation:not(:disabled)')
+      return all(this).filter(child => hasClass(child, 'select-conversation') && !child.props.disabled)
+    },
+  })
   const remove = child => { if (child.parent) child.parent.children.splice(child.parent.children.indexOf(child), 1); child.parent = null }
   const insert = (child, parent, anchor) => { remove(child); const i = anchor ? parent.children.indexOf(anchor) : -1; parent.children.splice(i < 0 ? parent.children.length : i, 0, child); child.parent = parent }
   const renderer = Vue.createRenderer({ createElement: type => node(type), createText: text => node('#text', text), createComment: text => node('#comment', text), insert, remove,
@@ -271,24 +301,30 @@ async function renderPanel(t) {
   return { root, props, storage, histories, sessions, sockets, deleteRequests, promptDelivery, session: () => sessions.at(-1), input: () => all(root).find(node => node.type === 'textarea'), remount: async () => { app.unmount(); app = make(); await settle() } }
 }
 
-test('real root dialogue tabs show one selection and keep independent drafts with no worker selector', async t => {
+test('real root dialogue dropdown shows one selection and keeps independent drafts with no worker selector', async t => {
   const f = await renderPanel(t)
   assert.equal(all(f.root).some(node => node.props['aria-label'] === '选择项目智能体'), false)
   assert.ok(byText(f.root, '新建对话'))
+  assert.equal(byClass(f.root, 'conversation-trigger').props['aria-expanded'], false)
+  assert.match(nodeText(byClass(f.root, 'conversation-trigger')), /Lead/)
+  assert.equal(byClass(f.root, 'conversation-list'), undefined)
   f.input().input('Lead未发出的草稿'); await settle()
-  byText(f.root, '新对话1').props.onClick(); await settle()
+  await chooseConversation(f.root, '新对话1')
   assert.equal(f.session().sessionId.value, 'chat')
   assert.equal(f.input().value, '')
   assert.ok(all(f.root).some(node => node.props['data-background-tasks']))
-  assert.equal(all(f.root).filter(node => node.props['aria-label']?.startsWith('删除对话 ')).length, 2, 'default and independent chats both expose deletion')
-  all(f.root).find(node => node.props['aria-label'] === '删除对话 Lead').props.onClick({ stopPropagation() {} })
+  const list = await openConversations(f.root)
+  const selected = all(list).filter(node => node.props['aria-current'] === 'true')
+  assert.deepEqual(selected.map(nodeText), ['新对话1'])
+  assert.equal(document.activeElement, selected[0])
+  assert.equal(all(list).filter(node => node.props['aria-label']?.startsWith('删除对话 ')).length, 2, 'default and independent chats both expose deletion')
+  all(list).find(node => node.props['aria-label'] === '删除对话 Lead').props.onClick()
   assert.deepEqual(f.deleteRequests, ['lead'], 'the default close button passes the real session identity through AiPanel')
   assert.equal(f.session().sessionId.value, 'chat', 'asking to delete the default does not select it')
   assert.equal(nodeText(byClass(f.root, 'title')), '项目对话')
   f.input().input('项目独立草稿'); await settle()
-  byText(f.root, 'Lead').props.onClick(); await settle(); assert.equal(f.input().value, 'Lead未发出的草稿')
-  byText(f.root, '新对话1').props.onClick(); await settle(); assert.equal(f.input().value, '项目独立草稿')
-  assert.equal(all(f.root).filter(node => node.props.role === 'tab' && node.props['aria-selected']).length, 1)
+  await chooseConversation(f.root, 'Lead'); assert.equal(f.input().value, 'Lead未发出的草稿')
+  await chooseConversation(f.root, '新对话1'); assert.equal(f.input().value, '项目独立草稿')
   await f.remount(); assert.equal(f.input().value, '项目独立草稿')
   f.props.draftScope = 'another-owner:project-a'; await settle(); assert.equal(f.input().value, '')
 })
@@ -297,11 +333,11 @@ test('switching real session subscriptions never sends cancel, ignores old frame
   const f = await renderPanel(t), old = f.sockets.at(-1)
   old.open(); old.emit({ seq: 0, type: 'session_meta', payload: { busy: true, phase: 'model_streaming' } }); await settle()
   assert.equal(f.session().busy.value, true)
-  byText(f.root, '新对话1').props.onClick(); await settle()
+  await chooseConversation(f.root, '新对话1')
   assert.equal(old.readyState, 3); assert.deepEqual(old.sent, [])
   old.emit({ seq: 9, type: 'done', payload: { text: '旧会话的迟到结果', stop_reason: 'end_turn' } }); await settle()
   assert.equal(f.session().timeline.value.some(event => event.seq === 9), false)
-  byText(f.root, 'Lead').props.onClick(); await settle()
+  await chooseConversation(f.root, 'Lead')
   f.sockets.at(-1).open(); f.sockets.at(-1).emit({ seq: 0, type: 'session_meta', payload: { busy: true, phase: 'tools' } }); await settle()
   assert.equal(f.session().busy.value, true); assert.equal(f.session().phase.value, 'tools')
   assert.equal(f.sockets.flatMap(socket => socket.sent).some(command => command.type === 'cancel'), false)
@@ -311,11 +347,11 @@ test('failed delivery after switching restores the original dialogue draft witho
   const f = await renderPanel(t)
   f.input().input('需要恢复到Lead的消息'); await settle()
   const send = byText(f.root, '发送').props.onClick()
-  byText(f.root, '新对话1').props.onClick(); await settle()
+  await chooseConversation(f.root, '新对话1')
   f.input().input('新对话自己的输入'); await settle()
   f.promptDelivery.reject(new Error('离线失败')); await send; await settle()
   assert.equal(f.input().value, '新对话自己的输入')
-  byText(f.root, 'Lead').props.onClick(); await settle()
+  await chooseConversation(f.root, 'Lead')
   assert.equal(f.input().value, '需要恢复到Lead的消息')
   await f.remount(); assert.equal(f.input().value, '需要恢复到Lead的消息')
 })

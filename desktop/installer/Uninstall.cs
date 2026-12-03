@@ -4,7 +4,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -20,8 +22,34 @@ namespace CodeAgent.Installer
 
     internal static class InstallCommon
     {
+#if PLOTLINE_RUST_INSTALLER
+        internal const string AppId = "PlotlineRust";
+        internal const string DisplayName = "Plotline Rust";
+        internal const string LegacyDisplayName = DisplayName;
+        internal const string ProgramFolder = "PlotlineRust";
+        internal const string UninstallExe = "Plotline Rust Uninstall.exe";
+        internal const string RegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\PlotlineRust";
+        internal const string BusyMessage = "请先保存工作，正常退出 Plotline Rust 窗口和后台，再重试。";
+
+        internal static string RustHome()
+        {
+            string configured = Environment.GetEnvironmentVariable("CODE_AGENT_RUST_HOME");
+            string path = String.IsNullOrEmpty(configured)
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".code-agent-rust-desktop") : configured;
+            string prefix = Path.GetPathRoot(path);
+            if (String.IsNullOrEmpty(prefix) || prefix.Length < 2 || prefix.EndsWith(":", StringComparison.Ordinal) || Equal(path, prefix))
+                throw new InvalidOperationException("请为 Rust 数据选择独立的绝对路径。");
+            return Canonical(path);
+        }
+#else
         internal const string AppId = "CodeAgent";
+        internal const string DisplayName = "Plotline";
+        internal const string LegacyDisplayName = "Code-agent";
+        internal const string ProgramFolder = "Code-agent";
+        internal const string UninstallExe = "Code-agent Uninstall.exe";
         internal const string RegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\CodeAgent";
+        internal const string BusyMessage = "可点击“停止后台并重试”；窗口内的未保存内容和运行中任务仍会受到保护。";
+#endif
         internal const string ManifestName = "installation-manifest.json";
         internal static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
 
@@ -105,6 +133,11 @@ namespace CodeAgent.Installer
             string drive = Canonical(Path.GetPathRoot(target));
             string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             string data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Code-agent", "data");
+#if PLOTLINE_RUST_INSTALLER
+            foreach (string ownedData in new[] { RustHome(), Path.Combine(profile, ".code-agent-rust-desktop") })
+                if (Equal(target, ownedData) || Inside(target, ownedData) || Inside(ownedData, target))
+                    throw new InvalidOperationException("安装目录与 Rust 用户数据目录必须分开。");
+#endif
             if (Equal(target, drive) || Equal(target, profile) || Equal(target, Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData))
                 || Equal(target, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles))
                 || Equal(target, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86))
@@ -113,7 +146,7 @@ namespace CodeAgent.Installer
                 || Equal(target, Environment.GetFolderPath(Environment.SpecialFolder.Windows))
                 || Inside(target, Environment.GetFolderPath(Environment.SpecialFolder.Windows))
                 || Equal(target, data) || Inside(data, target) || Inside(target, data))
-                throw new InvalidOperationException("该目录不能用作应用安装目录，请选择独立的 Code-agent 文件夹。");
+                throw new InvalidOperationException("该目录不能用作应用安装目录，请选择独立的 " + DisplayName + " 文件夹。");
             NoLinks(target);
             return target;
         }
@@ -121,13 +154,13 @@ namespace CodeAgent.Installer
         internal static Dictionary<string, object> ReadManifest(string root)
         {
             string path = Path.Combine(root, ManifestName);
-            if (!File.Exists(path) || new FileInfo(path).Length > 32 * 1024 * 1024) throw new InvalidOperationException("未找到有效的 Code-agent 安装清单。");
+            if (!File.Exists(path) || new FileInfo(path).Length > 32 * 1024 * 1024) throw new InvalidOperationException("未找到有效的 " + DisplayName + " 安装清单。");
             Dictionary<string, object> manifest = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8));
             object value;
             if (!manifest.TryGetValue("appId", out value) || Convert.ToString(value) != AppId
                 || !manifest.TryGetValue("schemaVersion", out value) || Convert.ToInt32(value) != 1
                 || !manifest.TryGetValue("installRoot", out value) || !Equal(Convert.ToString(value), root)
-                || !manifest.ContainsKey("files")) throw new InvalidOperationException("Code-agent 安装身份校验失败。");
+                || !manifest.ContainsKey("files")) throw new InvalidOperationException(DisplayName + " 安装身份校验失败。");
             return manifest;
         }
 
@@ -141,30 +174,40 @@ namespace CodeAgent.Installer
                     ProcessModule module = process.MainModule;
                     if (module == null) continue;
                     string executable = module.FileName;
-                    if (Inside(executable, root)) throw new RunningApplicationException(root, "检测到旧版后台服务仍在运行。可点击“停止后台并重试”安全停止服务后继续；正在执行的任务会受到保护。");
+                    if (Inside(executable, root)) throw new RunningApplicationException(root, "检测到旧版后台服务仍在运行。" + BusyMessage);
                 }
                 catch (System.ComponentModel.Win32Exception) { }
                 catch (RunningApplicationException) { throw; }
                 catch (InvalidOperationException error)
                 {
-                    if (error.Message.StartsWith("Code-agent", StringComparison.Ordinal)) throw;
+                    if (error.Message.StartsWith(DisplayName, StringComparison.Ordinal)) throw;
                 }
                 finally { process.Dispose(); }
             }
         }
 
-        internal static Func<string[]> ShortcutLocations = DefaultShortcutPaths;
+        internal static Func<string[]> ShortcutLocations = () => DefaultShortcutPaths(DisplayName);
+#if PLOTLINE_RUST_INSTALLER
+        internal static Func<string[]> LegacyShortcutLocations = () => new string[0];
+#else
+        internal static Func<string[]> LegacyShortcutLocations = () => DefaultShortcutPaths(LegacyDisplayName);
+#endif
 
         internal static string[] ShortcutPaths() { return ShortcutLocations(); }
 
+#if PLOTLINE_RUST_INSTALLER
+        internal static string MainExecutable(string root) { return Path.Combine(root, "Plotline Rust.exe"); }
+        internal static bool OwnExecutable(string path, string root) { return !String.IsNullOrWhiteSpace(path) && Equal(path, MainExecutable(root)); }
+#else
         internal static string MainExecutable(string root) { return Path.Combine(root, File.Exists(Path.Combine(root, "Code-agent.exe")) ? "Code-agent.exe" : "Code-agent Launcher.exe"); }
-        private static bool OwnExecutable(string path, string root) { return Equal(path, Path.Combine(root, "Code-agent.exe")) || Equal(path, Path.Combine(root, "Code-agent Launcher.exe")); }
+        internal static bool OwnExecutable(string path, string root) { return !String.IsNullOrWhiteSpace(path) && (Equal(path, Path.Combine(root, "Code-agent.exe")) || Equal(path, Path.Combine(root, "Code-agent Launcher.exe"))); }
+#endif
 
-        private static string[] DefaultShortcutPaths()
+        private static string[] DefaultShortcutPaths(string name)
         {
             return new string[] {
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Code-agent.lnk"),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Code-agent", "Code-agent.lnk")
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), name + ".lnk"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), name, name + ".lnk")
             };
         }
 
@@ -174,8 +217,46 @@ namespace CodeAgent.Installer
         internal static object Get(object target, string name) { return target.GetType().InvokeMember(name, BindingFlags.GetProperty, null, target, null); }
         internal static void Release(object value) { if (value != null && System.Runtime.InteropServices.Marshal.IsComObject(value)) System.Runtime.InteropServices.Marshal.FinalReleaseComObject(value); }
 
-        internal static void CreateShortcuts(string root)
+        private static string ShortcutIcon(string root, string executable)
         {
+            string directory = Path.Combine(root, "desktop", "icons");
+            if (!Directory.Exists(directory)) return executable;
+            try
+            {
+                NoLinks(directory);
+                string[] candidates = Directory.EnumerateFiles(directory, "plotline-*.ico")
+                    .Where(path => Regex.IsMatch(Path.GetFileName(path), @"\Aplotline-[a-f0-9]{64}\.ico\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                    .Take(2).ToArray();
+                if (candidates.Length != 1) return executable;
+                string pathToIcon = candidates[0];
+                NoLinks(pathToIcon);
+                using (BinaryReader reader = new BinaryReader(File.OpenRead(pathToIcon)))
+                {
+                    Stream file = reader.BaseStream;
+                    if (file.Length < 22 || file.Length > 1024 * 1024 || reader.ReadUInt16() != 0 || reader.ReadUInt16() != 1)
+                        return executable;
+                    int frames = reader.ReadUInt16();
+                    if (frames == 0 || frames > (file.Length - 6) / 16) return executable;
+                    file.Position = 0;
+                    using (SHA256 sha = SHA256.Create())
+                    {
+                        string expected = "plotline-" + BitConverter.ToString(sha.ComputeHash(file)).Replace("-", "") + ".ico";
+                        if (String.Equals(Path.GetFileName(pathToIcon), expected, StringComparison.OrdinalIgnoreCase)) return pathToIcon;
+                    }
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (InvalidOperationException) { }
+            return executable;
+        }
+
+        internal static string[] CreateShortcuts(string root)
+        {
+            List<string> created = new List<string>();
+            Dictionary<string, byte[]> updated = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            string executable = MainExecutable(root);
+            string icon = ShortcutIcon(root, executable);
             object shell = null;
             try
             {
@@ -190,29 +271,39 @@ namespace CodeAgent.Installer
                         if (File.Exists(path))
                         {
                             string current = Convert.ToString(Get(link, "TargetPath"));
-                            if (!String.IsNullOrEmpty(current) && !OwnExecutable(current, root))
+                            if (!OwnExecutable(current, root))
                                 throw new InvalidOperationException("发现同名的其他快捷方式，未覆盖：" + path);
+                            updated.Add(path, File.ReadAllBytes(path));
                         }
-                        Set(link, "TargetPath", MainExecutable(root));
+                        else created.Add(path);
+                        Set(link, "TargetPath", executable);
                         Set(link, "WorkingDirectory", root);
-                        Set(link, "Description", "Code-agent 编码智能体");
-                        Set(link, "IconLocation", MainExecutable(root) + ",0");
+                        Set(link, "Description", DisplayName + " 编码工作台");
+                        Set(link, "IconLocation", icon + ",0");
                         link.GetType().InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
                     }
                     finally { Release(link); }
                 }
             }
+            catch
+            {
+                foreach (KeyValuePair<string, byte[]> previous in updated)
+                    File.WriteAllBytes(previous.Key, previous.Value);
+                RemoveOwnedShortcuts(root, created);
+                throw;
+            }
             finally { Release(shell); }
+            return created.ToArray();
         }
 
-        internal static void Register(string root, string version, long bytes)
+        internal static void Register(string root, string version, long bytes, string name = DisplayName)
         {
             using (RegistryKey key = Registry.CurrentUser.CreateSubKey(RegistryPath))
             {
-                key.SetValue("DisplayName", "Code-agent"); key.SetValue("DisplayVersion", version); key.SetValue("Publisher", "Code-agent");
+                key.SetValue("DisplayName", name); key.SetValue("DisplayVersion", version); key.SetValue("Publisher", name);
                 key.SetValue("InstallLocation", root); key.SetValue("DisplayIcon", MainExecutable(root));
-                key.SetValue("UninstallString", Quote(Path.Combine(root, "Code-agent Uninstall.exe")));
-                key.SetValue("QuietUninstallString", Quote(Path.Combine(root, "Code-agent Uninstall.exe")) + " --silent");
+                key.SetValue("UninstallString", Quote(Path.Combine(root, UninstallExe)));
+                key.SetValue("QuietUninstallString", Quote(Path.Combine(root, UninstallExe)) + " --silent");
                 key.SetValue("EstimatedSize", (int)Math.Min(Int32.MaxValue, bytes / 1024), RegistryValueKind.DWord);
                 key.SetValue("NoModify", 1, RegistryValueKind.DWord); key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
                 key.SetValue("URLInfoAbout", "https://github.com/luyiyanyumu/Code-agent");
@@ -225,11 +316,36 @@ namespace CodeAgent.Installer
             {
                 if (key != null && Equal(Convert.ToString(key.GetValue("InstallLocation", "")), root)) Registry.CurrentUser.DeleteSubKeyTree(RegistryPath, false);
             }
+            RemoveOwnedShortcuts(root, ShortcutPaths());
+            RemoveOwnedShortcuts(root, LegacyShortcutLocations());
+        }
+
+        internal static void RemoveLegacyShortcuts(string root)
+        {
+            // Keep a blocked old link usable. The new link and registration are
+            // already in place, and the next upgrade can retry the cleanup.
+            foreach (string path in LegacyShortcutLocations())
+            {
+                try { RemoveOwnedShortcuts(root, new[] { path }); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                catch (System.Runtime.InteropServices.COMException) { }
+                catch (TargetInvocationException error)
+                {
+                    if (!(error.InnerException is System.Runtime.InteropServices.COMException)) throw;
+                }
+            }
+        }
+
+        internal static void RemoveOwnedShortcuts(string root, IEnumerable<string> paths)
+        {
+            string[] existing = paths.Where(File.Exists).ToArray();
+            if (existing.Length == 0) return;
             object shell = null;
             try
             {
                 shell = Shell();
-                foreach (string path in ShortcutPaths()) if (File.Exists(path))
+                foreach (string path in existing)
                 {
                     object link = null;
                     try { link = Shortcut(shell, path); if (OwnExecutable(Convert.ToString(Get(link, "TargetPath")), root)) File.Delete(path); }
@@ -255,7 +371,7 @@ namespace CodeAgent.Installer
             {
                 if (File.Exists(path)) File.Delete(path);
                 string directory = Path.GetDirectoryName(path);
-                while (Inside(directory, root)) { directories.Add(directory); directory = Path.GetDirectoryName(directory); }
+                while (Inside(directory, root) && directories.Add(directory)) directory = Path.GetDirectoryName(directory);
             }
             foreach (string directory in directories.OrderByDescending(value => value.Length))
                 if (Directory.Exists(directory) && Directory.GetFileSystemEntries(directory).Length == 0) Directory.Delete(directory);
@@ -268,6 +384,52 @@ namespace CodeAgent.Installer
             if (String.IsNullOrEmpty(path)) return;
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
             File.WriteAllText(path, Json.Serialize(new Dictionary<string, object> { { "ok", ok }, { "message", message } }), Encoding.UTF8);
+        }
+    }
+
+    // Installer and uninstall helper change files only while the launcher cannot start.
+    internal sealed class MaintenanceLock : IDisposable
+    {
+        private readonly List<Mutex> held = new List<Mutex>();
+
+        internal static string LauncherMutexName(string identity)
+        {
+            using (SHA256 hash = SHA256.Create())
+                return "Local\\CodeAgentDesktopLauncher-" + BitConverter.ToString(hash.ComputeHash(
+                    Encoding.UTF8.GetBytes(identity.ToLowerInvariant()))).Replace("-", "").ToLowerInvariant().Substring(0, 32);
+        }
+
+        internal static MaintenanceLock Acquire(string root)
+        {
+            MaintenanceLock scope = new MaintenanceLock();
+            try
+            {
+#if PLOTLINE_RUST_INSTALLER
+                scope.Take("Local\\PlotlineRustSetup-" + Environment.UserDomainName + "-" + Environment.UserName, root,
+                    "另一项 Plotline Rust 安装或卸载正在进行，请稍候重试。");
+                scope.Take(LauncherMutexName(InstallCommon.DisplayName + "|" + InstallCommon.RustHome()), root, InstallCommon.BusyMessage);
+#endif
+                scope.Take(LauncherMutexName(root), root, "检测到 " + InstallCommon.DisplayName + " 窗口或安装程序仍在运行。" + InstallCommon.BusyMessage);
+                return scope;
+            }
+            catch { scope.Dispose(); throw; }
+        }
+
+        private void Take(string name, string root, string message)
+        {
+            Mutex mutex = new Mutex(false, name);
+            bool owns;
+            try { owns = mutex.WaitOne(0); }
+            catch (AbandonedMutexException) { owns = true; }
+            catch { mutex.Dispose(); throw; }
+            if (!owns) { mutex.Dispose(); throw new RunningApplicationException(root, message); }
+            held.Add(mutex);
+        }
+
+        public void Dispose()
+        {
+            for (int i = held.Count - 1; i >= 0; i--) { held[i].ReleaseMutex(); held[i].Dispose(); }
+            held.Clear();
         }
     }
 
@@ -285,14 +447,14 @@ namespace CodeAgent.Installer
                 InstallCommon.CheckArgs(args, "--silent", "--remove-root", "--wait-pid", "--result-file");
                 string removeRoot = InstallCommon.Argument(args, "--remove-root", null);
                 string root = InstallCommon.ValidateTarget(removeRoot ?? AppDomain.CurrentDomain.BaseDirectory);
-                Dictionary<string, object> manifest = InstallCommon.ReadManifest(root);
                 if (removeRoot == null)
                 {
-                    if (!silent && MessageBox.Show("卸载 Code-agent？\r\n\r\n应用文件和快捷方式会移除，会话、模型配置和项目文件会保留。请先退出应用并停止保留的后台服务。", "卸载 Code-agent", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return 0;
+                    InstallCommon.ReadManifest(root);
+                    if (!silent && MessageBox.Show("卸载 " + InstallCommon.DisplayName + "？\r\n\r\n应用文件和快捷方式会移除，会话、模型配置和项目文件会保留。请先退出应用并停止保留的后台服务。", "卸载 " + InstallCommon.DisplayName, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return 0;
                     InstallCommon.EnsureIdle(root);
                     string temporary = Path.Combine(Path.GetTempPath(), "Code-agent-uninstall-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(temporary);
-                    string helper = Path.Combine(temporary, "Code-agent Uninstall.exe");
+                    string helper = Path.Combine(temporary, InstallCommon.UninstallExe);
                     File.Copy(Assembly.GetExecutingAssembly().Location, helper);
                     ProcessStartInfo start = new ProcessStartInfo
                     {
@@ -309,17 +471,21 @@ namespace CodeAgent.Installer
                     try { using (Process parent = Process.GetProcessById(waitPid)) if (!parent.WaitForExit(15000)) throw new InvalidOperationException("卸载程序尚未退出，请稍后重试。"); }
                     catch (ArgumentException) { }
                 }
-                InstallCommon.EnsureIdle(root);
-                InstallCommon.RemoveOwnedFiles(root, manifest);
-                InstallCommon.RemoveRegistration(root);
-                InstallCommon.Result(resultFile, true, "Code-agent 已卸载，用户数据已保留。");
-                if (!silent) MessageBox.Show("Code-agent 已卸载。\r\n\r\n会话、模型配置和项目文件已保留。", "Code-agent", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                using (MaintenanceLock scope = MaintenanceLock.Acquire(root))
+                {
+                    Dictionary<string, object> manifest = InstallCommon.ReadManifest(root);
+                    InstallCommon.EnsureIdle(root);
+                    InstallCommon.RemoveOwnedFiles(root, manifest);
+                    InstallCommon.RemoveRegistration(root);
+                }
+                InstallCommon.Result(resultFile, true, InstallCommon.DisplayName + " 已卸载，用户数据已保留。");
+                if (!silent) MessageBox.Show(InstallCommon.DisplayName + " 已卸载。\r\n\r\n会话、模型配置和项目文件已保留。", InstallCommon.DisplayName, MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 0;
             }
             catch (Exception error)
             {
                 InstallCommon.Result(resultFile, false, error.Message);
-                if (!silent) MessageBox.Show(error.Message, "无法卸载 Code-agent", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (!silent) MessageBox.Show(error.Message, "无法卸载 " + InstallCommon.DisplayName, MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
         }

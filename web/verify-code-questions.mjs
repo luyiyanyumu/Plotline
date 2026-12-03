@@ -22,7 +22,7 @@ if (!process.argv[2]) {
     optimizeDeps: { include: ['vue', 'marked'] }, logLevel: 'warn' })
   await vite.listen()
 }
-const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const { chromium } = loaded.default || loaded
 let browser, failure
 const checks = [], errors = [], unexpected = [], mutations = [], socketWrites = []
@@ -65,7 +65,7 @@ try {
   const source = await (await fetch(`${base}/src/components/code/AiPanel.vue`)).text()
   const vuePath = source.match(/from ["']([^"']*vue\.js[^"']*)["']/)?.[1]
   assert.ok(vuePath, 'The isolated Vite fixture must be running')
-  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
   const context = await browser.newContext({ viewport: { width: 1120, height: 970 }, serviceWorkers: 'block' })
   await context.addInitScript(() => {
     const sockets = new Set(), opened = {}, sent = []

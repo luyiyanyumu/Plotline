@@ -2,7 +2,7 @@
 import { Marked } from 'marked'
 import { normalizeHoverDocumentation } from './hoverDocumentation.js'
 import { buildQuickDocumentation } from './quickDocumentation.js'
-import { usefulAttributes } from './compactSymbolHover.js'
+import { displayTypeLabel, usefulAttributes } from './compactSymbolHover.js'
 import { documentationTranslationPresentation } from './symbolHoverDocumentation.js'
 import { BUSINESS_SOURCE_LABEL, displayBusiness } from './businessMeaningDisplay.js'
 
@@ -109,10 +109,32 @@ function isContextSection(section) {
   return blocks.length && blocks.every(block => block.type === 'paragraph' && (sourceLine(plain(block.tokens) || block.text)
     || namespace.test((plain(block.tokens) || block.text || '').trim())))
 }
-function leadingDeclaration(rows, symbol) {
+function verifiedSignatureDeclaration(section, signature) {
+  if (!signature || typeof signature.value !== 'string' || !signature.value.trim() || signature.value.length > 8192
+    || section.kind === 'plaintext') return null
+  const value = signature.value.trim()
+  if (section.kind === 'code') return section.value.trim() === value
+    ? { declaration: section.value, language: section.language || signature.language || 'plaintext', remainder: '', section } : null
+  const block = paragraphs(section.value)[0]
+  if (!block || !['code', 'paragraph'].includes(block.type)) return null
+  const source = section.value.trimStart()
+  if (block.type === 'code') {
+    const fenced = /^(?:[ \t]*\r?\n)*[ \t]*(`{3,}|~{3,})[^\r\n]*\r?\n([\s\S]*?)\r?\n[ \t]*\1[ \t]*(?:\r?\n|$)/.exec(section.value)
+    if (fenced && fenced[2].trim().replace(/\r\n|\r/g, '\n') === value.replace(/\r\n|\r/g, '\n')) {
+      return { declaration: fenced[2], language: signature.language || 'plaintext', remainder: section.value.slice(fenced[0].length), section }
+    }
+  }
+  // Paragraph signatures need an explicit LSP label. A prose paragraph with a
+  // code sample later in the section cannot be promoted by cached metadata.
+  if (block.type === 'paragraph' && !/^\((?:function|method|class|variable|parameter|property|const)\)\s+/.test(value)) return null
+  const text = block.type === 'code' ? block.text : plain(block.tokens)
+  if (text.trim() !== value || !source.startsWith(block.raw)) return null
+  return { declaration: value, language: signature.language || 'plaintext', remainder: source.slice(block.raw.length), section }
+}
+function leadingDeclaration(rows, symbol, signature) {
   for (const section of rows) {
     if (isContextSection(section)) continue
-    return declarationOf(section, symbol)
+    return declarationOf(section, symbol) || verifiedSignatureDeclaration(section, signature)
   }
   return null
 }
@@ -152,8 +174,8 @@ export function buildFullSymbolDocumentation(document, { original = false } = {}
   const storedOriginal = validRows(document.originalSections)
   const restoredOriginal = normalizeHoverDocumentation(document._code_agent_original?.contents)
   const originalRows = storedOriginal.length ? storedOriginal : restoredOriginal.length ? restoredOriginal : serverRows
-  const declaration = leadingDeclaration(serverRows, symbol)
-  const actualDeclaration = original ? leadingDeclaration(rawServerRows(document, originalRows), symbol) || declaration : declaration
+  const declaration = leadingDeclaration(serverRows, symbol, document.signature)
+  const actualDeclaration = original ? leadingDeclaration(rawServerRows(document, originalRows), symbol, document.signature) || declaration : declaration
   const links = buildQuickDocumentation({ sections: original ? originalRows : [...base, ...validRows([document.businessSection])] }).links
   const provenance = [], provenanceSeen = new Set()
   function remember(label, value) {
@@ -175,7 +197,12 @@ export function buildFullSymbolDocumentation(document, { original = false } = {}
   if (document.businessReadError) remember('项目说明状态', document.businessReadError)
   if (businessMeaning && business && BUSINESS_SOURCE_LABEL[business.source]) remember('功能来源', BUSINESS_SOURCE_LABEL[business.source])
   const metadata = [], type = symbol.returnType || symbol.type
-  if (type) metadata.push({ label: symbol.returnType || symbol.typeLabel === '返回类型' ? '返回类型' : '类型', value: String(type), code: true })
+  if (type) metadata.push({ label: displayTypeLabel(symbol), value: String(type), code: true })
+  if (symbol.typeExplanation) metadata.push({ label: '类型说明', value: String(symbol.typeExplanation) })
+  if (Array.isArray(symbol.parameters) && symbol.parameters.length) {
+    metadata.push({ label: '参数', value: symbol.parameters.filter(item => item && typeof item.name === 'string')
+      .map(item => item.name + (typeof item.type === 'string' && item.type ? `: ${item.type}` : '')).join('、'), code: true })
+  }
   const attributes = usefulAttributes(symbol)
   if (attributes.length) metadata.push({ label: '属性', value: attributes.join(' · ') })
   const output = { title: symbol.name || document.title || '完整说明', category: symbol.category || '',

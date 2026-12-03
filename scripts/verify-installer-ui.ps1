@@ -11,6 +11,7 @@ $arguments = @('/nologo', '/target:winexe', '/platform:x64', '/utf8output', '/ma
     '/reference:System.dll', '/reference:System.Core.dll', '/reference:System.Drawing.dll', '/reference:System.Windows.Forms.dll',
     '/reference:System.Web.Extensions.dll', '/reference:System.IO.Compression.dll', '/reference:System.IO.Compression.FileSystem.dll',
     (Join-Path $workspace 'desktop\installer\Program.cs'), (Join-Path $workspace 'desktop\installer\Uninstall.cs'),
+    (Join-Path $workspace 'desktop\installer\PayloadSource.cs'),
     (Join-Path $workspace 'desktop\installer\UiVerification.cs'))
 & $csc @arguments
 if ($LASTEXITCODE -ne 0) { throw 'Installer UI fixture compilation failed.' }

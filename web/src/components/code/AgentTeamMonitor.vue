@@ -69,7 +69,7 @@ onBeforeUnmount(() => { disposed = true; closeMonitor(false) })
     <dialog ref="modal" class="team-monitor" tabindex="-1" :aria-labelledby="titleId" @cancel.prevent="closeMonitor()" @keydown.stop="keepFocus">
       <div v-if="opened" class="monitor-shell">
         <header class="monitor-heading">
-          <div class="monitor-identity"><span class="monitor-symbol"><UiIcon name="git-branch" :size="22" /></span><div><div class="monitor-eyebrow">CODE-AGENT / 当前对话</div><h2 :id="titleId">多智能体协作</h2></div></div>
+          <div class="monitor-identity"><span class="monitor-symbol"><UiIcon name="git-branch" :size="22" /></span><div><div class="monitor-eyebrow">Plotline / 当前对话</div><h2 :id="titleId">多智能体协作</h2></div></div>
           <div class="heading-actions"><span class="update-label"><i />状态随任务更新</span><button :disabled="loading" @click="emit('refresh')"><UiIcon name="refresh" :size="14" />{{ loading ? '刷新中' : '刷新' }}</button><button class="monitor-close" aria-label="关闭协作视图" @click="closeMonitor()"><UiIcon name="close" :size="18" /></button></div>
         </header>
         <div class="monitor-statusbar" role="status">

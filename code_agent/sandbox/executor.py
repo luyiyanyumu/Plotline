@@ -198,8 +198,9 @@ def _maybe_posix_hint(text: str) -> str:
         return text
     return text + (
         "\n\n[hint] 这台 Windows 上没有 bash，`bash` 工具实际走的是 cmd.exe："
-        "head/grep/sed/awk/cat 这类 POSIX 工具都不可用。请改用 pwsh 工具、"
-        "或 cmd 内置命令（findstr / find / type / dir），或装 Git Bash 后把 "
+        "head/grep/sed/awk/cat 这类 POSIX 工具都不可用。源码查看请使用当前可用的 "
+        "read_file / grep / glob / list_dir；其他命令请使用 cmd 语法，"
+        "或装 Git Bash 后把 "
         "CODE_AGENT_BASH 指向 bash.exe。"
     )
 

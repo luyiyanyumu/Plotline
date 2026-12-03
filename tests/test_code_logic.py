@@ -128,6 +128,33 @@ def test_steps_keep_order_and_nesting(env):
     assert out["counts"]["returns"] == 2
 
 
+def test_source_logic_names_alternative_branches_in_source_order():
+    source = """def decide(value):
+    try:
+        if value > 0:
+            return 1
+        elif value < 0:
+            return -1
+        else:
+            return 0
+    except TypeError:
+        return None
+    finally:
+        record()
+"""
+    result = logic.source_logic({"path": "decide.py", "line": 1, "kind": "function"}, source)
+    branches = [(step["kind"], step["line"], step["text"], step["depth"]) for step in result["steps"]
+                if step["kind"] in {"try", "if", "elif", "else", "except", "finally"}]
+    assert branches == [
+        ("try", 2, "try:", 0),
+        ("if", 3, "if value > 0:", 2),
+        ("elif", 5, "elif value < 0:", 2),
+        ("else", 7, "else:", 2),
+        ("except", 9, "except TypeError:", 0),
+        ("finally", 11, "finally:", 0),
+    ]
+
+
 def test_calls_resolve_to_index_symbols_and_chain(env):
     """它调用了谁：解析到索引里的符号（调用链），并保留无法解析的名字。"""
     out = env["intel"].function_logic(env["row"], "sym:pkg/service.py#fetch_user")

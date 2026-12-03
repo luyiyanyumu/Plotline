@@ -6,7 +6,8 @@
 3. 历史消息（从 JSONL 轨迹重建，压缩到预算内）
 4. 本轮 user prompt
 
-budget：默认 24000 字符（约 8-12k token），可用 CODE_AGENT_HISTORY_BUDGET 覆盖。
+budget：已知容量按完整请求压力计算；未知容量回退 24000 字符。
+CODE_AGENT_HISTORY_BUDGET 是用户显式设置的历史字符上限。
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from code_agent.context.budget import RequestContextBudget, request_context_budget
 from code_agent.context.compact import compact_messages
 from code_agent.context.safety import data_message, wrap_untrusted
 from code_agent.memory.retriever import MemoryEntry, retrieve
@@ -49,7 +51,10 @@ def compose_prompt_with_attachments(prompt: str, attachments: list[dict[str, Any
         size = a.get("size")
         size_txt = f"（{size} 字节）" if isinstance(size, int) else ""
         lines.append(f"- {name} → {path}{size_txt}")
-    lines.append("需要内容时用工具读取上述路径；二进制文件可先判断类型再决定怎么处理。")
+    lines.append(
+        "有效图片会在图像输入启用时随本次请求附上；已收到图片块时直接查看，无需重复 read_image。"
+        "其他文件需要内容时用工具读取上述路径；未附加图片的原因见附件提示。"
+    )
     return prompt + "\n\n" + "\n".join(lines)
 
 
@@ -57,31 +62,30 @@ def dynamic_history_budget(
     window_tokens: int | None,
     system_chars: int = 0,
     tools_chars: int = 0,
-    fraction: float = 0.5,
+    fraction: float = 0.8,
     max_output_tokens: int | None = None,
     budget_cap: int | None = None,
 ) -> int:
-    """按模型上下文窗口动态计算历史字符预算（字符级，与 compact_messages 的 max_chars 同单位）。
+    """按已知窗口计算初始历史字符额度；运行时还需按实际消息密度重估。
 
     预算 = 窗口 × fraction − system/tools 固定开销，token 换回字符按
     1 token ≈ 2.2 UTF-8 字节（与 manager._est_tokens 同口径）。
     配置输出上限时为输出预留空间。窗口未知时退回固定 history_budget()。
+    未显式配置字符上限时，不再以未知模型的 24000 字符兜底限制已知大窗口。
     """
     if not window_tokens or window_tokens <= 0:
         return history_budget()
     fixed_tokens = (system_chars + tools_chars) / 2.2
     input_ceiling = max(0, window_tokens - (max_output_tokens or 0))
     usable = max(0.0, min(window_tokens * fraction, input_ceiling) - fixed_tokens)
-    # A 4000-character floor must never consume space reserved for output/schema.
-    available = max(0, int((input_ceiling - fixed_tokens) * 2.2))
-    # Capacity is a hard ceiling, not a target for ordinary working memory.
-    # A large model window must not expand every loop into hundreds of thousands
-    # of history characters. The explicit history setting remains the soft cap.
-    configured = history_budget()
-    cap = configured if budget_cap is None else budget_cap
+    # Known capacity sets pressure, rather than the unknown-model fallback.
+    # Runtime callers reprice complete messages with RequestContextBudget;
+    # this legacy character API only supplies an initial allowance.
+    available = max(0, int(usable * 2.2))
+    cap = available if budget_cap is None else max(0, budget_cap)
     if "CODE_AGENT_HISTORY_BUDGET" in os.environ:
-        cap = min(cap, configured)
-    return min(available, max(0, cap), max(4_000, int(usable * 2.2)))
+        cap = min(cap, max(0, history_budget()))
+    return min(available, cap)
 
 
 # ---------------------------------------------------------------------------

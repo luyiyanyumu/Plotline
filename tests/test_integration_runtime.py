@@ -93,6 +93,52 @@ def test_backend_base_rejects_query_but_frontend_and_health_can_use_it(service):
     with pytest.raises(ValueError, match="后端地址不能包含查询参数"):
         integration.save_config("p", "owner", config)
     assert not integration.store.path.exists()
+
+
+def test_design_context_uses_only_saved_matching_cwd_without_scanning(service, monkeypatch):
+    integration, runtime, root, config = service
+    (root / "frontend").mkdir()
+    (root / "other").mkdir()
+    config["frontend"]["cwd"] = "frontend"
+    value = integration._validate("p", "owner", config)
+    integration.store.put("p", "owner", value)
+    monkeypatch.setattr(runtime, "run_configs", lambda *args: pytest.fail("design hints must not scan runtime candidates"))
+    result = integration.design_context("p", "owner", "frontend")
+    assert result["frontend"]["url"] == config["frontend_url"]
+    assert result["api"]["url"] == config["backend_url"] + "api/"
+    assert result["frontend"]["ready"] is False and result["api"]["ready"] is False
+    assert "test-not-a-real-secret" not in json.dumps(result)
+    assert "env" not in json.dumps(result) and "args" not in json.dumps(result)
+    assert integration.design_context("p", "owner", "other") == {}
+    assert integration.design_context("q", "owner", "frontend") == {}
+
+
+def test_design_context_ready_requires_actual_readiness_and_live_session_wins(service):
+    integration, runtime, root, config = service
+    (root / "frontend").mkdir()
+    config["frontend"]["cwd"] = "frontend"
+    value = integration._validate("p", "owner", config)
+    session = integration._new("p", "owner", value)
+    integration._change(session, status="running")
+    integration._service(session, "frontend", status="running")
+    integration._service(session, "backend", status="ready")
+    result = integration.design_context("p", "owner", "frontend")
+    assert result["frontend"]["ready"] is False
+    assert result["api"]["ready"] is True
+    integration._service(session, "frontend", status="ready")
+    assert integration.design_context("p", "owner", "frontend")["frontend"]["ready"] is True
+    session.cancel.set()
+    integration._change(session, status="stopped")
+
+
+@pytest.mark.parametrize("change", [
+    {"strip_api_prefix": True}, {"api_prefix": "/v1"}, {"backend_url": "http://localhost:8183/api/"},
+])
+def test_design_context_does_not_guess_nonrepresentable_api_mapping(service, change):
+    integration, runtime, root, config = service
+    config.update(change)
+    integration.store.put("p", "owner", integration._validate("p", "owner", config))
+    assert "api" not in integration.design_context("p", "owner", "")
     config["backend_url"] = config["backend_url"].split("?")[0]
     config["frontend_url"] += "?mode=demo"
     config["health_url"] += "?ready=1"

@@ -194,3 +194,20 @@ test('JSONL child accepts callbacks and exits without stdout contamination', asy
   assert.equal(frames.at(-1).text, 'wire done');
   assert.ok(stdout.endsWith('\n'));
 });
+
+test('JSONL child rejects an unsupported Node version before model callbacks', async () => {
+  const runner = fileURLToPath(new URL('../runner.mjs', import.meta.url));
+  const override = `data:text/javascript,${encodeURIComponent("Object.defineProperty(process.versions, 'node', { value: '22.13.0' })")}`;
+  const child = spawn(process.execPath, ['--import', override, runner], { stdio: ['pipe', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', value => { stdout += value; });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', value => { stderr += value; });
+  const exit = new Promise(resolve => child.on('close', resolve));
+  child.stdin.end(JSON.stringify({ type: 'start', ...start({}) }) + '\n');
+  assert.equal(await exit, 1);
+  assert.equal(stdout, '');
+  assert.match(stderr, /需要 Node\.js 22\.14\+/);
+});

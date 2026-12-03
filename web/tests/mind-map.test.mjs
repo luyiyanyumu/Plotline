@@ -76,9 +76,9 @@ async function setup(t, initialProps = {}) {
   }
   bindings.onMounted = (fn) => { mount = fn }
   bindings.onBeforeUnmount = (fn) => { unmount = fn }
-  const expose = '({ map, loading, error, detail, loadMap, loadDetail, invalidateDetail, closeDetail, poll, refresh, loadFeatureChildren, featureKids, featureBusyIds, loadBriefState, briefMissing, briefLoading, briefJob, briefPresentation, retryBriefs, briefRetrying, openModelSettings, view, onlyChanged, changedFiles, changedIds, visibleNodes, visibleLinks, featureMap, featureOpen, featureParent, purposeCache, onBusinessChanged, loadFeatures, hover, onNodeHover, onNodeLeave, cameraEl, svgEl, pan, zoom, layout, userZoomed, onPointerDown, onPointerMove, onPointerUp, onWheel })'
+  const expose = '({ map, loading, error, detail, loadMap, loadDetail, invalidateDetail, closeDetail, poll, refresh, loadFeatureChildren, featureKids, featureBusyIds, loadBriefState, briefMissing, briefLoading, briefJob, briefPresentation, retryBriefs, briefRetrying, openModelSettings, view, onlyChanged, changedFiles, changedIds, visibleNodes, visibleLinks, featureMap, featureOpen, featureParent, purposeCache, onBusinessChanged, loadFeatures, hover, onNodeHover, onNodeLeave, cameraEl, svgEl, pan, zoom, layout, userZoomed, onPointerDown, onPointerMove, onPointerUp, onWheel, notifyPathsChanged })'
   const scope = vue.effectScope()
-  const state = scope.run(() => new Function(...Object.keys(bindings), `${script}\nreturn ${expose}`)(...Object.values(bindings)))
+  const state = scope.run(() => new Function(...Object.keys(bindings), `${script}\nreturn { ...${expose}, readDirectory, onStructureCreated, selected }`)(...Object.values(bindings)))
   t.after(() => {
     unmount?.()
     scope.stop()
@@ -94,6 +94,47 @@ async function setup(t, initialProps = {}) {
 function pointer(clientX, clientY, more = {}) {
   return { button: 0, pointerId: 7, clientX, clientY, preventDefault() {}, ...more }
 }
+
+test('created empty directory stays selectable through late and truncated listings, and a later full listing removes a deleted directory', async t => {
+  const { state: s, stubs, calls } = await setup(t)
+  stubs.map = async () => {
+    const data = mapFixture('empty project')
+    data.structure.id = 'mod:'
+    return data
+  }
+  await s.loadMap()
+  const old = deferred(), afterCreate = deferred()
+  let request = 0
+  stubs.tree = () => request++ === 0 ? old.promise : afterCreate.promise
+  const earlierRead = s.readDirectory('')
+  const created = { projectId: 'a', tree: 'main', path: 'empty', kind: 'dir' }
+  await s.onStructureCreated(created)
+  assert.equal(s.selected.value.id, 'mod:empty')
+  assert.ok(calls.some(([name, entry]) => name === 'structure-created' && entry.path === 'empty'))
+  old.resolve({ dirs: [], files: [], truncated: false })
+  await earlierRead
+  afterCreate.resolve({ dirs: [], files: [], truncated: true })
+  await afterCreate.promise
+  await vue.nextTick()
+  assert.ok(s.visibleNodes.value.some(node => node.id === 'mod:empty'))
+  stubs.tree = async () => ({ dirs: [], files: [], truncated: false })
+  await s.readDirectory('', true)
+  await vue.nextTick()
+  assert.equal(s.visibleNodes.value.some(node => node.id === 'mod:empty'), false)
+})
+
+test('hidden maps perform no periodic status read across tree changes', async t => {
+  const { state: s, props, stubs } = await setup(t, { visible: false })
+  let reads = 0
+  stubs.indexStatus = async () => { reads++; return {} }
+  await s.poll()
+  assert.equal(reads, 0)
+  props.tree = 'task:new'
+  await vue.nextTick()
+  const afterTreeChange = reads
+  await s.poll()
+  assert.equal(reads, afterTreeChange)
+})
 
 async function cameraSetup(t) {
   const fixture = await setup(t), s = fixture.state, writes = [], classes = new Set(), captures = new Set()

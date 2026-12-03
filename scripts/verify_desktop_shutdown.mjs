@@ -11,7 +11,7 @@ assert.ok(process.argv[2]&&process.argv[3],'Provide an app root and evidence dir
 const root=resolve(process.argv[2]),out=resolve(process.argv[3]),runs=Number(process.argv[4]||3)
 assert.ok(Number.isInteger(runs)&&runs>=1&&runs<=10,'Runs must be between 1 and 10')
 await mkdir(out,{recursive:true})
-const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'playwright-core')
 const {chromium}=pw.default||pw,delay=ms=>new Promise(done=>setTimeout(done,ms))
 async function wait(fn,label,timeout=90000){const end=performance.now()+timeout;while(performance.now()<end){const value=await fn();if(value)return value;await delay(100)}throw Error(`Timed out: ${label}`)}
 async function bounded(promise,milliseconds,label){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(`Timed out: ${label}`)),milliseconds)})])}finally{clearTimeout(timer)}}

@@ -45,7 +45,8 @@ def test_omitting_both_window_fields_preserves_original_whole_reader(tmp_path):
     ctx = ToolContext(session_id="read-spec", workspace=tmp_path)
     expected = (tmp_path / "source.py").read_bytes().decode("utf-8")
     assert asyncio.run(ReadFileTool().execute({"path": "source.py"}, ctx)) == expected
-    assert asyncio.run(ReadFileTool().execute({"path": "source.py", "max_bytes": 6}, ctx)) == "line_0"
+    truncated = asyncio.run(ReadFileTool().execute({"path": "source.py", "max_bytes": 6}, ctx))
+    assert truncated.startswith("line_0\n[read_file truncated]")
 
 
 def test_limit_only_does_not_change_the_reader_path_boundary(tmp_path):

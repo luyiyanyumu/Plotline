@@ -5,7 +5,7 @@
 
 1. **不是图片 / 读不了 → 当正常结果返回**，不抛异常。模型要的是"这张图我读不了，
    为什么"，而不是一条被包成 `[tool error]` 的栈。
-2. **没开图像输入就说清楚**。`CODE_AGENT_VISION` 没设成 1 时，图片字节**不会**发给
+2. **没开图像输入就说清楚**。运行时未启用图像输入时，图片字节**不会**发给
    模型——那就必须写成"以下是文件事实，不要当作我看过这张图"，而不是一句
    "已读入图片"。后者会让模型对着一段它从没看到的字节开始描述画面（这是最坏的一种
    假装：它编得越具体，人越难发现）。
@@ -16,7 +16,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from code_agent.context.images import MAX_IMAGES_PER_RUN, read_pending, vision_enabled
+from code_agent.context.images import MAX_IMAGES_PER_RUN, read_pending, sniff_image, vision_enabled
 from code_agent.tools.base import Tool, ToolContext, ToolError
 from code_agent.tools.builtin.tools_builtin import _WorkspaceBound
 
@@ -25,6 +25,45 @@ NO_CHANNEL = (
     "[read_image] 当前环境没有图片通道（嵌入式 / 未接 AgentLoop）：只能给出文件事实，"
     "**图片字节没有发给模型**。不要把它当作你看过这张图。"
 )
+
+
+def queue_attachment_images(attachments: list[dict[str, Any]] | None, ctx: ToolContext) -> list[str]:
+    """Inspect uploaded files within the read boundary and queue real images.
+
+    Ordinary documents stay as file references. Every failed image attachment
+    produces a notice for both the request and the visible conversation.
+    """
+    notices: list[str] = []
+    inbox = ctx.extra.get("images")
+    enabled = vision_enabled(ctx.extra.get("image_model"))
+    for attachment in attachments or []:
+        raw = str(attachment.get("path") or "")
+        try:
+            path = _WorkspaceBound.resolve_read(ctx.workspace, raw)
+            if not path.is_file():
+                raise ToolError(f"文件不存在或不是普通文件: {raw}")
+            with path.open("rb") as source:
+                mime = sniff_image(source.read(16))
+            if mime is None and path.suffix.lower() not in {
+                ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg",
+                ".tif", ".tiff", ".heic", ".heif", ".avif", ".ico",
+            }:
+                continue
+            item, error = read_pending(path)
+            if error is not None or item is None:
+                notices.append(f"[图片附件] {error}")
+            elif not enabled or inbox is None:
+                notices.append(
+                    f"[图片附件] `{raw}` 未附加像素：当前运行配置未启用图像输入，"
+                    "图片字节没有发给模型。请明确说明这一限制，不要描述未收到的图片。"
+                )
+            else:
+                rejection = inbox.add(item)
+                if rejection is not None:
+                    notices.append(f"[图片附件] {rejection}")
+        except (OSError, ValueError, ToolError) as exc:
+            notices.append(f"[图片附件] `{raw}` 未读取：{exc}")
+    return notices
 
 
 class ReadImageTool(Tool):
@@ -74,7 +113,7 @@ class ReadImageTool(Tool):
         inbox = (ctx.extra or {}).get("images")
         if inbox is None:
             return f"{NO_CHANNEL}\n- {image.describe()}"
-        if not vision_enabled():
+        if not vision_enabled((ctx.extra or {}).get("image_model")):
             available = (ctx.extra or {}).get("available_tools", ())
             if "bash" in available:
                 fallback = "或者在当前权限允许时，用 bash 调用可用的二维码/OCR 工具提取文字。"
@@ -83,10 +122,10 @@ class ReadImageTool(Tool):
             else:
                 fallback = "当前工具未提供文字识别能力；如需 OCR，应交由具备对应能力的执行环境处理。"
             return (
-                "[read_image] 本部署没有开启图像输入（CODE_AGENT_VISION 未设为 1），"
+                "[read_image] 当前运行配置没有开启图像输入，"
                 "所以**图片字节没有发给模型**——下面是文件事实，不要当作你看过这张图：\n"
                 f"- {image.describe()}\n"
-                "要用图：请人设 `CODE_AGENT_VISION=1` 并确认所用模型支持图像输入；"
+                "这是当前运行配置的限制，不能据此判断模型本身不支持图片。"
                 + fallback
             )
 

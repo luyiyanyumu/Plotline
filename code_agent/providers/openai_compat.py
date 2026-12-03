@@ -9,7 +9,7 @@
     model     OPENAI_MODEL       默认 gpt-4o-mini
 
 可靠性：
-- 429 / 5xx / 超时 / 连接错误 -> 指数退避 + 抖动重试（默认 3 次）
+- 429 / 已知瞬时 5xx（含 520）/ 超时 / 连接错误 -> 指数退避 + 抖动重试（默认 3 次）
 - 其他 4xx（鉴权、参数错）不重试，直接抛错——重试无意义还浪费配额
 - 尊重 Retry-After 响应头（上限封顶，防被超长等待挂死）
 """
@@ -20,17 +20,28 @@ import asyncio
 import json
 import os
 import random
-from typing import Any, AsyncIterator
+from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 
 from code_agent.models.events import ModelTurn, ProviderPayload, TokenUsage, ToolCall
 from code_agent.providers.base import (
-    Provider, StreamChunk, current_generation_options, is_local_base_url,
+    Provider,
+    StreamChunk,
+    current_generation_options,
+    is_local_base_url,
 )
-from code_agent.providers.capacity import effective_model_capacity, estimate_tokens, normalize_capacity
+from code_agent.providers.capacity import (
+    effective_model_capacity,
+    estimate_request_tokens,
+    normalize_capacity,
+)
 from code_agent.providers.network import connection_error_detail, normalize_proxy_mode
-from code_agent.providers.reasoning import reasoning_request_fields, resolve_reasoning_effort
+from code_agent.providers.reasoning import (
+    reasoning_request_fields,
+    resolve_reasoning_effort,
+)
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o-mini"
@@ -38,7 +49,13 @@ TIMEOUT_SECONDS = 120.0
 RETRY_MAX_HEADER_WAIT = 20.0
 
 # 触发重试的状态码：限流 + 服务端错误
-RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+RETRYABLE_STATUS = {429, 500, 502, 503, 504, 520}
+
+
+def _http_error_message(status: int, body: str, max_chars: int = 300) -> str:
+    detail = body.strip()
+    return f"HTTP {status}: {detail[:max_chars] if detail else '上游未提供错误正文'}"
+
 
 def _cached_tokens(usage: dict[str, Any]) -> int:
     """提取提示词缓存命中数，兼容两种上报格式：
@@ -68,10 +85,10 @@ class LLMError(RuntimeError):
 
 
 class RetryableStream(Exception):
-    """流式请求撞上可重试状态码（429/5xx）。仅在尚未输出增量时才允许重试。"""
+    """A transient HTTP response; the caller decides whether preview reset is safe."""
 
     def __init__(self, status: int, retry_after: float | None, body: str):
-        super().__init__(f"HTTP {status}: {body[:200]}")
+        super().__init__(_http_error_message(status, body, 200))
         self.status = status
         self.retry_after = retry_after
 
@@ -159,9 +176,7 @@ class OpenAICompatProvider(Provider):
             capacity = effective_model_capacity(self.model, self.context_window, output_cap)
             # Pinned user instructions and the latest tool result are deliberately not
             # truncated by compaction. Explain an impossible request before sending it.
-            input_tokens = estimate_tokens(json.dumps(
-                {"messages": body["messages"], "tools": body.get("tools", [])}, ensure_ascii=False,
-            ))
+            input_tokens = estimate_request_tokens(body["messages"], body.get("tools", []), model=self.model)
             if input_tokens + (output_cap or 0) > capacity["context_window"]:
                 raise LLMError("当前消息与工具定义超出上下文预算，请缩短输入或调整上下文窗口和最大输出 Token")
         if stream:
@@ -261,7 +276,7 @@ class OpenAICompatProvider(Provider):
                             continue
                         if resp.status_code in RETRYABLE_STATUS:
                             raise RetryableStream(resp.status_code, self._retry_after(resp), raw)
-                        raise LLMError(f"HTTP {resp.status_code}: {raw[:300]}")
+                        raise LLMError(_http_error_message(resp.status_code, raw))
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
                             continue
@@ -387,9 +402,9 @@ class OpenAICompatProvider(Provider):
                     raise LLMError(f"响应不是合法 JSON: {resp.text[:200]}") from exc
 
             if resp.status_code not in RETRYABLE_STATUS:
-                raise LLMError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+                raise LLMError(_http_error_message(resp.status_code, resp.text))
 
-            last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            last_error = _http_error_message(resp.status_code, resp.text, 200)
             if attempt > self.max_retries:
                 raise LLMError(f"模型请求失败（重试 {self.max_retries} 次后放弃）：{last_error}")
             await asyncio.sleep(self._retry_after(resp) or self._backoff(attempt))

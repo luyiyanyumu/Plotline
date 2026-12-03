@@ -1,0 +1,67 @@
+/* Workbench corners and motion follow the active color theme. */
+.code .layout > :is(.left, .center, .right),
+.code .ai .compose-field {
+  border-radius: 12px;
+}
+.code .layout .right-tabs,
+.code .ai .compose-field textarea {
+  border-radius: 11px 11px 0 0;
+}
+.code .ai .send-row {
+  border-radius: 0 0 11px 11px;
+}
+.code .ai .bubble.user {
+  border-radius: 12px 12px 4px 12px;
+}
+
+.code .editor-tabs .editor-tab {
+  border-radius: 9px 9px 0 0;
+}
+.code .editor-tabs .editor-tab.active::after {
+  border-radius: 2px;
+}
+.code .ide-titlebar .quick-trigger,
+.code .workbench-bar .workspace-view-switcher > button,
+.code .activity-bar > button,
+.code .conversation-navigation .conversation-trigger,
+.code .model-seat .model-trigger {
+  border-radius: 8px;
+}
+.code .tree .row,
+.code .layout .right-tabs > button,
+.code .ide-menubar .ide-menu-trigger {
+  border-radius: 6px;
+}
+
+/* Model, project and IDE menus are teleported to the document body. */
+body :is(.model-surface, .project-menu, .ide-menu-popup),
+.code .conversation-navigation .conversation-list {
+  border-radius: 12px;
+}
+body .model-surface :is(.model-root-row, .model-choice),
+body .ide-menu-popup .ide-menu-item {
+  border-radius: 7px;
+}
+
+@keyframes plotline-menu-appear {
+  from { opacity: .65; transform: translateY(3px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@keyframes plotline-tab-indicator {
+  from { transform: scaleX(.72); }
+  to   { transform: scaleX(1); }
+}
+
+/* Users can opt out either in the OS or in Plotline preferences. */
+@media (prefers-reduced-motion: no-preference) {
+  :root:not([data-reduced-motion="true"]) :is(.model-surface, .project-menu, .ide-menu-popup, .conversation-list) {
+    animation: plotline-menu-appear 150ms cubic-bezier(.2, .75, .3, 1);
+  }
+  :root:not([data-reduced-motion="true"]) .code .editor-tab.active::after {
+    animation: plotline-tab-indicator 145ms cubic-bezier(.2, .75, .3, 1);
+  }
+  :root:not([data-reduced-motion="true"]) .code :is(.editor-tab, .workspace-view-switcher > button, .activity-bar > button, .right-tabs > button, .tree .row, .conversation-trigger, .model-trigger, .ide-menu-trigger),
+  :root:not([data-reduced-motion="true"]) :is(.model-surface, .ide-menu-popup) :is(.model-root-row, .model-choice, .ide-menu-item) {
+    transition: background-color 120ms ease-out, color 120ms ease-out, border-color 120ms ease-out;
+  }
+}

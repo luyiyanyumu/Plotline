@@ -21,13 +21,14 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import ntpath
 import os
 import stat
 import tempfile
 import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from time import monotonic
 from typing import Any
 
@@ -35,10 +36,11 @@ from code_agent.codeintel import graph
 from code_agent.codeintel.decisions import DecisionStore
 from code_agent.codeintel.hashing import sha1_text
 from code_agent.codeintel.patches import PatchStore
-from code_agent.codeintel.paths import safe_child, root_key
+from code_agent.codeintel.paths import is_ignored_dir, is_probably_binary, safe_child, root_key
 from code_agent.codeintel.parsers import parse_file, is_strategy_current
-from code_agent.codeintel.projects import MAX_EDIT_BYTES, MAX_FILE_BYTES, detect_language
+from code_agent.codeintel.projects import MAX_EDIT_BYTES, MAX_FILE_BYTES, detect_language, is_secret_file
 from code_agent.codeintel.scanner import FileEntry, walk_project
+from code_agent.codeintel.text_encoding import decode_text
 from code_agent.codeintel.store import (
     META_ROOT_KEY,
     META_TREE,
@@ -63,6 +65,8 @@ MAX_MAP_SYMBOLS = 4000
 MAX_MAP_EDGES = 6000
 #: delta 一次返回的变更上限
 MAX_DELTA_CHANGES = 800
+# Inventory policy (nested Git ignores and binary detection), independent of the SQLite schema.
+SCAN_POLICY_REVISION = "1"
 BUSINESS_MODULE_CACHE_TTL = 2.0
 BRIEF_RETRY_COOLDOWN = 60.0
 BRIEF_MODEL_TIMEOUT = 45.0
@@ -98,7 +102,7 @@ class FileSaveConflict(ValueError):
         return {"message": str(self), "current_sha1": self.current_sha1, "expected_sha1": self.expected_sha1}
 
 
-def _save_snapshot(target: Path) -> tuple[bytes, tuple, int]:
+def _file_snapshot(target: Path) -> tuple[bytes, tuple, int]:
     if not target.is_file():
         raise FileNotFoundError(f"文件不存在：{target.name}")
     with target.open("rb") as stream:
@@ -110,18 +114,90 @@ def _save_snapshot(target: Path) -> tuple[bytes, tuple, int]:
     stamp = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
     if stamp(before) != stamp(after):
         raise FileSaveConflict("", "", "读取期间文件发生变化，请刷新后重试")
-    if len(data) > MAX_EDIT_BYTES or b"\0" in data:
+    if len(data) > MAX_EDIT_BYTES:
+        raise ValueError("编辑器只支持不超过 2MB 的文本文件")
+    return data, stamp(after), stat.S_IMODE(after.st_mode)
+
+
+def _save_snapshot(target: Path) -> tuple[bytes, tuple, int]:
+    snapshot = _file_snapshot(target)
+    data = snapshot[0]
+    if b"\0" in data:
         raise ValueError("编辑器只支持不超过 2MB 的文本文件")
     try:
         data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError("文件不是有效 UTF-8 编码，当前仅支持只读查看；请先使用外部编辑器确认并转换编码后再保存") from exc
-    return data, stamp(after), stat.S_IMODE(after.st_mode)
+    return snapshot
+
+
+def _brief_snapshot(path: Path) -> tuple[bytes, str] | None:
+    """File versions use original bytes; only reliably decoded source is model evidence."""
+    data, _, _ = _file_snapshot(path)
+    if is_probably_binary(data, name=path.name):
+        return None
+    decoded = decode_text(data, is_log=path.suffix.lower() == ".log")
+    return None if decoded.encoding == "unknown" else (data, decoded.text)
+
+
+def _index_text(path: Path) -> str:
+    return decode_text(path.read_bytes(), is_log=path.suffix.lower() == ".log").text
 
 
 def _editor_text(data: bytes | str) -> str:
     text = data.decode("utf-8", errors="replace") if isinstance(data, bytes) else data
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _entry_target(root: Path, rel: str, kind: str) -> Path:
+    parts = rel.replace("\\", "/").split("/")
+    reserved = getattr(ntpath, "isreserved", None)
+    for part in parts:
+        if (not part or part in {".", ".."} or part.rstrip(" .") != part
+                or any(ord(c) < 32 or c in '<>:"|?*' for c in part)
+                or (reserved(part) if reserved else PureWindowsPath(part).is_reserved())):
+            raise ValueError("请输入有效的项目内相对路径，名称不能包含系统保留字符")
+    directories = parts if kind == "dir" else parts[:-1]
+    if any(p.startswith(".") or is_ignored_dir(p) for p in directories) or parts[-1].lower() == ".git":
+        raise ValueError("该目录不在项目文件树中")
+    parent = root.joinpath(*parts[:-1])
+    if safe_child(root, "/".join(parts[:-1])) != parent:
+        raise ValueError("不能通过链接目录创建文件或文件夹")
+    if not parent.is_dir():
+        raise FileNotFoundError("上级文件夹不存在，请先创建或刷新")
+    return parent / parts[-1]
+
+
+def _create_text_file(target: Path, data: bytes) -> None:
+    # Publish the complete file in one step, including when a second process
+    # creates the same name while we are writing the temporary file.
+    fd, name = tempfile.mkstemp(prefix=".editor-create-", suffix=".tmp", dir=target.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "nt":
+            os.rename(temporary, target)  # Windows rename fails if the target exists.
+        else:
+            os.link(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def structure_draft_context(projects: Any, project: dict, rel: str) -> dict:
+    root = projects.root_of(project).resolve()
+    target = _entry_target(root, rel, "file")
+    if os.path.lexists(target):
+        raise FileExistsError("该位置已有同名文件或文件夹")
+    if is_secret_file(target):
+        raise ValueError("凭据文件不支持 AI 生成")
+    relative = target.relative_to(root)
+    listing = projects.tree(project, relative.parent.as_posix())
+    siblings = [item["name"] for item in listing["dirs"] + listing["files"] if not item.get("secret")]
+    return {"project": str(project.get("name") or root.name)[:120], "path": relative.as_posix(),
+            "language": detect_language(relative), "siblings": siblings[:24]}
 
 
 class CodeIntelService:
@@ -301,6 +377,45 @@ class CodeIntelService:
             for key in [key for key, entry in self._session_context_cache.items() if entry[0] is index]:
                 self._session_context_cache.pop(key, None)
 
+    @contextlib.contextmanager
+    def _editor_write(self, pid: str, target: Path):
+        with self._save_condition:
+            if self._closing_all or self._closed or pid in self._closing_projects or f"{pid}:main" in self._closing_keys:
+                raise RuntimeError("代码情报服务正在关闭")
+            self._active_saves[pid] = self._active_saves.get(pid, 0) + 1
+            lock = self._file_locks.setdefault(root_key(target), threading.Lock())
+        try:
+            with lock:
+                yield
+        finally:
+            with self._save_condition:
+                self._active_saves[pid] -= 1
+                self._save_condition.notify_all()
+
+    def create_entry(self, project: dict, rel: str, kind: str, content: str = "") -> dict:
+        if kind not in {"file", "dir"} or (kind == "dir" and content):
+            raise ValueError("请选择文件或文件夹，只有文件可以填写内容")
+        data = content.encode("utf-8")
+        if len(data) > MAX_EDIT_BYTES or b"\0" in data:
+            raise ValueError("编辑器只支持不超过 2MB 的文本文件")
+        root = Path(project["root_path"]).resolve()
+        target = _entry_target(root, rel, kind)
+        result = {"path": target.relative_to(root).as_posix(), "kind": kind}
+        with self._editor_write(project["id"], target):
+            if os.path.lexists(target):
+                raise FileExistsError("该位置已有同名文件或文件夹")
+            if kind == "dir":
+                target.mkdir()
+            else:
+                _create_text_file(target, data)
+                try:
+                    refresh, _ = self._queue_scan(project, "main", False, allow_closing=True)
+                except Exception:
+                    refresh = {**self.refresh_status(project["id"]), "state": "error", "pending": False,
+                               "error": "文件已创建，索引刷新未能启动，请重新扫描"}
+                result.update(index_refresh=refresh, scanning=refresh["pending"])
+        return result
+
     async def save_file(self, project: dict, rel: str, content: str, expected_sha1: str = "", session_id: str = "") -> dict:
         # Cancellation of a disconnected HTTP caller must not discard a
         # refresh after the disk write has already committed.
@@ -316,56 +431,46 @@ class CodeIntelService:
         after = _editor_text(content)
         if len(data) > MAX_EDIT_BYTES or b"\0" in data:
             raise ValueError("编辑器只支持不超过 2MB 的文本文件")
-        with self._save_condition:
-            if self._closing_all or self._closed or pid in self._closing_projects or f"{pid}:main" in self._closing_keys:
-                raise RuntimeError("代码情报服务正在关闭")
-            self._active_saves[pid] = self._active_saves.get(pid, 0) + 1
-            lock = self._file_locks.setdefault(root_key(target), threading.Lock())
-        try:
-            with lock:
-                snapshot = _save_snapshot(target)
-                before = _editor_text(snapshot[0])
-                current_sha1 = sha1_text(before)
-                if expected_sha1 and expected_sha1 != current_sha1:
-                    raise FileSaveConflict(current_sha1, expected_sha1)
-                if before == after:
-                    return {"ok": True, "changed": False, "path": rel, "sha1": current_sha1,
-                            "index_refresh": self.refresh_status(pid)}
-                fd, name = tempfile.mkstemp(prefix=f".{target.name}.editor-", suffix=".tmp", dir=target.parent)
-                temporary = Path(name)
+        with self._editor_write(pid, target):
+            snapshot = _save_snapshot(target)
+            before = _editor_text(snapshot[0])
+            current_sha1 = sha1_text(before)
+            if expected_sha1 and expected_sha1 != current_sha1:
+                raise FileSaveConflict(current_sha1, expected_sha1)
+            if before == after:
+                return {"ok": True, "changed": False, "path": rel, "sha1": current_sha1,
+                        "index_refresh": self.refresh_status(pid)}
+            fd, name = tempfile.mkstemp(prefix=f".{target.name}.editor-", suffix=".tmp", dir=target.parent)
+            temporary = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.chmod(temporary, snapshot[2])
                 try:
-                    with os.fdopen(fd, "wb") as stream:
-                        stream.write(data)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    os.chmod(temporary, snapshot[2])
-                    try:
-                        unchanged_path = safe_child(root, rel) == target
-                        current = _save_snapshot(target)
-                    except FileNotFoundError as exc:
-                        raise FileSaveConflict("", expected_sha1, "写入前文件已被删除，请刷新后对比") from exc
-                    if not unchanged_path or current != snapshot:
-                        raise FileSaveConflict(sha1_text(_editor_text(current[0])), expected_sha1, "写入前文件已被其他改动更新，请刷新后对比")
-                    os.replace(temporary, target)
-                finally:
-                    with contextlib.suppress(OSError):
-                        temporary.unlink()
-                patch_id, patch_error = "", ""
-                try:
-                    record = self.patches(pid).record(rel=rel, session_id=session_id, tool="editor_save", before=before, after=after)
-                    patch_id = record.get("id", "")
-                except Exception as exc:
-                    patch_error = str(exc)[:300]
-                refresh, _ = self._queue_scan(project, "main", False, allow_closing=True)
-                with self._guard:
-                    cached = dict(self._scan_cache.get(f"{pid}:main", {}))
-                return {**cached, "ok": True, "changed": True, "path": rel, "sha1": sha1_text(after),
-                        "lines": after.count("\n") + 1, "patch_id": patch_id, "patch_error": patch_error,
-                        "scanning": refresh["pending"], "index_refresh": refresh}
-        finally:
-            with self._save_condition:
-                self._active_saves[pid] -= 1
-                self._save_condition.notify_all()
+                    unchanged_path = safe_child(root, rel) == target
+                    current = _save_snapshot(target)
+                except FileNotFoundError as exc:
+                    raise FileSaveConflict("", expected_sha1, "写入前文件已被删除，请刷新后对比") from exc
+                if not unchanged_path or current != snapshot:
+                    raise FileSaveConflict(sha1_text(_editor_text(current[0])), expected_sha1, "写入前文件已被其他改动更新，请刷新后对比")
+                os.replace(temporary, target)
+            finally:
+                with contextlib.suppress(OSError):
+                    temporary.unlink()
+            patch_id, patch_error = "", ""
+            try:
+                record = self.patches(pid).record(rel=rel, session_id=session_id, tool="editor_save", before=before, after=after)
+                patch_id = record.get("id", "")
+            except Exception as exc:
+                patch_error = str(exc)[:300]
+            refresh, _ = self._queue_scan(project, "main", False, allow_closing=True)
+            with self._guard:
+                cached = dict(self._scan_cache.get(f"{pid}:main", {}))
+            return {**cached, "ok": True, "changed": True, "path": rel, "sha1": sha1_text(after),
+                    "lines": after.count("\n") + 1, "patch_id": patch_id, "patch_error": patch_error,
+                    "scanning": refresh["pending"], "index_refresh": refresh}
 
     # ------------------------------------------------------------------
     # 工作区 → 项目（工具侧用：会话工作区就是项目根）
@@ -641,8 +746,10 @@ class CodeIntelService:
 
         path = safe_child(Path(project["root_path"]), rel)
         if text is None:
-            data, _, _ = _save_snapshot(path)
-            text = _editor_text(data)
+            snapshot = _brief_snapshot(path)
+            if snapshot is None:
+                return []
+            text = snapshot[1]
         else:
             if not isinstance(text, str) or len(text.encode("utf-8", errors="replace")) > MAX_EDIT_BYTES or "\0" in text:
                 raise ValueError("功能说明只支持不超过 2MB 的文本文件")
@@ -687,8 +794,10 @@ class CodeIntelService:
             if prefix == "file":
                 if not path.is_file() or path.stat().st_size > MAX_EDIT_BYTES:
                     return None
-                data, _, _ = _save_snapshot(path)
-                digest = hashlib.sha1(data).hexdigest()
+                snapshot = _brief_snapshot(path)
+                if snapshot is None:
+                    return None
+                digest = hashlib.sha1(snapshot[0]).hexdigest()
             else:
                 if not path.is_dir():
                     return None
@@ -1070,7 +1179,9 @@ class CodeIntelService:
 
         def read_text(rel: str) -> str:
             if rel not in texts:
-                texts[rel] = self._read_text(project, rel)
+                path = safe_child(Path(project["root_path"]), rel)
+                snapshot = _brief_snapshot(path)
+                texts[rel] = snapshot[1] if snapshot else ""
             return texts[rel]
 
         for rel, file in sorted(eligible.items()):
@@ -1091,7 +1202,7 @@ class CodeIntelService:
         for rel, children in sorted(module_files.items()):
             digest = sha1_text("\n".join(sorted(module_digests[rel])))
             rows.append({"id": f"mod:{rel}", "name": Path(rel).name if rel else project.get("name", "根目录"),
-                         "kind": "module", "path": rel, "line": 1, "source_files": sorted(children)[:4],
+                         "kind": "module", "path": rel, "line": 1, "source_files": sorted(children),
                          "content_hash": digest, "body_hash": digest})
         latest = self.briefs(project, tree_id)
         targets: list[Any] = []
@@ -1113,12 +1224,16 @@ class CodeIntelService:
                 evidence = []
                 for child in row["source_files"]:
                     try:
-                        evidence.append(f"文件 {child}:\n" + "\n".join(read_text(child).splitlines()[:15]))
+                        sample = "\n".join(read_text(child).splitlines()[:15])
+                        if sample.strip():
+                            evidence.append(f"文件 {child}:\n{sample}")
+                            if len(evidence) == 4:
+                                break
                     except (OSError, ValueError):
                         continue
                 source = "\n".join(evidence)
             else:
-                source = str(row.get("source") or brief_fill.source_segment(read_text, row))
+                source = brief_fill.source_segment(read_text, row)
             if not source.strip():
                 continue
             supported += 1
@@ -1205,6 +1320,8 @@ class CodeIntelService:
                 return self._brief_signature(project, tree_id)[:4] == signature[:4]
 
         try:
+            if await self._upgrade_scan_policy(project, tree_id):
+                signature = self._brief_signature(project, tree_id)
             targets = await asyncio.to_thread(self._collect_targets, project, limit=limit, tree_id=tree_id, generation=generation)
             state = self._brief_fill_state(project, tree_id)
             state["initial_described"] = state.get("described", 0)
@@ -1708,15 +1825,24 @@ class CodeIntelService:
                 failure = exc
             with self._guard:
                 job = self._refresh_jobs[key]
-                errors = (result or {}).get("scan", {}).get("errors", [])
-                if not failure and not errors:
+                scan = (result or {}).get("scan", {})
+                error_files = scan.get("error_file_count", len(scan.get("errors", [])))
+                if not failure and not error_files:
                     job["completed_generation"] = generation
-                job["error"] = str(failure)[:500] if failure else (f"{len(errors)} 个文件解析失败，请查看扫描详情" if errors else "")
+                if failure:
+                    job["error"] = str(failure)[:500]
+                elif error_files:
+                    sample = next(iter(scan.get("errors", [])), {})
+                    job["error"] = " · ".join(filter(None, [
+                        f"{error_files} 个文件解析失败", sample.get("path"), sample.get("error")
+                    ]))[:500]
+                else:
+                    job["error"] = ""
                 if job["requested_generation"] > generation:
                     # A save during this scan may have arrived after its file
                     # was visited. A second pass reads the latest disk version.
                     continue
-                job.update({"state": "error" if failure or errors else "done", "finished_at": _now_iso()})
+                job.update({"state": "error" if failure or error_files else "done", "finished_at": _now_iso()})
                 self._scanning.discard(key)
                 self._scan_futures.pop(key, None)
                 if result is not None:
@@ -1743,6 +1869,7 @@ class CodeIntelService:
         walk = walk_project(root)
         known = {entry.rel for entry in walk.files}
         existing = index.file_rows()
+        legacy_text = index.get_meta("scan_policy_revision") != SCAN_POLICY_REVISION
         # 新增目标文件也会改变旧文件的依赖解析；只看 importer 指纹会一直漏边。
         import_inventory_changed = any(
             rel.endswith(graph.IMPORT_TARGET_EXTS)
@@ -1755,19 +1882,24 @@ class CodeIntelService:
         touched = 0
         removed = 0
         errors: list[dict] = []
+        imports_ready = True
         externals = 0
         capped_files: list[str] = []
         import_edges_refreshed = 0
 
-        def refresh_imports(entry: FileEntry) -> None:
-            nonlocal import_edges_refreshed
+        def reuse_parse(entry: FileEntry, row: dict) -> None:
+            nonlocal import_edges_refreshed, imports_ready
+            if row.get("error"):
+                errors.append({"path": entry.rel, "error": row["error"]})
+                return
             if not (import_inventory_changed or refresh_old_imports) or entry.lang not in {
                 "python", "javascript", "typescript", "vue", "svelte", "java"
             }:
                 return
-            text = Path(entry.abs).read_text(encoding="utf-8", errors="replace")
+            text = _index_text(Path(entry.abs))
             parsed = parse_file(entry.rel, entry.lang, text)
             if parsed.get("error"):
+                imports_ready = False
                 errors.append({"path": entry.rel, "error": parsed["error"]})
                 return
             edges, _ = graph.import_edges(entry.rel, parsed.get("imports", []), known)
@@ -1786,29 +1918,33 @@ class CodeIntelService:
                     continue
 
                 # 指纹命中：连哈希都不算（增量扫描的关键路径）
+                reusable = row is not None and not row["skipped"] and is_strategy_current(
+                    entry.lang, row["strategy"], row["error"]
+                )
+                if legacy_text and reusable:
+                    # Legacy rows did not record the decoding used to hash declarations.
+                    # UTF-8 source retained the same representation; rebuild other rows once.
+                    try:
+                        Path(entry.abs).read_bytes().decode("utf-8")
+                    except UnicodeDecodeError:
+                        reusable = False
                 if (
-                    row is not None
-                    and not row["skipped"]
-                    and is_strategy_current(entry.lang, str(row.get("strategy") or ""))
+                    reusable
                     and abs(float(row["mtime"] or 0) - entry.mtime) < 1e-6
                     and int(row["size"] or 0) == entry.size
                 ):
-                    refresh_imports(entry)
-                    if row.get("error"):
-                        errors.append({"path": entry.rel, "error": row["error"]})
+                    reuse_parse(entry, row)
                     reused += 1
                     continue
 
                 sha1 = _sha1_file(Path(entry.abs))
-                if row is not None and row["sha1"] == sha1 and not row["skipped"] and is_strategy_current(entry.lang, str(row.get("strategy") or "")):
-                    refresh_imports(entry)
-                    if row.get("error"):
-                        errors.append({"path": entry.rel, "error": row["error"]})
+                if reusable and row["sha1"] == sha1:
+                    reuse_parse(entry, row)
                     index.touch_file(entry.rel, entry.size, entry.mtime)
                     touched += 1
                     continue
 
-                text = Path(entry.abs).read_text(encoding="utf-8", errors="replace")
+                text = _index_text(Path(entry.abs))
                 if len(text.encode("utf-8", errors="replace")) > MAX_FILE_BYTES * 4:
                     text = text[: MAX_FILE_BYTES * 2]
                 parsed = parse_file(entry.rel, entry.lang, text)
@@ -1825,6 +1961,7 @@ class CodeIntelService:
                 if parsed.get("error"):
                     errors.append({"path": entry.rel, "error": parsed["error"]})
             except Exception as exc:  # noqa: BLE001 —— 单文件失败不能让整次扫描失败
+                imports_ready = False
                 errors.append({"path": entry.rel, "error": f"{type(exc).__name__}: {exc}"})
 
         missing = [rel for rel in existing if rel not in known]
@@ -1845,6 +1982,7 @@ class CodeIntelService:
                 "cross_edges": len(cross_items),
                 "import_edges_refreshed": import_edges_refreshed,
                 "errors": errors[:50],
+                "error_file_count": len({error["path"] for error in errors}),
                 # 单文件符号被截断的清单（生成代码/minified）：地图会据此提示"这里不全"
                 "symbols_capped": capped_files[:20],
                 "symbols_capped_count": len(capped_files),
@@ -1852,13 +1990,28 @@ class CodeIntelService:
             }
         )
         index.set_meta(META_ROOT_KEY, project.get("root_key") or "")
-        if not errors:
-            index.set_meta("imports_revision", graph.IMPORTS_REVISION)
+        index.set_meta("imports_revision", graph.IMPORTS_REVISION if imports_ready else "")
         index.set_scan_summary(summary)
         if cross_changed:
             index._bump()  # 跨文件边变了，客户端需要知道图变了
         self.projects.set_scan(project["id"], json.dumps(summary, ensure_ascii=False))
+        index.set_meta("scan_policy_revision", SCAN_POLICY_REVISION)
         return {"status": "done", **self.status(project, tree_id), "changes": parsed_files + removed}
+
+    async def _upgrade_scan_policy(self, project: dict, tree_id: str) -> bool:
+        """Join one incremental inventory refresh before serving a pre-upgrade index."""
+        key = f"{project['id']}:{tree_id}"
+        with self._guard:
+            index = self.index(project["id"], tree_id)
+            if index.get_meta("scan_policy_revision") == SCAN_POLICY_REVISION:
+                return False
+            if not index.get_meta("last_scan_at") and not index.query_one("SELECT 1 FROM files LIMIT 1"):
+                return False  # A new workspace has no legacy entries to reclassify.
+            future = self._scan_futures.get(key)
+            if future is None:
+                _, future = self._queue_scan(project, tree_id, False)
+        await asyncio.shield(asyncio.wrap_future(future))
+        return True
 
     def ensure_fresh(self, project: dict, tree_id: str = "main", *, max_age_s: float = 2.0) -> bool:
         """便宜的新鲜度探测：只比 (size, mtime)，命中就认为索引可用。
@@ -1871,10 +2024,10 @@ class CodeIntelService:
 
         index = self.index(project["id"], tree_id)
         last = index.get_meta("last_scan_at")
-        if not last:
+        if not last or index.get_meta("scan_policy_revision") != SCAN_POLICY_REVISION:
             return False
         rows = index.file_rows()
-        if any(not row.get("skipped") and not is_strategy_current(str(row.get("lang") or ""), str(row.get("strategy") or "")) for row in rows.values()):
+        if any(not row["skipped"] and not is_strategy_current(row["lang"], row["strategy"], row["error"]) for row in rows.values()):
             return False
         try:
             from datetime import datetime
@@ -1896,7 +2049,7 @@ class CodeIntelService:
             row = rows.get(entry.rel)
             if row is None:
                 return False
-            if not row.get("skipped") and not is_strategy_current(entry.lang, str(row.get("strategy") or "")):
+            if not row["skipped"] and not is_strategy_current(entry.lang, row["strategy"], row["error"]):
                 return False
             if row["skipped"] or entry.skipped:
                 if row["skipped"] != entry.skipped:
@@ -1909,10 +2062,12 @@ class CodeIntelService:
 
     async def ensure_indexed(self, project: dict, tree_id: str = "main") -> dict:
         """打开项目时调用：没有索引或已失效就扫一遍。"""
+        if await self._upgrade_scan_policy(project, tree_id):
+            return self.status(project, tree_id)
         status = self.status(project, tree_id)
         if status["scanning"]:
             return status
-        if not status["indexed"] or not self.ensure_fresh(project, tree_id):
+        if not self.ensure_fresh(project, tree_id):
             await self.scan(project, tree_id=tree_id)
         return self.status(project, tree_id)
 
@@ -2187,7 +2342,7 @@ class CodeIntelService:
         spans: list[tuple[int, int, str]] = []
         try:
             path = safe_child(Path(project["root_path"]), rel)
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = _index_text(path)
             parsed = parse_file(rel, detect_language(path), text)
             spans = [
                 (int(s.get("line") or 0), int(s.get("end_line") or s.get("line") or 0), s["id"])
@@ -2283,7 +2438,7 @@ class CodeIntelService:
                 drift.append({"path": entry.rel, "reason": "内容已变化（索引过期）"})
                 continue
             # 内容一致：再抽查符号集合是否与磁盘一致（解析一次，比对 id 集合）
-            text = Path(entry.abs).read_text(encoding="utf-8", errors="replace")
+            text = _index_text(Path(entry.abs))
             parsed = parse_file(entry.rel, entry.lang, text)
             disk_ids = {s["id"] for s in parsed.get("symbols", [])}
             index_ids = {s["id"] for s in index.symbols_for(entry.rel)}

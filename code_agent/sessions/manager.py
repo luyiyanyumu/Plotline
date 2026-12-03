@@ -37,7 +37,7 @@ from code_agent.providers.capacity import (
     context_window_for_model as _context_window,
     estimate_tokens as _est_tokens,
 )
-from code_agent.permissions.hooks import PERMISSION_MODES, ApprovalRequest, PermissionManager
+from code_agent.permissions.hooks import PERMISSION_MODES, ApprovalGrant, ApprovalRequest, PermissionManager
 from code_agent.jobs.registry import JobRegistry, notice_text
 from code_agent.sandbox.persistent_shell import PersistentShells
 from code_agent.tools.fs_observation import FsObservation
@@ -63,12 +63,6 @@ logger = logging.getLogger(__name__)
 def _validate_web_enabled(enabled: bool) -> None:
     if type(enabled) is not bool:
         raise ValueError("enabled 必须是布尔值")
-    if enabled:
-        from code_agent.web import availability
-
-        info = availability()
-        if not info["available"]:
-            raise ValueError(info["reason"])
 
 
 def _provider_requires_attention(exc: Exception) -> bool:
@@ -213,6 +207,13 @@ class SessionRuntime:
         self._team_wake_blocked = False
         self._provider_wake_blocked = False
         self.workspace = workspace
+        # Verified source receipts are process-local task working data. Only an
+        # explicit continuation of this runtime can reuse them, and each model
+        # fit still revalidates the file versions before presenting the bytes.
+        self._source_receipt_cache: Any | None = None
+        self._source_receipt_permission: str | None = None
+        self._reuse_source_receipts = False
+        self._working_checkpoint_seed: dict[str, Any] | None = None
         #: 工作区记忆的落盘根目录。**代码模式下必须与 workspace 解耦**：
         #: workspace 是用户的仓库/工作树，把平台的 MEMORY.md 与 daily log 写进去
         #: 会污染用户的 git 状态（真机上表现为任务审查里冒出"计划外：memory/xxx.md"）。
@@ -1127,6 +1128,7 @@ class SessionRuntime:
     async def _prepare_context(self, prompt: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """M3 上下文管线：历史重建 -> 记忆检索 -> 知识库注入。"""
         from code_agent.context.prompt import build_history, knowledge_blocks, memory_blocks
+        from code_agent.context.memory_query import continuation_memory_query
         from code_agent.context.safety import data_message
         from code_agent.memory.store import UserMemory, WorkspaceMemory
 
@@ -1151,7 +1153,19 @@ class SessionRuntime:
             return workspace_records, personal
 
         ws_entries, user_entries = await asyncio.to_thread(read_memory_records)
-        memory = memory_blocks(ws_entries, user_entries, query=prompt)
+        retrieval = continuation_memory_query(prompt, prior_events)
+        self._reuse_source_receipts = retrieval.goal_seq is not None
+        self._working_checkpoint_seed = None
+        if not self._reuse_source_receipts:
+            self._source_receipt_cache = None
+        elif self._source_receipt_cache is not None and (
+            not self._source_cache_matches_workspace(self._source_receipt_cache)
+            or self._source_receipt_permission is None
+            or self._source_receipt_permission != self._source_cache_permission()
+        ):
+            self._source_receipt_cache = None
+            self._reuse_source_receipts = False
+        memory = memory_blocks(ws_entries, user_entries, query=retrieval.text)
 
         snapshot = next((event.payload["delegation_context"] for event in reversed(prior_events)
                          if event.type == EventType.session_meta and "delegation_context" in event.payload), None)
@@ -1167,19 +1181,38 @@ class SessionRuntime:
         # Long conversations get a persistent, source-attributed work record.
         # It is deterministic evidence extraction; full transcripts remain the
         # source of truth and no extra model call is needed.
-        from code_agent.context.compact import build_work_checkpoint, work_checkpoint_message
+        from code_agent.context.compact import WORK_CHECKPOINT_VERSION, build_work_checkpoint, messages_size_chars, work_checkpoint_message
         from code_agent.context.prompt import history_budget
         previous = next((event.payload["work_checkpoint"] for event in reversed(prior_events)
                          if event.type == EventType.session_meta and "work_checkpoint" in event.payload), None)
+        source_seq = max((event.seq for event in prior_events if event.type != EventType.session_meta), default=0)
+        if not (isinstance(previous, dict) and previous.get("version") == WORK_CHECKPOINT_VERSION
+                and isinstance(previous.get("source_seq"), int) and not isinstance(previous.get("source_seq"), bool)
+                and 0 <= previous["source_seq"] <= source_seq
+                and all(isinstance(previous.get(key, []), list)
+                        for key in ("goals", "constraints", "decisions", "results", "pending"))):
+            previous = None
         budget = getattr(self, "_context_history_budget", history_budget())
-        if previous or sum(len(message.get("content") or "") for message in history) > budget:
-            source_seq = max((event.seq for event in prior_events if event.type != EventType.session_meta), default=0)
-            if previous and previous.get("source_seq", 0) > source_seq:
-                previous = None
+        if previous or messages_size_chars(history) > budget:
             checkpoint = build_work_checkpoint(prior_events, previous=previous)
             if checkpoint != previous:
                 self.transcript.append(self.session_id, EventType.session_meta, {"work_checkpoint": checkpoint})
             memory.append(work_checkpoint_message(checkpoint))
+
+        if self._reuse_source_receipts:
+            # A new concrete request starts a fresh working set. Its later
+            # "continue" may recover only that request's sourced work, rather
+            # than reviving the initial goal of an older task in the chat.
+            goal_seq = retrieval.goal_seq
+            active_events = [event for event in prior_events if event.seq >= goal_seq]
+            seed_previous = previous
+            if seed_previous and any(
+                not isinstance(item, dict) or not isinstance(item.get("seq"), int) or item["seq"] < goal_seq
+                for key in ("goals", "constraints", "decisions", "results", "pending")
+                for item in seed_previous.get(key, [])
+            ):
+                seed_previous = None
+            self._working_checkpoint_seed = deepcopy(build_work_checkpoint(active_events, previous=seed_previous))
 
         # M12：知识库检索注入（与记忆一样降权为 user 数据块；失败不影响主流程）
         if self.knowledge is not None:
@@ -1223,12 +1256,6 @@ class SessionRuntime:
         # 每轮都重读禁用清单（_build_loop 每次 run 都会调用），所以页面上点一下即生效。
         excluded: set[str] = set()
         if self.web_enabled:
-            from code_agent.web import availability
-
-            if not availability()["available"]:
-                self.web_enabled = False
-                self.session_repo.set_web_enabled(self.session_id, False)
-        if self.web_enabled:
             parts.append(WEB_SYSTEM_SUFFIX)
         else:
             excluded |= set(WEB_TOOL_NAMES)
@@ -1263,6 +1290,19 @@ class SessionRuntime:
         prepared_context = await asyncio.to_thread(self._loop_context)
         return self._build_loop(prepared_context=prepared_context, **overrides)
 
+    def _source_cache_matches_workspace(self, cache: Any) -> bool:
+        try:
+            return Path(cache.workspace).resolve() == Path(self.workspace).resolve()
+        except (AttributeError, OSError, TypeError, ValueError):
+            return False
+
+    def _source_cache_permission(self) -> str | None:
+        try:
+            mode = self._current_permission_mode()
+        except Exception:
+            return None
+        return mode if mode in PERMISSION_MODES else None
+
     def _build_loop(self, *, prepared_context: tuple[str, Any] | None = None, **overrides: Any) -> AgentLoop:
         """按会话配置构造 AgentLoop。"""
         system_prompt, registry = prepared_context if prepared_context is not None else self._loop_context()
@@ -1270,6 +1310,20 @@ class SessionRuntime:
         registry = overrides.get("registry", registry)
         provider = overrides.get("provider") or self.router.resolve_default()
         self._usage_model_name = str(getattr(provider, "model", "") or self.router.model_name())
+        reuse = bool(getattr(self, "_reuse_source_receipts", False))
+        source_context = getattr(self, "_source_receipt_cache", None) if reuse else None
+        permission = self._source_cache_permission()
+        if source_context is not None and (
+            not self._source_cache_matches_workspace(source_context)
+            or permission is None or permission != getattr(self, "_source_receipt_permission", None)
+        ):
+            source_context = self._source_receipt_cache = None
+            self._working_checkpoint_seed = None
+        working_checkpoint = deepcopy(getattr(self, "_working_checkpoint_seed", None)) if reuse else None
+        capacity = self.router.model_capacity(provider)
+        from code_agent.providers.capacity import known_context_window_for_model
+        known_window = bool(getattr(provider, "context_window", None)
+                            or known_context_window_for_model(getattr(provider, "model", "")))
         params: dict[str, Any] = dict(
             # Capture a provider for this loop; later selection never mutates it.
             provider=provider,
@@ -1288,6 +1342,10 @@ class SessionRuntime:
             history_max_chars=self._history_budget(provider, system_prompt=system_prompt, registry=registry),
             history_ceiling_chars=self._history_ceiling(provider, system_prompt=system_prompt, registry=registry),
             on_history_budget=lambda value: setattr(self, "_context_history_budget", value),
+            source_context=source_context,
+            working_checkpoint=working_checkpoint,
+            context_window_tokens=capacity["context_window"] if known_window else None,
+            max_output_tokens=capacity["max_output_tokens"],
             # M31 提问通道：工具通过它阻塞等待用户回答（CLI/自动化没有这个桥，
             # 工具会如实报错而不是假装问过）
             on_question=self._ask_user,
@@ -1309,6 +1367,9 @@ class SessionRuntime:
         params.update(overrides)
         self._context_history_budget = params["history_max_chars"]
         loop = AgentLoop(**params)
+        cache = getattr(loop, "_source_context", None)
+        self._source_receipt_cache = cache if cache is not None and self._source_cache_matches_workspace(cache) else None
+        self._source_receipt_permission = permission if self._source_receipt_cache is not None else None
         if self.agent_team is not None:
             original_extra = loop._tool_extra
 
@@ -1500,7 +1561,7 @@ class SessionRuntime:
     def _history_budget(
         self, provider=None, *, system_prompt: str | None = None, registry=None, budget_cap: int | None = None,
     ) -> int:
-        """动态历史字符预算：窗口的 50% 与预留输出后的空间取小值。
+        """动态历史字符预算：请求压力阈值与预留输出后的空间取小值。
 
         与 context_usage 共用同一口径——弹窗展示的"实际发送量"必须等于
         真正发给模型的量，否则 UI 就是摆设。
@@ -1517,6 +1578,7 @@ class SessionRuntime:
             tools_chars=len(json.dumps(registry.schemas(), ensure_ascii=False).encode("utf-8")),
             max_output_tokens=output_cap,
             budget_cap=budget_cap,
+            fraction=0.8,
         )
 
     def _history_ceiling(self, provider=None, *, system_prompt: str | None = None, registry=None) -> int | None:
@@ -1529,7 +1591,7 @@ class SessionRuntime:
         resolved = provider if provider is not None else self.router.resolve_default()
         if not (getattr(resolved, "context_window", None) or known_context_window_for_model(getattr(resolved, "model", ""))):
             return None
-        return self._history_budget(provider, system_prompt=system_prompt, registry=registry, budget_cap=48_000)
+        return self._history_budget(provider, system_prompt=system_prompt, registry=registry)
 
     # ------------------------------------------------------------------
     # 审批桥接（M1 CLI y/n 的服务端等价物）
@@ -1569,15 +1631,47 @@ class SessionRuntime:
             command=req.command,
             reason=f"[automation strict] {req.reason}",
             purpose=req.purpose, effects=req.effects,
+            purpose_source=req.purpose_source,
         )
         self.approval_repo.decide(approval_id, "denied", decided_by="automation")
         return False
 
-    async def _server_approver(self, req: ApprovalRequest) -> bool:
+    async def _server_approver(self, req: ApprovalRequest) -> bool | ApprovalGrant:
         async with self._approval_lock:
+            # A request may have queued under an older grant while another
+            # approval was visible. Recheck after acquiring the serial lock.
+            if self._current_permission_mode() == "full-access":
+                return ApprovalGrant.full_access
             return await self._wait_for_approval(req)
 
-    async def _wait_for_approval(self, req: ApprovalRequest) -> bool:
+    def refresh_permission_approvals(self) -> None:
+        """Release live approval waiters only while their effective grant is full."""
+        if not self._pending_approvals:
+            return
+        for approval_id, future in list(self._pending_approvals.items()):
+            if future.done():
+                continue
+
+            def release(approval_id=approval_id, future=future):
+                if future.done() or self._pending_approvals.get(approval_id) is not future:
+                    return
+                try:
+                    if self._current_permission_mode() != "full-access":
+                        return
+                except Exception:
+                    # A stale project binding must never become a grant.
+                    return
+                future.set_result(ApprovalGrant.full_access)
+
+            # Session permission endpoints can run on FastAPI worker threads.
+            # Both the mode recheck and resolution belong to the waiter's loop.
+            try:
+                future.get_loop().call_soon_threadsafe(release)
+            except RuntimeError:
+                # A stopped runtime has no executable operation to resume.
+                continue
+
+    async def _wait_for_approval(self, req: ApprovalRequest) -> bool | ApprovalGrant:
         approval_id = self.approval_repo.create(
             session_id=self.session_id,
             user_id=self.user_id,
@@ -1585,11 +1679,16 @@ class SessionRuntime:
             command=req.command,
             reason=req.reason,
             purpose=req.purpose, effects=req.effects,
+            purpose_source=req.purpose_source,
         )
         # Register before publishing, so an immediate click can never miss its
         # waiter. The single-use approval never changes the session's mode.
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._pending_approvals[approval_id] = fut
+        # A synchronous permission endpoint can upgrade on another thread
+        # between the approver's initial check and this registration.
+        self.refresh_permission_approvals()
+        grant: bool | ApprovalGrant = False
         approved = False
         status = "denied"
         self._set_phase("waiting_approval")
@@ -1604,7 +1703,7 @@ class SessionRuntime:
                     "reason": req.reason,
                     "purpose": req.purpose,
                     "effects": req.effects,
-                    "purpose_source": "agent" if req.purpose else "missing",
+                    "purpose_source": req.purpose_source,
                     "timeout": APPROVAL_TIMEOUT,
                     "scope": "once",
                 },
@@ -1613,7 +1712,8 @@ class SessionRuntime:
         try:
             async with self._dispatch_lock:
                 await self._suspend_approval_capacity_locked()
-            approved = bool(await asyncio.wait_for(fut, timeout=APPROVAL_TIMEOUT))
+            grant = await asyncio.wait_for(fut, timeout=APPROVAL_TIMEOUT)
+            approved = bool(grant)
             status = "approved" if approved else "denied"
         except asyncio.TimeoutError:
             status = "timeout"
@@ -1637,7 +1737,7 @@ class SessionRuntime:
                         await self.agent_team.resume_after_approval(self, True)
                 finally:
                     self._approval_capacity_suspended = False
-        return approved
+        return grant if approved else False
 
     def decide_approval(self, approval_id: str, approved: bool) -> bool:
         """REST 审批决策入口。返回是否命中挂起中的请求（future）。
@@ -1939,7 +2039,7 @@ class SessionManager:
         self.workspace_repo.delete(user_id, clean)
 
     def set_permission_mode(self, session_id: str, user_id: str, mode: str) -> dict:
-        """切换会话权限档位：落库 + 热推到已存在的运行时（下一次工具判定生效）。
+        """切换会话权限档位，热更新运行时并解除已获得完全权限的审批等待。
 
         不重建运行时——重建会丢掉内存里的审批等待与取消状态。
         注意：只改这一个会话，**不动全局默认**（改默认走 settings 端点）。
@@ -1952,8 +2052,32 @@ class SessionManager:
         runtime = self._runtimes.get(session_id)
         if runtime is not None:
             runtime.permission_mode = mode
+        # A running descendant can inherit this session's grant without its
+        # cached permission_mode changing. Recheck every live owner runtime.
+        self._refresh_permission_approvals(user_id)
         self.notify_team_changed(session_id)
         return self.get_meta(session_id, user_id)
+
+    def _refresh_permission_approvals(self, user_id: str) -> None:
+        for runtime in list(self._runtimes.values()):
+            if runtime.user_id == user_id:
+                runtime.refresh_permission_approvals()
+
+    def apply_permission_mode(self, user_id: str, mode: str) -> int:
+        """Apply an explicit settings grant to all of this account's sessions."""
+        if mode not in PERMISSION_MODES:
+            raise ValueError(f"未知权限档位：{mode}")
+        sessions = self.session_repo.list_for_user(user_id, limit=None)
+        # Persist the complete inherited hierarchy before resolving any waiter.
+        self.session_repo.set_permission_mode_for_user(user_id, mode)
+        for meta in sessions:
+            runtime = self._runtimes.get(meta["id"])
+            if runtime is not None:
+                runtime.permission_mode = mode
+        self._refresh_permission_approvals(user_id)
+        for meta in sessions:
+            self.notify_team_changed(meta["id"])
+        return len(sessions)
 
 
     def set_web_enabled(self, session_id: str, user_id: str, enabled: bool) -> dict:
@@ -1975,15 +2099,6 @@ class SessionManager:
         meta = self.session_repo.get(session_id)
         if meta is None or meta["user_id"] != user_id:
             raise KeyError("会话不存在或无权访问")
-        if meta.get("web_enabled"):
-            from code_agent.web import availability
-
-            if not availability()["available"]:
-                self.session_repo.set_web_enabled(session_id, False)
-                meta = {**meta, "web_enabled": 0}
-                runtime = self._runtimes.get(session_id)
-                if runtime is not None:
-                    runtime.web_enabled = False
         return meta
 
     def workspace_for(self, meta: dict) -> Path:
@@ -2024,7 +2139,7 @@ class SessionManager:
             raise ValueError("会话工作区已变化或不可用，请重新打开对话")
         mode = meta.get("permission_mode") or "read-only"
         mode = mode if mode in PERMISSION_MODES else "read-only"
-        if meta.get("kind") == "planner" or ((meta.get("tree_id") or "main") == "main" and not project.get("allow_direct_write")):
+        if meta.get("kind") == "planner" or (mode != "full-access" and (meta.get("tree_id") or "main") == "main" and not project.get("allow_direct_write")):
             return "read-only"
         return mode
 
@@ -2144,7 +2259,7 @@ class SessionManager:
             source_id = from_session_id.strip() or project.get("session_id") or ""
             source = self.session_repo.get(source_id)
             if not from_session_id.strip() and (not source or source.get("status") != "active"):
-                source = self.create_project_session(user_id, project_id, permission_mode="read-only")
+                source = self.create_project_session(user_id, project_id)
                 project = self._conversation_project(project_id, user_id)
             if not self._is_project_conversation(source, project):
                 raise KeyError("来源对话不存在或无权访问")
@@ -2240,7 +2355,7 @@ class SessionManager:
         user_id: str,
         project_id: str,
         *,
-        permission_mode: str = "read-only",
+        permission_mode: str | None = None,
         tree_id: str = "main",
         task_id: str = "",
         kind: str = "main",
@@ -2248,9 +2363,8 @@ class SessionManager:
     ) -> dict:
         """取项目的常驻会话（不存在则建）。
 
-        默认 `read-only`：主会话是"看地图 + 问答 + 提需求"的窗口，写代码属于
-        任务会话（P4 隔离工作树）。这样"AI 把主仓库改坏"在权限层就被消掉，
-        而不是靠模型自觉。
+        全局选择完全权限时，新项目会话也采用完全权限；其他默认档位下
+        仍从只读开始。显式传入的会话权限优先。
         """
         if self.project_repo is None:
             raise ValueError("代码模式未启用")
@@ -2271,6 +2385,10 @@ class SessionManager:
                         meta = self.session_repo.get(lead["session_id"])
                     return meta
 
+        if permission_mode is None:
+            from code_agent import settings
+
+            permission_mode = "full-access" if settings.permission_mode() == "full-access" else "read-only"
         mode = permission_mode if permission_mode in PERMISSION_MODES else "read-only"
         meta = self.session_repo.create(
             user_id=user_id,
@@ -2496,6 +2614,7 @@ class SessionManager:
         """
         meta = self.get_meta(session_id, user_id)
         from code_agent.context.prompt import build_history
+        from code_agent.providers.capacity import known_context_window_for_model
 
         runtime = self._runtimes.get(session_id)
         if runtime is not None:
@@ -2517,13 +2636,15 @@ class SessionManager:
         provider = routing.resolve_default()
         capacity = routing.model_capacity(provider)
         window = capacity["context_window"]
+        capacity_known = bool(getattr(provider, "context_window", None)
+                              or known_context_window_for_model(getattr(provider, "model", "") or model))
         # 实际发送量：历史超过动态预算时会被 compact_messages 截到预算内
         from code_agent.context.prompt import dynamic_history_budget
 
         if runtime is not None:
             base = runtime._history_budget(provider, system_prompt=system, registry=registry)
             ceiling = runtime._history_ceiling(provider, system_prompt=system, registry=registry) or base
-            budget = min(ceiling, max(base, getattr(runtime, "_context_history_budget", base)))
+            budget = min(ceiling, max(0, getattr(runtime, "_context_history_budget", base)))
         else:
             budget = dynamic_history_budget(
                 window, system_chars=len(system.encode("utf-8")),
@@ -2536,6 +2657,7 @@ class SessionManager:
         return {
             "model": model,
             "window": window,
+            "capacity_known": capacity_known,
             "max_output_tokens": capacity["max_output_tokens"],
             "input_limit": window - (capacity["max_output_tokens"] or 0),
             "system": system_t,

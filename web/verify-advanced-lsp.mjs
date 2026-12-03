@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 // Actual Vue/Monaco/client UI, with every API and language socket isolated.
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const origin = new URL(process.argv[2] || 'http://127.0.0.1:5175').origin
 const output = path.resolve(process.argv[3] || fileURLToPath(new URL('../.tmp/advanced-lsp-browser', import.meta.url)))
 fs.mkdirSync(output, { recursive: true })
@@ -47,7 +47,7 @@ createApp({setup(){return()=>h('div',{id:'app'},[h('div',{class:'toolbar'},[h('b
 state.editor=monaco.editor.create(document.querySelector('#editor'),{model,theme:'vs',automaticLayout:true,codeLens:true,inlayHints:{enabled:'on'},minimap:{enabled:false}});
 state.monaco=monaco;state.nextTick=nextTick;
 </script></body></html>`
-const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 let page, failure
 try {
   const context = await browser.newContext({ viewport: { width: 1240, height: 820 }, serviceWorkers: 'block' })

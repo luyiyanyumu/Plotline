@@ -2,10 +2,12 @@
 // conservative: a simple name alone is never enough for framework symbols.
 const SPRING_API = 'https://docs.spring.io/spring-framework/docs/6.2.x/javadoc-api/'
 const JAVA_API = 'https://docs.oracle.com/en/java/javase/21/docs/api/java.base/'
+const HTTP_CORE_API = 'https://hc.apache.org/httpcomponents-core-4.4.x/current/httpcore/apidocs/'
+const HTTP_CLIENT_API = 'https://hc.apache.org/httpcomponents-client-4.5.x/current/httpclient/apidocs/'
 const WEB = 'org.springframework.web.bind.annotation'
 const catalog = new Map()
-function add(name, text, category, attributes = {}) {
-  catalog.set(name, { text, category, attributes, url: (name.startsWith('java.') ? JAVA_API : SPRING_API) + name.replaceAll('.', '/') + '.html' })
+function add(name, text, category, attributes = {}, api = name.startsWith('java.') ? JAVA_API : SPRING_API) {
+  catalog.set(name, { text, category, attributes, url: api + name.replaceAll('.', '/') + '.html' })
 }
 
 const mappingAttributes = {
@@ -84,6 +86,17 @@ for (const [name, text, attributes] of [
   ['Repeatable', 'Java：允许同一种注解在一个位置重复使用；value 指定用于保存这些重复注解的容器注解类型。', { value: '指定承载重复注解的容器注解类型。' }],
 ]) add(`java.lang.annotation.${name}`, text, '注解', attributes)
 
+for (const [name, text, category] of [
+  ['entity.StringEntity', 'Apache HttpCore：把字符串封装为可重复读取的 HTTP 消息体，常用于发送 JSON 或纯文本。构造时可指定媒体类型和字符集。', '类'],
+  ['NameValuePair', 'Apache HttpCore：表示 HTTP 消息中的一组名称和值，提供 getName() 和 getValue()。', '接口'],
+  ['message.BasicNameValuePair', 'Apache HttpCore：NameValuePair 的基本实现，用名称和值表示一个 HTTP 参数，例如表单字段。', '类'],
+  ['util.EntityUtils', 'Apache HttpCore：读取 HTTP 实体内容的工具类，可将内容读为字符串或字节数组，也可消费内容并关闭内容流。', '类'],
+]) add(`org.apache.http.${name}`, text, category, undefined, HTTP_CORE_API)
+for (const [name, text] of [
+  ['CloseableHttpClient', 'Apache HttpClient：用于执行 HTTP 请求的可关闭客户端。在客户端使用结束后关闭它可释放相关资源。'],
+  ['HttpClients', 'Apache HttpClient：创建 CloseableHttpClient 的工厂。createDefault() 使用默认配置，custom() 返回可自定义的构建器。'],
+]) add(`org.apache.http.impl.client.${name}`, text, '类', undefined, HTTP_CLIENT_API)
+
 const simpleNames = new Map([...catalog].map(([name]) => [name.split('.').at(-1), name]))
 const qualifiedNamePattern = /^[\p{L}_$][\p{L}\p{N}_$]*(?:\.[\p{L}_$][\p{L}\p{N}_$]*)+$/u
 const signatureModifiers = /^(?:(?:public|protected|private|static|final|abstract|sealed|non-sealed|default)\s+)*/
@@ -122,20 +135,6 @@ function qualifiedAt(index, token) {
   while (tokens[start - 1]?.word === '.' && tokens[start - 2]?.kind === 'identifier') start -= 2
   return tokens.slice(start, i + 1).map(value => value.word).join('')
 }
-function importAt(index, token) {
-  const tokens = index.tokens || []
-  let start = token.codeIndex
-  while (start >= 0 && ![';', '{', '}'].includes(tokens[start]?.word)) {
-    if (tokens[start]?.word === 'import') {
-      if (tokens[start + 1]?.word === 'static') return { static: true }
-      let end = token.codeIndex
-      while (end < tokens.length && tokens[end].word !== ';') end++
-      return { name: tokens.slice(start + 1, end).map(value => value.word).join('') }
-    }
-    start--
-  }
-  return null
-}
 const indexCache = new WeakMap()
 function indexedEvidence(index) {
   if (indexCache.has(index)) return indexCache.get(index)
@@ -165,10 +164,11 @@ function indexedEvidence(index) {
   indexCache.set(index, result)
   return result
 }
-function resolveIdentity(index, token, name, annotation, contents, member) {
-  const imported = importAt(index, token)
-  if (imported?.static) return null
-  if (imported?.name) return imported.name.endsWith(`.${name}`) ? { name: imported.name, evidence: '完整导入名称' } : null
+function resolveIdentity(index, token, name, annotation, contents, member, imported) {
+  if (imported) {
+    if (imported.static || imported.wildcard || imported.last !== token.codeIndex) return null
+    return { name: imported.name, evidence: '完整导入名称' }
+  }
   const qualified = annotation?.annotationQualifiedName || qualifiedAt(index, token)
   if (qualified.includes('.')) return { name: qualified, evidence: '源码全限定名称' }
   const { shadowed, exactImports, wildcards } = indexedEvidence(index)
@@ -200,16 +200,16 @@ export function resolveJavaBuiltinPurpose({ index, token, role, hoverContents } 
   const member = annotation && token.word !== annotation.annotationName ? token.word : null
   const name = annotation?.annotationName || token.word
   if (!simpleNames.has(name)) return null
-  // Do not describe a variable or method merely because it shares a type name.
-  if (!annotation && !importAt(index, token) && /变量|字段|参数|组件|方法|属性|构造器/.test(role?.category || lexical?.category || '') && !['构造器调用'].includes(role?.category || lexical?.category)) return null
-  const imported = importAt(index, token)
+  const imported = index.importLocations?.get(token.codeIndex)
   const currentCategory = role?.category || lexical?.category || ''
+  // Do not describe a variable or method merely because it shares a type name.
+  if (!annotation && !imported && /变量|字段|参数|组件|方法|属性|构造器/.test(currentCategory) && currentCategory !== '构造器调用') return null
   if (!annotation && !imported && !['类型引用', '类型', '类', '接口', '枚举', '记录类', '注解', '注解类型', '构造器调用'].includes(currentCategory)) {
     const tokens = index.tokens || [], i = token.codeIndex
     const typeSyntax = tokens[i + 1]?.word === '.' && tokens[i + 2]?.word === 'class' || tokens[i + 1]?.word === '::' || ['new', 'instanceof', 'extends', 'implements'].includes(tokens[i - 1]?.word)
     if (!typeSyntax && !hoverIdentity(hoverContents, name).size) return null
   }
-  const identity = resolveIdentity(index, token, name, annotation, hoverContents, member)
+  const identity = resolveIdentity(index, token, name, annotation, hoverContents, member, imported)
   const entry = identity && catalog.get(identity.name)
   if (!entry) return null
   const text = member ? entry.attributes[member] : entry.text

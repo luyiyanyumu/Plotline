@@ -16,39 +16,6 @@ function Get-PayloadFileSha256 {
     finally { $hasher.Dispose(); $stream.Dispose() }
 }
 
-function Add-AppendedPayload {
-    param([string]$ExecutablePath, [string]$ArchivePath, [string]$ExpectedSha256)
-    $destination = [System.IO.File]::Open($ExecutablePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-    $source = $null; $hasher = $null; $copy = $null
-    try {
-        $source = [System.IO.File]::Open($ArchivePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-        [long]$offset = $destination.Length
-        [long]$length = $source.Length
-        if ($offset -lt 64 -or $length -lt 22 -or $offset -gt ([long]::MaxValue - $length - 64)) { throw 'Invalid appended payload size.' }
-        $destination.Position = $offset
-        $hasher = [System.Security.Cryptography.SHA256]::Create()
-        $copy = [System.Security.Cryptography.CryptoStream]::new($destination, $hasher, [System.Security.Cryptography.CryptoStreamMode]::Write, $true)
-        $source.CopyTo($copy, 1MB)
-        $copy.FlushFinalBlock()
-        $digest = $hasher.Hash
-        $sha256 = [BitConverter]::ToString($digest).Replace('-', '').ToLowerInvariant()
-        if ($destination.Position -ne $offset + $length -or ($ExpectedSha256 -and $ExpectedSha256 -ne $sha256)) { throw 'Appended payload differs from the verified archive.' }
-        $footer = New-Object byte[] 64
-        [System.Text.Encoding]::ASCII.GetBytes("CodeAgentZipV1`0`0").CopyTo($footer, 0)
-        [BitConverter]::GetBytes([UInt64]$offset).CopyTo($footer, 16)
-        [BitConverter]::GetBytes([UInt64]$length).CopyTo($footer, 24)
-        $digest.CopyTo($footer, 32)
-        $destination.Write($footer, 0, $footer.Length)
-        $destination.Flush($true)
-        return [pscustomobject]@{ offset = $offset; length = $length; sha256 = $sha256 }
-    } finally {
-        if ($copy) { $copy.Dispose() }
-        if ($hasher) { $hasher.Dispose() }
-        if ($source) { $source.Dispose() }
-        $destination.Dispose()
-    }
-}
-
 function Test-UnsafePayloadName {
     param([string]$PathName)
     $name = $PathName.Replace('\', '/')
@@ -178,6 +145,7 @@ function Assert-ReusablePayloadArchive {
 }
 
 # Build starts here.
+. (Join-Path $PSScriptRoot 'append-windows-payload.ps1')
 if (-not $Root) { $Root = Split-Path -Parent $PSScriptRoot }
 $workspace = (Resolve-Path -LiteralPath $Root).ProviderPath.TrimEnd('\')
 $payload = (Resolve-Path -LiteralPath $PayloadDirectory).ProviderPath.TrimEnd('\')
@@ -217,22 +185,40 @@ if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) { throw '.NET Framework 4
 $scratch = Join-Path $workspace ('.tmp\windows-installer-build\' + [Guid]::NewGuid().ToString('N'))
 [void][System.IO.Directory]::CreateDirectory($scratch)
 $launcher = Join-Path $payload 'Code-agent.exe'
+$iconPath = Join-Path $scratch 'installer.ico'
 if ($ReusePayloadArchive -and -not (Test-Path -LiteralPath $launcher -PathType Leaf)) { $launcher = Join-Path $payload 'Code-agent Launcher.exe' }
 if (-not $ReusePayloadArchive) {
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $workspace 'scripts\build-launcher-exe.ps1') -Root $workspace -OutputPath $launcher
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $workspace 'scripts\build-launcher-exe.ps1') -Root $workspace -OutputPath $launcher -IconOutputPath $iconPath
     if ($LASTEXITCODE -ne 0) { throw 'Bundled launcher compilation failed.' }
-} elseif (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'Reusing payload requires its existing bundled launcher.' }
-
-Add-Type -AssemblyName System.Drawing
-$icon = [System.Drawing.Icon]::ExtractAssociatedIcon($launcher)
-$iconPath = Join-Path $scratch 'installer.ico'
-$iconStream = [System.IO.File]::Create($iconPath)
-try { $icon.Save($iconStream) } finally { $iconStream.Dispose(); $icon.Dispose() }
+    # Keep a content-specific path so Explorer refreshes a shortcut after an upgrade.
+    $shortcutIcons = $payload
+    foreach ($part in @('desktop', 'icons')) {
+        $shortcutIcons = Join-Path $shortcutIcons $part
+        $directory = [System.IO.Directory]::CreateDirectory($shortcutIcons)
+        if (($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw ('Shortcut icon directory cannot be a link: ' + $shortcutIcons) }
+    }
+    $iconName = 'plotline-' + (Get-PayloadFileSha256 $iconPath) + '.ico'
+    foreach ($entry in Get-ChildItem -LiteralPath $shortcutIcons -Filter 'plotline-*.ico' -File) {
+        if (($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw ('Staged shortcut icon cannot be a link: ' + $entry.Name) }
+        if ($entry.Name -match '^plotline-([0-9a-f]{64})\.ico$' -and $entry.Name -ne $iconName) {
+            $previousDigest = $Matches[1]
+            if ((Get-PayloadFileSha256 $entry.FullName) -ne $previousDigest) { throw ('Invalid staged shortcut icon: ' + $entry.Name) }
+            Remove-Item -LiteralPath $entry.FullName
+        }
+    }
+    Copy-Item -LiteralPath $iconPath -Destination (Join-Path $shortcutIcons $iconName) -Force
+} else {
+    if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'Reusing payload requires its existing bundled launcher.' }
+    Add-Type -AssemblyName System.Drawing
+    $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($launcher)
+    $iconStream = [System.IO.File]::Create($iconPath)
+    try { $icon.Save($iconStream) } finally { $iconStream.Dispose(); $icon.Dispose() }
+}
 $assemblyPath = Join-Path $scratch 'AssemblyInfo.cs'
 $assemblySource = @"
 using System.Reflection;
-[assembly: AssemblyProduct("Code-agent")]
-[assembly: AssemblyTitle("Code-agent Setup")]
+[assembly: AssemblyProduct("Plotline")]
+[assembly: AssemblyTitle("Plotline Setup")]
 [assembly: AssemblyVersion("$assemblyVersion")]
 [assembly: AssemblyFileVersion("$assemblyVersion")]
 [assembly: AssemblyInformationalVersion("$version")]
@@ -247,7 +233,9 @@ $common = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/utf8ou
     '/reference:System.dll', '/reference:System.Core.dll', '/reference:System.Drawing.dll',
     '/reference:System.Windows.Forms.dll', '/reference:System.Web.Extensions.dll')
 if (-not $ReusePayloadArchive) {
-    $uninstallArguments = $common + @('/main:CodeAgent.Installer.UninstallProgram', ('/out:' + (Join-Path $payload 'Code-agent Uninstall.exe')), $uninstallSource, $assemblyPath)
+    $uninstallAssemblyPath = Join-Path $scratch 'UninstallAssemblyInfo.cs'
+    [System.IO.File]::WriteAllText($uninstallAssemblyPath, $assemblySource.Replace('Plotline Setup', 'Plotline Uninstall'), (New-Object System.Text.UTF8Encoding($false)))
+    $uninstallArguments = $common + @('/main:CodeAgent.Installer.UninstallProgram', ('/out:' + (Join-Path $payload 'Code-agent Uninstall.exe')), $uninstallSource, $uninstallAssemblyPath)
     & $csc @uninstallArguments
     if ($LASTEXITCODE -ne 0) { throw 'Uninstaller compilation failed.' }
 }
@@ -276,7 +264,7 @@ if ($ReusePayloadArchive) {
         }
     } finally { $zip.Dispose(); $archiveStream.Dispose() }
 }
-$temporaryInstaller = Join-Path $scratch ('Code-agent-Setup-' + $version + '-win-x64.exe')
+$temporaryInstaller = Join-Path $scratch ('Plotline-Setup-' + $version + '-win-x64.exe')
 $appendedPayload = $ForceAppendedPayload -or (Get-Item -LiteralPath $archive).Length -ge 1GB
 $setupArguments = $common + @('/main:CodeAgent.Installer.SetupProgram', ('/out:' + $temporaryInstaller),
     '/reference:System.IO.Compression.dll', '/reference:System.IO.Compression.FileSystem.dll',

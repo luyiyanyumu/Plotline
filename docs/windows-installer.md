@@ -1,15 +1,16 @@
 # Windows 完整安装包
 
-Windows 安装包包含 Code-agent 桌面应用、前后端和所需运行环境。安装完成后，通过桌面或开始菜单中的 **Code-agent** 快捷方式直接进入 IDE 工作台，不需要另外打开启动器、浏览器或源码目录，也不需要预先安装 Node.js、Python、Git 或 WebView2。
+Plotline 原版与 Plotline Rust 版分别提供 Windows x64 安装程序。两版共用工作台和 Python 服务，执行内核分别是 Node.js Harness 与原生 Rust 引擎。[v0.10.8 发布页](https://github.com/luyiyanyumu/Plotline/releases/tag/v0.10.8) · [发布历史](https://github.com/luyiyanyumu/Plotline/releases)
 
-当前生成的安装包为 `dist/installers/Code-agent-Setup-0.10.2-win-x64.exe`。这是本地构建产物，尚未上传 GitHub Releases 或发布到 npm；公共 npm 的 `@latest` 仍是之前发布的版本。
+安装或再分发前，请阅读随包提供的第三方运行时许可，并在接受适用于所用组件的条款后继续。[第三方运行时许可索引](../web/public/third-party/runtime-notices/README.txt)
 
 ## 安装与启动
 
-1. 双击 `Code-agent-Setup-0.10.2-win-x64.exe`。
-2. 选择安装位置，点击“开始安装”。默认仅为当前用户安装，无需管理员权限。
-3. 安装完成后点击“打开 Code-agent”，或使用桌面、开始菜单中的 **Code-agent**。应用会在后台准备服务，然后直接显示编辑器、项目和 AI 助手。
-4. 在工作台的“设置 → 模型与连接”中填写自己的模型服务。安装包不包含任何个人模型密钥、会话、数据库或项目文件。
+1. 在发布页展开 **Assets**，把 `Restore-Plotline-Installers.cmd` 下载到一个有足够空间的文件夹。完整安装器约 3.3 GiB；还原时，下载的分卷和合成的 EXE 会同时占用空间。安装位置还需容纳约 8.6 GiB 的程序文件，升级时另需临时空间。
+2. 双击还原脚本，输入 **1** 选择原版，或 **2** 选择 Rust 版。脚本从同一 Release 下载所选版本缺失的分卷、校验 SHA-256 并合并文件。完成后，同一目录下会出现 `Plotline-Setup-0.10.8-win-x64.exe` 或 `Plotline-Rust-Setup-0.10.8-win-x64.exe`。
+3. 如需离线安装，可在联网电脑上完成上一步再复制完整 EXE；也可将还原脚本及其所选版本的全部 `.exe.partNN` 分卷复制到目标机的同一个文件夹，再运行脚本。保留原始文件名。发布页的 `SHA256SUMS.txt` 列出校验值。遇到缺件或校验错误，重新取得相应分卷再合并。
+4. 双击合成的 EXE，选择安装位置，点击“开始安装”。默认只为当前 Windows 用户安装。完成后从桌面或开始菜单打开 **Plotline** 或 **Plotline Rust**。
+5. 打开项目，确认左侧能列出文件，点开 Markdown 文件可以看到预览。需要 AI 对话时，在“设置 → 模型与连接”中填写自己的模型服务。
 
 系统支持 **Windows 10 / 11 x64**，使用系统 .NET Framework 4.8。前端、后端和运行环境均来自安装目录；安装后启动不会再运行 npm 或 pip 下载应用依赖。语言服务器、标准库与分析所需运行环境随安装包提供，打开对应文件后自动连接，缓存保存在用户数据目录。项目自身的第三方依赖、目标平台 SDK、指定版本构建工具和调试适配器仍按项目要求准备。
 
@@ -53,19 +54,24 @@ Windows 安装包包含 Code-agent 桌面应用、前后端和所需运行环境
 
 ## 程序与用户数据
 
-默认程序位置为 `%LOCALAPPDATA%\Programs\Code-agent`；用户数据独立保存在 `%LOCALAPPDATA%\Code-agent\data`。运行日志位于数据目录的 `logs/`，会话、模型配置和工作区数据不会写入应用安装目录。内嵌窗口缓存位于 `%LOCALAPPDATA%\Code-agent\Launcher`。
+| 版本 | 默认程序目录 | 用户数据目录 |
+| --- | --- | --- |
+| Plotline | `%LOCALAPPDATA%\Programs\Code-agent` | `%LOCALAPPDATA%\Code-agent\data` |
+| Plotline Rust | `%LOCALAPPDATA%\Programs\PlotlineRust` | `%USERPROFILE%\.code-agent-rust-desktop` |
+
+`%LOCALAPPDATA%` 和 `%USERPROFILE%` 分别代表当前 Windows 用户的本地应用数据目录和用户目录。两个安装程序可以并排使用，各自的会话与模型设置独立。以下为原版的数据布局。运行日志位于数据目录的 `logs/`，会话、模型配置和工作区数据不会写入应用安装目录。内嵌窗口缓存位于 `%LOCALAPPDATA%\Code-agent\Launcher`。
 
 安装目录包含启动器、程序文件及运行环境，安装后不再读取构建机器的虚拟环境或项目路径。Python 通过相对路径加载包；构建时生成的 Python 命令包装脚本不进入安装包。
 
 ## 更新与卸载
 
-安装版检查更新时查询官方 GitHub Releases。发布新版后，按提示下载并运行新版 Windows 安装包；安装版不会调用 npm 更新自己。当前安装包尚未公开发布，检查失败或没有安装包资源时会显示实际原因。
+升级时在新的空文件夹下载目标版本的还原脚本，生成与已有安装同一版本系列的 EXE。保存工作、退出对应版本后，运行该 EXE 覆盖安装。[最新发行版](https://github.com/luyiyanyumu/Plotline/releases/latest)
 
-升级前退出 Code-agent。若之前明确保留了后台服务，需先安全停止它们。安装器仅替换有 Code-agent 安装清单的应用目录，不强行结束进程；旧安装目录会作为备份保留。用户数据目录保持不变。
+升级前退出应用。若之前明确保留了后台服务，需先安全停止它们。安装器仅替换有安装清单的应用目录，不强行结束进程；旧安装目录会作为备份保留。用户数据目录保持不变。
 
 检测到旧版窗口或后台占用时，安装器会显示“停止后台并重试”。此操作请求应用正常退出，使用安装包内置的维护脚本和旧安装的运行环境，核对进程归属及任务状态后停止服务，再继续安装。未保存内容、执行中任务或无法确认归属的进程会阻止继续，不会强制结束。
 
-可通过 Windows“已安装的应用”或安装目录中的 `Code-agent Uninstall.exe` 卸载。卸载只移除安装清单中的应用文件、所属快捷方式和卸载注册信息，保留会话、配置、项目及其他用户文件。
+可在 Windows“已安装的应用”中找到 **Plotline** 或 **Plotline Rust**，选择对应版本卸载。原版也可运行安装目录中的 `Code-agent Uninstall.exe`。卸载只移除安装清单中的应用文件、所属快捷方式和卸载注册信息，保留会话、配置、项目及其他用户文件。
 
 ## 从源码构建
 
@@ -89,7 +95,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-instal
 
 仅调整安装向导界面时，可传入 `-ReusePayloadArchive <之前构建的 payload.zip>`。构建会验证归档与 staging 目录的文件清单和逐文件 SHA-256，再重新编译安装器，避免重复压缩运行环境。归档版本或内容不匹配时会拒绝复用。
 
-完整语言包达到 1 GiB 后，构建器自动将 ZIP 附加到安装程序，并写入带 SHA-256 的 64 位边界信息，避开 PE 资源的大小限制。安装器按流校验和解压，仍只分发一个 EXE。较小的安装包继续兼容原有内嵌资源格式。
+完整语言包达到 1 GiB 后，构建器自动将 ZIP 附加到安装程序，并写入带 SHA-256 的 64 位边界信息，避开 PE 资源的大小限制。安装器按流校验和解压，用户最终运行一个完整 EXE，GitHub Release 则用分卷存放。较小的安装包继续兼容原有内嵌资源格式。
 
 界面检查可执行 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-installer-ui.ps1`。该检查仅渲染真实 WinForms 控件，覆盖 100%、150%、200% 的布局以及准备、安装中、完成、失败四种状态，不执行安装操作；截图和布局报告位于 `.tmp/installer-ui-verification/`。不同缩放的布局由测试夹具模拟，不会修改 Windows 显示设置。
 

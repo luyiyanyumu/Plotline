@@ -197,6 +197,7 @@ defineExpose({ reload, focusField })
     <div v-if="error" class="model-feedback error" role="alert"><span>{{ error }}</span><button class="small" :disabled="busy || loading" @click="reload">重试</button></div>
     <p v-if="notice" class="model-feedback success" role="status"><UiIcon name="check" :size="15" />{{ notice }}</p>
     <div v-if="loading && !loaded" class="model-loading" role="status">正在读取模型提供商…</div>
+    <div class="provider-list-heading"><h3>模型提供商 <span>{{ rows.length }}</span></h3><button type="button" class="ghost small refresh-providers" :disabled="busy || loading" @click="reload"><UiIcon name="refresh" :size="14" />{{ loading ? '正在刷新…' : '刷新列表' }}</button></div>
     <div id="saved-profiles" class="provider-list">
       <article v-for="row in rows" :key="row.id" class="provider-row" :class="{ expanded: expanded === row.id }" :data-provider-id="row.id">
         <button class="provider-row-trigger" :disabled="busy" :aria-expanded="expanded === row.id" :aria-controls="`provider-editor-${row.id}`" @click="openRow(row)">
@@ -220,7 +221,7 @@ defineExpose({ reload, focusField })
           <div v-if="adding" class="provider-field"><label for="provider-name">提供商名称</label><input id="provider-name" v-model="draft.name" maxlength="40" autocomplete="off" placeholder="例如：团队模型网关" /></div>
           <div v-if="draft.provider !== 'offline'" class="provider-field credential-field"><label for="provider-api-key">API 密钥 <span v-if="sourceKeySet" class="stored-key">已配置</span></label><input id="provider-api-key" v-model="draft.api_key" type="password" autocomplete="new-password" name="code-agent-provider-api-key" autocapitalize="off" spellcheck="false" :placeholder="sourceKeySet ? '留空保留已保存的密钥' : localDraft ? '本地服务可留空' : '输入 API 密钥'" /><p>密钥只写入服务端，页面不会读取或回显已保存的值。</p></div>
           <p v-else class="provider-hint">离线模式不调用模型服务，也无需 API 密钥。</p>
-          <details class="custom-provider-settings" :open="advanced.get(expanded)" @toggle="advanced.set(expanded, $event.target.open)"><summary>自定义设置 <span>服务地址、模型列表与容量</span></summary>
+          <details class="custom-provider-settings" :open="advanced.get(expanded)" @toggle="advanced.set(expanded, $event.target.open)"><summary>连接与模型设置 <span>服务地址、可用模型、容量与代理</span></summary>
             <div class="provider-advanced">
               <div v-if="!adding" class="provider-field"><label for="provider-name">提供商名称</label><input id="provider-name" v-model="draft.name" maxlength="40" autocomplete="off" /></div>
               <div id="model-provider" class="provider-protocol" tabindex="-1"><span>API 协议</span><strong>{{ draft.provider === 'offline' ? '离线演示' : 'OpenAI Chat Completions' }}</strong><span>{{ providerLabel(draft.provider) }}</span></div>
@@ -247,16 +248,136 @@ defineExpose({ reload, focusField })
       </form>
     </Teleport>
     <p v-if="readonly" class="provider-hint">当前仅可查看模型连接，管理员可编辑提供商和模型。</p>
-    <p class="provider-footnote">“密钥已配置”表示服务端保存了凭据；连接状态以实际请求结果为准。</p>
+    <p class="provider-footnote"><UiIcon name="key" :size="13" />“密钥已配置”表示服务端保存了凭据；连接状态以实际请求结果为准。</p>
   </div>
 </template>
 
 <style scoped>
-.model-providers { min-width: 0; }.model-default-summary { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; min-width: 0; }.default-icon { display: grid; place-items: center; width: 36px; height: 36px; flex: none; background: var(--accent-soft); color: var(--accent); border-radius: 8px; }.model-default-summary > div { display: flex; flex: 1; flex-direction: column; gap: 4px; min-width: 0; }.model-default-summary strong { font-size: 13px; font-weight: 600; }.model-default-summary .mono { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }.default-label { font-size: 10px; color: var(--muted); white-space: nowrap; }
-.model-scope,.provider-footnote { margin: 0 0 22px; font-size: 12px; line-height: 1.7; color: var(--muted); }.provider-footnote { margin-top: 18px; font-size: 11px; }.provider-list { border-top: 1px solid var(--border); }.provider-row { border-bottom: 1px solid var(--border); }.provider-row.expanded { background: var(--panel-soft); border: 1px solid var(--border); border-radius: 9px; margin: 7px 0; overflow: hidden; }.provider-row-trigger { display: flex; align-items: center; width: 100%; min-height: 74px; gap: 12px; background: transparent; padding: 15px 12px; border: 0; border-radius: 0; text-align: left; white-space: normal; }.provider-mark { color: var(--muted); display: grid; place-items: center; width: 28px; flex: none; }.provider-title { display: flex; flex: 1; flex-direction: column; gap: 5px; min-width: 0; }.provider-title strong { font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }.provider-title > span { font-size: 11px; color: var(--muted); }.global-badge { font-size: 10px; color: var(--accent); background: var(--accent-soft); padding: 3px 6px; border-radius: 4px; white-space: nowrap; }.provider-key-status { font-size: 11px; display: inline-flex; align-items: center; gap: 6px; color: var(--muted); white-space: nowrap; }.key-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); }.configured .key-dot { background: var(--ok); }.provider-row-actions { display: flex; justify-content: flex-end; margin: -8px 32px 9px 0; }.provider-row-actions:empty { display: none; }.provider-row-actions button { font-size: 10px; }
-.provider-editor { padding: 0 20px 18px 52px; }.provider-editor fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }.provider-field { display: flex; flex-direction: column; gap: 7px; min-width: 0; }.provider-field > label { font-size: 12px; color: var(--text-2); font-weight: 500; }.provider-field > label > span,.provider-field p { color: var(--muted); font-size: 10px; font-weight: 400; }.provider-field label .stored-key { color: var(--ok); margin-left: 8px; }.provider-field input,.provider-field select { width: 100%; min-width: 0; min-height: 36px; padding: 7px 10px; font-size: 12px; background: var(--panel); }.provider-field p { margin: 0; line-height: 1.6; }.credential-field { margin-bottom: 18px; }.custom-provider-settings { margin-top: 17px; }.custom-provider-settings > summary { cursor: pointer; font-size: 12px; color: var(--text-2); padding: 8px 0; }.custom-provider-settings > summary > span { font-size: 10px; color: var(--muted); margin-left: 8px; }.provider-advanced { display: flex; flex-direction: column; gap: 17px; padding-top: 14px; }.provider-protocol { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; color: var(--muted); }.provider-protocol strong { font-weight: 500; color: var(--text-2); }.catalog-heading { display: flex; align-items: center; gap: 10px; justify-content: space-between; border-top: 1px solid var(--border); padding-top: 18px; font-size: 12px; }.catalog-heading strong { font-weight: 500; }.catalog-heading strong span { font-size: 10px; color: var(--muted); margin-left: 5px; }.editable-models { display: flex; flex-direction: column; gap: 13px; }.editable-model-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto; gap: 10px; align-items: end; }.editable-model-row .remove-model { height: 36px; color: var(--muted); padding: 0 6px; }.add-model-row { align-self: flex-start; color: var(--accent); }.provider-capacity { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }.capacity-heading { margin-top: 2px; border-top: 1px solid var(--border); padding-top: 17px; font-size: 12px; }.capacity-heading > span { color: var(--muted); font-size: 10px; margin-left: 10px; }.provider-editor-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 19px; padding-top: 15px; border-top: 1px solid var(--border); }.spacer { flex: 1; }.provider-editor-actions .delete-provider { color: var(--muted); }.small { font-size: 11px; min-height: 30px; }.provider-hint { margin: 0; font-size: 11px; color: var(--muted); line-height: 1.7; }.provider-error { color: var(--err); font-size: 12px; line-height: 1.7; margin: 0; overflow-wrap: anywhere; }.model-feedback { display: flex; align-items: center; gap: 8px; padding: 11px 13px; margin-bottom: 16px; border-radius: 7px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }.model-feedback > span { flex: 1; }.model-feedback.error { color: var(--err); background: var(--err-soft); }.model-feedback.success { color: var(--ok); background: var(--ok-soft); }.model-loading { padding: 28px 0; color: var(--muted); font-size: 12px; }
-.provider-add { margin-top: 18px; }.add-provider { min-height: 34px; padding: 5px 10px; font-size: 12px; color: var(--text-2); }.new-provider-card { margin-top: 14px; padding: 18px 20px; border: 1px solid var(--border); border-radius: 9px; background: var(--panel-soft); }.new-provider-card .provider-editor { padding: 0; }.add-methods { display: flex; gap: 4px; padding: 3px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel); }.add-methods button { flex: 1; min-height: 32px; padding: 5px 8px; font-size: 12px; border: 0; background: transparent; }.add-methods button[aria-selected=true] { color: var(--accent); background: var(--accent-soft); }.add-method-hint { font-size: 11px; color: var(--muted); line-height: 1.7; margin: 12px 0 17px; }.preset-field { display: flex; align-items: center; gap: 16px; margin-bottom: 18px; font-size: 12px; }.preset-field select { flex: 1; min-width: 0; font-size: 12px; }
-.discovered-models { border: 1px solid var(--border-strong); border-radius: 8px; background: var(--panel); padding: 12px; }.discovered-models header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; font-size: 12px; }.discovered-models > input { min-width: 0; width: 100%; font-size: 12px; }.discovery-actions { display: flex; align-items: center; gap: 5px; margin: 7px 0; }.discovery-actions > span { margin-left: auto; color: var(--muted); font-size: 10px; }.discovery-actions button { font-size: 10px; padding: 3px 4px; }.discovery-list { max-height: 220px; overflow: auto; }.discovery-list label { display: flex; align-items: center; gap: 8px; padding: 7px 2px; min-width: 0; font-size: 12px; }.discovery-list code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.discovery-list label > span { font-size: 10px; margin-left: auto; color: var(--muted); flex: none; }.discovered-models footer { display: flex; justify-content: flex-end; padding-top: 10px; border-top: 1px solid var(--border); margin-top: 8px; }
-@media(max-width:600px) { .provider-row-trigger { gap: 8px; padding: 14px 10px; }.provider-editor { padding: 0 13px 16px; }.provider-mark { display: none; }.provider-key-status { font-size: 10px; }.provider-title strong { font-size: 12px; }.global-badge { font-size: 9px; }.default-label { display: none; }.custom-provider-settings > summary > span { display: block; margin: 5px 0 0 15px; }.editable-model-row { grid-template-columns: minmax(0,1fr) auto; }.editable-model-row > .provider-field:first-child { grid-column: 1; }.editable-model-row > .provider-field:nth-child(2) { grid-column: 1; }.editable-model-row > .remove-model { grid-column: 2; grid-row: 1 / 3; align-self: center; }.new-provider-card { padding: 15px 12px; }.add-methods button { white-space: normal; font-size: 11px; }.provider-editor-actions .spacer { flex-basis: 100%; }.model-default-summary { align-items: flex-start; }.catalog-heading { flex-wrap: wrap; }.provider-capacity { gap: 10px; }.capacity-heading > span { display: block; margin: 5px 0 0; } }
-@media(max-width:360px) { .provider-capacity { grid-template-columns: minmax(0,1fr); }.global-badge { display: none; }.discovery-actions { gap: 0; }.provider-key-status { max-width: 80px; } }
+.model-providers { min-width: 0; container: model-settings / inline-size; }
+.model-default-summary { display: flex; align-items: center; gap: 11px; min-width: 0; margin-bottom: 10px; }
+.default-icon { display: grid; place-items: center; width: 32px; height: 32px; flex: none; color: var(--accent); background: var(--accent-soft); border-radius: 7px; }
+.model-default-summary > div { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+.model-default-summary strong { color: var(--text); font-size: 13px; font-weight: 600; }
+.model-default-summary .mono { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.default-label { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.model-scope, .provider-footnote { color: var(--muted); font-size: 12px; line-height: 1.7; margin: 0 0 22px; }
+.provider-list-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 6px; }
+.provider-list-heading h3 { display: flex; align-items: center; gap: 7px; color: var(--text); font-size: 13px; font-weight: 600; margin: 0; }
+.provider-list-heading h3 > span { color: var(--muted); font-size: 11px; font-weight: 400; }
+.provider-list { border-top: 1px solid var(--border); }
+.provider-row { border-bottom: 1px solid var(--border); background: var(--panel); }
+.provider-row.expanded { border-bottom-color: var(--border-strong); }
+.provider-row-trigger { display: flex; align-items: center; width: 100%; min-height: 62px; gap: 10px; border: 0; border-radius: 5px; padding: 10px 8px; background: transparent; text-align: left; white-space: normal; }
+.provider-row-trigger:hover:not(:disabled) { background: var(--hover); }
+.provider-mark { display: grid; place-items: center; width: 25px; flex: none; color: var(--muted); }
+.expanded .provider-mark { color: var(--accent); }
+.provider-title { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+.provider-title strong { color: var(--text); font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.provider-title > span { color: var(--muted); font-size: 11px; }
+.global-badge { padding: 2px 6px; color: var(--accent); background: var(--accent-soft); border-radius: 4px; font-size: 11px; white-space: nowrap; }
+.provider-key-status { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+.key-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--warn); }
+.configured .key-dot { background: var(--ok); }
+.provider-row-actions { display: flex; justify-content: flex-end; margin: -4px 29px 8px 0; }
+.provider-row-actions:empty { display: none; }
+.provider-editor { padding: 8px 8px 16px 43px; }
+.provider-editor fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.provider-field { display: grid; grid-template-columns: 128px minmax(0, 1fr); align-items: start; column-gap: 16px; row-gap: 5px; min-width: 0; }
+.provider-field > label { padding-top: 6px; color: var(--text-2); font-size: 12px; font-weight: 500; line-height: 1.6; }
+.provider-field > label > span { color: var(--muted); font-size: 11px; font-weight: 400; }
+.provider-field label .stored-key { display: block; padding-top: 2px; color: var(--ok); }
+.provider-field input, .provider-field select { width: 100%; min-width: 0; min-height: 32px; padding: 6px 10px; border-radius: 6px; background: var(--panel); font-size: 13px; }
+.provider-field p { grid-column: 2; margin: 0; color: var(--muted); font-size: 11px; line-height: 1.7; }
+.credential-field { margin-bottom: 16px; }
+.provider-editor fieldset > .provider-field + .provider-field { margin-top: 16px; }
+.custom-provider-settings { margin-top: 16px; }
+.custom-provider-settings > summary { padding: 8px 0; color: var(--text); font-size: 12px; font-weight: 500; cursor: pointer; }
+.custom-provider-settings > summary > span { margin-left: 8px; color: var(--muted); font-size: 11px; font-weight: 400; }
+.custom-provider-settings > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 3px; }
+.provider-advanced { display: flex; flex-direction: column; gap: 16px; padding-top: 14px; }
+.provider-protocol { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+.provider-protocol strong { color: var(--text-2); font-weight: 500; }
+.catalog-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; border-top: 1px solid var(--border); padding-top: 16px; font-size: 12px; }
+.catalog-heading strong { color: var(--text); font-weight: 600; }
+.catalog-heading strong span { margin-left: 5px; color: var(--muted); font-size: 11px; font-weight: 400; }
+.editable-models { display: flex; flex-direction: column; gap: 12px; }
+.editable-model-row { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) 30px; align-items: end; gap: 10px; }
+.editable-model-row .provider-field, .provider-capacity .provider-field { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.editable-model-row .provider-field > label, .provider-capacity .provider-field > label { padding: 0; }
+.editable-model-row .remove-model { min-width: 30px; height: 32px; padding: 0; color: var(--muted); }
+.editable-model-row .remove-model:hover { color: var(--err); background: var(--err-soft); }
+.add-model-row { align-self: flex-start; color: var(--accent); }
+.provider-capacity { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.capacity-heading { border-top: 1px solid var(--border); padding-top: 16px; color: var(--text); font-size: 12px; font-weight: 600; }
+.capacity-heading > span { margin-left: 10px; color: var(--muted); font-size: 11px; font-weight: 400; }
+.provider-editor-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); }
+.spacer { flex: 1; }
+.provider-editor-actions .delete-provider { color: var(--muted); }
+.provider-editor-actions .delete-provider:hover { color: var(--err); background: var(--err-soft); }
+.small { min-height: 30px; font-size: 12px; border-radius: 6px; }
+.provider-hint { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
+.provider-error { margin: 0; color: var(--err); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
+.model-feedback { display: flex; align-items: center; gap: 8px; padding: 10px 12px; margin-bottom: 16px; border-radius: 6px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.model-feedback > span { flex: 1; }
+.model-feedback.error { color: var(--err); background: var(--err-soft); }
+.model-feedback.success { color: var(--ok); background: var(--ok-soft); }
+.model-loading { padding: 24px 0; color: var(--muted); font-size: 12px; }
+.provider-add { margin-top: 14px; }
+.add-provider { min-height: 32px; padding: 0 10px; border-radius: 6px; font-size: 12px; color: var(--text-2); }
+.new-provider-card { margin-top: 16px; padding: 16px 0 0; border-top: 1px solid var(--border); background: var(--panel); }
+.new-provider-card .provider-editor { padding: 0; }
+.add-methods { display: flex; gap: 20px; border-bottom: 1px solid var(--border); }
+.add-methods button { min-height: 34px; padding: 0 2px 9px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; color: var(--muted); font-size: 12px; }
+.add-methods button[aria-selected=true] { border-bottom-color: var(--accent); color: var(--accent); font-weight: 600; }
+.add-method-hint { margin: 12px 0 18px; color: var(--muted); font-size: 12px; line-height: 1.7; }
+.preset-field { display: grid; grid-template-columns: 128px minmax(0, 1fr); align-items: center; gap: 16px; margin-bottom: 16px; color: var(--text-2); font-size: 12px; }
+.preset-field select { min-width: 0; min-height: 32px; width: 100%; border-radius: 6px; font-size: 13px; }
+.discovered-models { padding: 12px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--panel); }
+.discovered-models header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; font-size: 12px; }
+.discovered-models > input { min-width: 0; width: 100%; font-size: 12px; }
+.discovery-actions { display: flex; align-items: center; gap: 5px; margin: 7px 0; }
+.discovery-actions > span { margin-left: auto; color: var(--muted); font-size: 11px; }
+.discovery-actions button { padding: 3px 4px; font-size: 11px; }
+.discovery-list { max-height: 200px; overflow: auto; overscroll-behavior: contain; }
+.discovery-list label { display: flex; align-items: center; gap: 8px; padding: 7px 2px; min-width: 0; font-size: 12px; }
+.discovery-list code { min-width: 0; overflow-wrap: anywhere; }
+.discovery-list label > span { margin-left: auto; color: var(--muted); font-size: 11px; flex: none; }
+.discovered-models footer { display: flex; justify-content: flex-end; padding-top: 10px; border-top: 1px solid var(--border); margin-top: 8px; }
+.provider-footnote { display: flex; align-items: baseline; gap: 6px; margin: 18px 0 0; font-size: 11px; }
+.provider-footnote > svg { flex: none; align-self: flex-start; margin-top: 3px; }
+@container model-settings (max-width: 580px) {
+  .default-label { display: none; }
+  .provider-editor { padding-left: 8px; }
+  .provider-field, .preset-field { grid-template-columns: 112px minmax(0, 1fr); column-gap: 12px; }
+  .provider-row-trigger { gap: 8px; }
+  .provider-key-status { font-size: 10px; }
+  .custom-provider-settings > summary > span { display: block; margin: 5px 0 0 15px; }
+  .provider-editor-actions .delete-provider { margin-right: auto; }
+  .provider-editor-actions .spacer { display: none; }
+  .provider-editor-actions { justify-content: flex-end; }
+}
+@container model-settings (max-width: 380px) {
+  .provider-field, .preset-field { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .provider-field > label { padding: 0; }
+  .provider-field p { grid-column: 1; }
+  .provider-field label .stored-key { display: inline; padding: 0 0 0 5px; }
+  .provider-mark { display: none; }
+  .provider-row-trigger { display: grid; grid-template-columns: minmax(0, 1fr) auto 16px; padding: 10px 3px; }
+  .provider-title { min-width: 0; grid-column: 1 / 3; grid-row: 1; }
+  .provider-row-trigger > svg { grid-column: 3; grid-row: 1; }
+  .provider-key-status { grid-column: 2; grid-row: 2; justify-self: end; }
+  .global-badge { grid-column: 1; grid-row: 2; justify-self: start; }
+  .provider-editor { padding-right: 0; padding-left: 0; }
+  .editable-model-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .editable-model-row > .provider-field:first-child { grid-column: 1; }
+  .editable-model-row > .provider-field:nth-child(2) { grid-column: 1; }
+  .editable-model-row > .remove-model { grid-column: 2; grid-row: 1 / 3; align-self: center; }
+  .provider-capacity { grid-template-columns: minmax(0, 1fr); }
+  .capacity-heading > span { display: block; margin: 5px 0 0; }
+  .add-methods { gap: 14px; }
+  .add-methods button { white-space: normal; font-size: 11px; }
+  .catalog-heading { flex-wrap: wrap; }
+  .provider-editor-actions .delete-provider { flex-basis: 100%; justify-content: flex-start; }
+  .discovery-actions { flex-wrap: wrap; }
+}
 </style>

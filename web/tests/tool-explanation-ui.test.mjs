@@ -13,7 +13,7 @@ const renderCode = compiled.code.replace(/^import \{([\s\S]*?)\} from ["']vue["'
 const render = new Function('Vue', `${renderCode}\nreturn render`)(Vue)
 function explanationCard(explanation, expanded = false) {
   const props = Vue.reactive({ explanation, expanded })
-  const bindings = new Function('computed', 'defineProps', `${script}\nreturn { purpose, basis, effects, provided }`)(Vue.computed, () => props)
+  const bindings = new Function('computed', 'defineProps', `${script}\nreturn { purpose, basis, effects, provided, explanationSource, sourceLabel, explanationNote }`)(Vue.computed, () => props)
   const html = () => renderToString(Vue.createSSRApp({ setup: () => ({ ...props, ...bindings }), render }))
   return { props, bindings, html }
 }
@@ -21,7 +21,8 @@ function explanationCard(explanation, expanded = false) {
 test('folded tool explanation shows only its explicit purpose and keeps the known facts and expectations collapsed', async () => {
   const card = explanationCard({ purpose: '核对浏览器依赖加载', basis: '资源请求先前超时', effects: ['只请求本地测试资源', '记录资源响应状态'], source: 'agent' })
   const html = await card.html()
-  assert.match(html, /执行说明：/)
+  assert.match(html, /执行前说明：/)
+  assert.match(html, /智能体说明/)
   assert.match(html, /核对浏览器依赖加载/)
   assert.doesNotMatch(html, /资源请求先前超时|只请求本地测试资源|记录资源响应状态|思路摘要/)
 })
@@ -29,7 +30,8 @@ test('folded tool explanation shows only its explicit purpose and keeps the know
 test('expanded tool explanation distinguishes purpose, known facts and expected effects from actual evidence', async () => {
   const card = explanationCard({ purpose: '核对浏览器依赖加载', basis: '资源请求先前超时', effects: ['只请求本地测试资源', '记录资源响应状态'], source: 'agent' }, true)
   const html = await card.html()
-  for (const text of ['思路摘要', '智能体说明', '调用目的', '依据的已知事实', '预期影响', '资源请求先前超时', '只请求本地测试资源\n记录资源响应状态', '实际执行请核对工具状态和结果']) assert.ok(html.includes(text), text)
+  for (const text of ['执行前说明', '智能体说明', '调用目的', '依据的已知事实', '预期影响', '资源请求先前超时', '只请求本地测试资源\n记录资源响应状态', '实际执行请核对工具状态和结果']) assert.ok(html.includes(text), text)
+  assert.doesNotMatch(html, /思路摘要/)
   assert.ok(html.indexOf('调用目的') < html.indexOf('依据的已知事实'))
   assert.ok(html.indexOf('依据的已知事实') < html.indexOf('预期影响'))
 })
@@ -38,7 +40,7 @@ test('old records are explicitly missing and never derive purposes from model re
   for (const value of [null, { source: 'missing' }, { purpose: ' ', basis: '', effects: [] }, { thinking: 'PRIVATE_THINKING', reasoning: 'PRIVATE_REASONING', command: 'delete important-file' }]) {
     const card = explanationCard(value, true)
     const html = await card.html()
-    assert.match(html, /此记录未提供执行说明/)
+    assert.match(html, /历史记录未保存执行说明/)
     assert.doesNotMatch(html, /PRIVATE_THINKING|PRIVATE_REASONING|delete important-file|思路摘要/)
   }
 })
@@ -72,6 +74,37 @@ test('explanations are escaped plain text and arbitrary objects are not serializ
   assert.match(html, /&lt;b&gt;effect&lt;\/b&gt;/)
   assert.doesNotMatch(html, /<img|<script|<b>effect|OBJECT_SENTINEL|PRIVATE_THINKING/)
   const missing = explanationCard({ purpose: { content: 'OBJECT_PURPOSE' }, basis: 123, effects: [{ content: 'OBJECT_EFFECT' }] }, true)
-  assert.match(await missing.html(), /此记录未提供执行说明/)
+  assert.match(await missing.html(), /历史记录未保存执行说明/)
   assert.doesNotMatch(await missing.html(), /OBJECT_PURPOSE|OBJECT_EFFECT/)
+})
+
+for (const [source, label] of [['system', '系统生成'], ['mixed', '系统补充']]) {
+  test(`${source} provenance is visible when folded and never described as model thinking`, async () => {
+    const card = explanationCard({ purpose: '读取指定文件。', basis: '', effects: ['返回该工具的实际执行结果。'], source })
+    let html = await card.html()
+    assert.match(html, /执行前说明：/)
+    assert.ok(html.includes(label))
+    assert.doesNotMatch(html, /智能体说明|思路摘要/)
+    card.props.expanded = true
+    html = await card.html()
+    assert.ok(html.includes(label))
+    assert.match(html, /<strong>执行前说明<\/strong>/)
+    assert.match(html, /未提供依据。/)
+    assert.doesNotMatch(html, /智能体说明|思路摘要/)
+    assert.ok(html.includes(source === 'system' ? '操作内容' : '调用目的'))
+    assert.match(html, /实际执行请核对工具状态和结果/)
+  })
+}
+
+test('server supplements preserve explicit known facts and update their provenance reactively', async () => {
+  const card = explanationCard({ purpose: '智能体提供的目的', basis: '智能体明确提供的事实', effects: ['补足的影响描述'], source: 'mixed' }, true)
+  let html = await card.html()
+  assert.match(html, /系统补充/)
+  assert.match(html, /智能体明确提供的事实/)
+  card.props.explanation = { purpose: '读取指定文件', basis: '', effects: ['返回实际结果'], source: 'system', thinking: 'PRIVATE_THINKING' }
+  html = await card.html()
+  assert.match(html, /系统生成/)
+  assert.doesNotMatch(html, /智能体明确提供的事实|PRIVATE_THINKING/)
+  card.props.explanation = { source: 'system', purpose: ' ', effects: [] }
+  assert.match(await card.html(), /历史记录未保存执行说明/)
 })

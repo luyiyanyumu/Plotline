@@ -13,7 +13,8 @@ const report = { passed: false, checks: [], errors: [], unexpected: [], requests
 let vite, browser, page, fixtureHtml = '', failure, gateRelease
 let available = false, webEnabled = false, failPost = false, holdPost = false, failCapability = false
 let currentModel = 'deepseek-flash'
-const capability = () => available ? { available: true, model: 'deepseek-web-fixture', max_results: 8 }
+let searchMode = 'builtin'
+const capability = () => available ? { available: true, search_mode: searchMode, max_results: 8 }
   : { available: false, reason: '未配置联网检索密钥', how_to: '请在模型设置中配置可用于联网检索的 DeepSeek 提供方。' }
 const directory = () => ({ available: true, inherited: false, current: { provider: 'deepseek', model: currentModel }, groups: [{ id: 'deepseek', name: 'DeepSeek', configured: true, models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash' }, { id: 'deepseek-pro', name: 'DeepSeek Pro' }] }] })
 try {
@@ -23,8 +24,8 @@ try {
   const source = await (await fetch(`${base}/src/components/code/AiPanel.vue`)).text(), vueModule = source.match(/from ["']([^"']*vue\.js[^"']*)["']/)?.[1]
   assert.ok(vueModule)
   fixtureHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body,#app{height:100%;margin:0;overflow:hidden}body{background:var(--bg);font:14px system-ui}#fixture{height:100%;width:520px;max-width:100%;margin:auto;display:flex;flex-direction:column;border-inline:1px solid var(--border);box-sizing:border-box}#fixture>nav{flex:none;display:flex;gap:6px;padding:8px;background:var(--panel-soft);border-bottom:1px solid var(--border)}#fixture>nav button{padding:4px 8px;font-size:12px}#fixture>.ai{flex:1;min-height:0}</style></head><body><div id="app"></div><script type="module">import{createApp,h,ref}from'${vueModule}';import AiPanel from'/src/components/code/AiPanel.vue';import'/src/style.css';const visible=ref(true),settings=[];window.__networkFixture={visible,settings};createApp({render:()=>h('main',{id:'fixture'},[h('nav',[h('button',{id:'hide',onClick:()=>visible.value=false},'隐藏面板'),h('button',{id:'show',onClick:()=>visible.value=true},'显示面板')]),h(AiPanel,{sessionId:'network-fixture',visible:visible.value,writable:false,onOpenSettings:section=>settings.push(section)})])}).mount('#app')</script></body></html>`
-  const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
-  browser = await (loaded.default || loaded).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+  const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
+  browser = await (loaded.default || loaded).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
   const context = await browser.newContext({ viewport: { width: 1024, height: 820 }, serviceWorkers: 'block' })
   await context.addInitScript(() => {
     const NativeSocket=window.WebSocket
@@ -63,13 +64,18 @@ try {
   const off=()=>wait(()=>!document.querySelector('.web-toggle')?.classList.contains('on'))
   const idle=()=>wait(()=>document.querySelector('.web-toggle')&&!document.querySelector('.web-toggle').disabled)
   const shot=async name=>{const file=path.join(output,name);await page.screenshot({path:file,fullPage:true});report.screenshots.push(file);const composer=page.locator('.composer');if(await composer.count()){const card=file.replace(/\.png$/,'-composer.png');await composer.screenshot({path:card});report.screenshots.push(card)}}
-  await page.goto(`${base}/__network-toggle`,{waitUntil:'domcontentloaded'});await idle();await page.waitForFunction(()=>document.querySelector('.model-trigger')?.textContent.includes('DeepSeek Flash'))
+  await page.goto(`${base}/__network-toggle`,{waitUntil:'commit'});await idle();await page.waitForFunction(()=>document.querySelector('.model-trigger')?.textContent.includes('DeepSeek Flash'))
   await toggle().click();await idle();assert.match(await notice().innerText(),/未配置联网检索密钥/);assert.ok(await notice().getByRole('button',{name:/重新检测/}).count());assert.ok(await notice().getByRole('button',{name:/模型设置/}).count());assert.equal(count('POST','/api/v1/sessions/network-fixture/web'),0)
   await notice().getByRole('button',{name:/模型设置/}).click();assert.deepEqual(await page.evaluate(()=>window.__networkFixture.settings),['models']);await shot('network-unavailable.png')
   report.checks.push('Unavailable network remains clickable and reveals an inline reason, retry detection and a working model-settings entry without a fake save')
 
-  available=true;await notice().getByRole('button',{name:/重新检测/}).click();await idle();await toggle().click();await on();assert.equal(webEnabled,true);assert.equal(await page.evaluate(()=>localStorage.getItem('code-agent:web:network-fixture')),'1');await toggle().click();await off();await idle();assert.equal(webEnabled,false)
-  report.checks.push('After capability configuration changes, re-detection and a click enable only after POST confirmation, and a second click disables')
+  available=true;await notice().getByRole('button',{name:/重新检测/}).click();await idle();await toggle().click();await on();assert.equal(webEnabled,true);assert.equal(await page.evaluate(()=>localStorage.getItem('code-agent:web:network-fixture')),'1')
+  assert.equal((await toggle().innerText()).trim(),'内置联网');assert.match(await toggle().getAttribute('title'),/内置搜索使用 Bing/);await shot('network-builtin.png')
+  await toggle().click();await off();await idle();assert.equal(webEnabled,false)
+  report.checks.push('Built-in mode without a native search model enables only after POST confirmation and identifies the active tools')
+  searchMode='native_first';await toggle().click();await on();await idle()
+  assert.equal((await toggle().innerText()).trim(),'联网已开');assert.match(await toggle().getAttribute('title'),/不支持时用内置 Bing 搜索/)
+  await toggle().click();await off();await idle()
 
   failPost=true;await toggle().click();await idle();await off();assert.equal(webEnabled,false);assert.equal(await page.evaluate(()=>localStorage.getItem('code-agent:web:network-fixture')),'0');assert.match(await notice().innerText(),/联网设置保存失败/);await shot('network-save-failed.png')
   failPost=false;holdPost=true;const before=count('POST','/api/v1/sessions/network-fixture/web');await toggle().click();await wait(()=>document.querySelector('.web-toggle')?.disabled);for(let i=0;i<3;i++)await toggle().dispatchEvent('click');await page.waitForTimeout(60);assert.equal(count('POST','/api/v1/sessions/network-fixture/web'),before+1);await off();holdPost=false;gateRelease();gateRelease=null;await on();await idle()

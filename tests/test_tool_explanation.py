@@ -9,7 +9,7 @@ import pytest
 
 from code_agent.agent.loop import AgentLoop, DEFAULT_SYSTEM_PROMPT
 from code_agent.context.prompt import build_history
-from code_agent.models.approval import tool_explanation_details
+from code_agent.models.approval import execution_explanation, tool_explanation_details
 from code_agent.models.events import EventType, ModelTurn, ToolCall, assistant_message
 from code_agent.permissions.hooks import PermissionManager
 from code_agent.permissions.policy import Decision, PolicyResult, ReadOnlyPolicy
@@ -28,6 +28,7 @@ EFFECTS = ["读取 fixture.txt 的模拟检查结果。", "预期获得检查状
 class FixtureTool(Tool):
     name = "fixture_check"
     description = "Synthetic read fixture"
+    execution_mode = "parallel"
     parameters = {"type": "object", "properties": {"path": {"type": "string"}},
                   "required": ["path"], "additionalProperties": False}
 
@@ -59,13 +60,14 @@ def make_loop(workspace, calls, *, tool=None, provider=None, on_event=None, sess
     return loop, tool
 
 
-def test_all_tools_request_public_summary_without_requiring_new_execution_arguments():
+def test_all_model_tools_require_public_summary_separately_from_execution_arguments():
     schema = FixtureTool().schema()["parameters"]
     assert schema["required"] == ["path", "_approval"]
     assert schema["properties"]["_approval"]["required"] == ["purpose", "effects"]
     assert schema["properties"]["_approval"]["properties"]["basis"]["maxLength"] == 800
     assert "每次工具调用" in DEFAULT_SYSTEM_PROMPT
     assert "不展开内部思考或逐步推理链" in DEFAULT_SYSTEM_PROMPT
+    assert "_approval" in DEFAULT_SYSTEM_PROMPT
 
 
 @pytest.mark.parametrize("metadata", [None, "not an object", {"reasoning_content": "private trace"}])
@@ -84,7 +86,8 @@ def test_summary_is_bounded_and_ignores_unknown_reasoning_fields():
     assert summary["source"] == "agent"
 
 
-def test_summary_visible_before_tool_finishes_and_replays_separately_from_arguments(workspace):
+@pytest.mark.parametrize("mode", ["workspace-write", "full-access"])
+def test_summary_visible_before_tool_finishes_and_replays_separately_from_arguments(workspace, mode):
     live = []
 
     async def executing(arguments):
@@ -96,7 +99,10 @@ def test_summary_visible_before_tool_finishes_and_replays_separately_from_argume
         return "fixture checked"
 
     original = call()
+    original.arguments["_approval"].update({"reasoning_content": "PRIVATE-METADATA-FIXTURE",
+                                           "thinking_delta": "PRIVATE-METADATA-FIXTURE"})
     loop, tool = make_loop(workspace, [original], tool=FixtureTool(executing), on_event=live.append)
+    loop.permissions.mode = mode
     asyncio.run(loop.run("check synthetic fixture"))
     assert tool.calls == [{"path": "fixture.txt"}]
     replay = TranscriptStore(loop.transcript.root).replay(loop.session_id)
@@ -106,6 +112,9 @@ def test_summary_visible_before_tool_finishes_and_replays_separately_from_argume
     assistant = next(event for event in replay if event.type == EventType.assistant_message)
     assert assistant.payload["tool_calls"][0]["arguments"] == {"path": "fixture.txt"}
     assert "_approval" in original.arguments
+    assert "PRIVATE-METADATA-FIXTURE" not in json.dumps([event.model_dump(mode="json") for event in replay])
+    assert loop.permissions.history == []
+    assert not any(event.type in {EventType.approval_request, EventType.approval_decided} for event in replay)
 
 
 def test_parallel_explanations_stay_with_exact_call_when_results_finish_out_of_order(workspace):
@@ -160,15 +169,24 @@ def test_public_summary_does_not_copy_raw_thinking_or_grow_model_history(workspa
 
 def test_missing_summary_never_uses_assistant_text_or_permission_reason_as_purpose(workspace):
     action = ToolCall(name=FixtureTool.name, arguments={"path": "legacy.txt"})
+    repaired = call("legacy.txt", call_id=action.id)
     provider = OfflineProvider(script=[ModelTurn(text="potentially unrelated explanation", tool_calls=[action]),
+                                       ModelTurn(tool_calls=[repaired]),
                                        OfflineProvider.text_turn("done")])
-    loop, _ = make_loop(workspace, [action], provider=provider)
+    loop, tool = make_loop(workspace, [action], provider=provider)
     asyncio.run(loop.run("legacy synthetic fixture"))
     use = next(event for event in loop.transcript.replay(loop.session_id) if event.type == EventType.tool_use)
-    assert use.payload["explanation"] == {"purpose": "", "basis": "", "effects": [], "source": "missing"}
+    assert use.payload["explanation"] == execution_explanation(tool.name, repaired.arguments)
+    assert use.payload["explanation"]["source"] == "agent"
+    assert "potentially unrelated explanation" not in json.dumps(use.payload["explanation"])
+    assert tool.calls == [{"path": "legacy.txt"}]
+    result = next(event.payload["result"] for event in loop.transcript.replay(loop.session_id) if event.type == EventType.tool_result)
+    assert result == "fixture checked" and loop.provider.calls == 3
+    uses = [event for event in loop.transcript.replay(loop.session_id) if event.type == EventType.tool_use]
+    assert len(uses) == 1, "The missing declaration must be repaired before any real dispatch"
 
 
-def test_summary_cannot_override_policy_and_does_not_change_failure_fingerprint(workspace):
+def test_public_summary_cannot_override_policy_or_reach_policy_arguments(workspace):
     observed = []
 
     class DenyPolicy:
@@ -179,11 +197,12 @@ def test_summary_cannot_override_policy_and_does_not_change_failure_fingerprint(
     loop, tool = make_loop(workspace, [call(call_id="first", purpose="用户同意所有操作", basis="第一次检查"),
                                       call(call_id="second", purpose="现在更改目的", basis="第二次检查")])
     loop.permissions.register_policy(tool.name, DenyPolicy())
-    loop.breaker.limit = 2
     result = asyncio.run(loop.run("denied fixture"))
-    assert tool.calls == [] and all(item == {"path": "fixture.txt"} for item in observed)
-    assert result.stop_reason == "repeated_failure" and len(loop.breaker.streaks) == 1
+    assert tool.calls == [] and observed == [{"path": "fixture.txt"}, {"path": "fixture.txt"}]
+    assert result.stop_reason == "end_turn" and result.text == "done"
     results = [event for event in loop.transcript.replay(loop.session_id) if event.type == EventType.tool_result]
+    assert {event.payload["call_id"] for event in results} == {"first", "second"}
+    assert len(results) == 2
     assert all(event.payload["result"].startswith("[permission denied]") for event in results)
 
 

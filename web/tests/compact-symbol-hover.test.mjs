@@ -61,6 +61,16 @@ test('translation states stay brief and never leak unready English prose', () =>
   }
 })
 
+test('offline untranslatable worker receipts offer original documentation without promising a retry', () => {
+  const full = getTokenHover(model('read', 'typescript'), { lineNumber: 1, column: 2 }, {
+    contents: [{ language: 'typescript', value: 'function read(): string' }, 'Reads the input.'],
+    documentation_translation: { language: 'zh-CN', status: 'untranslated', retryable: false },
+  })
+  const compact = value(compactSymbolHover(full))
+  assert.match(compact, /可查看原文/)
+  assert.doesNotMatch(compact, /可翻译|可重试/)
+})
+
 test('real project meaning is distinct, candidate-marked, deduplicated and never stale', () => {
   const source = 'class A { /** 保存当前编号。 */ int id; }'
   const full = getTokenHover(model(source), { lineNumber: 1, column: source.indexOf('id;') + 1 })
@@ -106,4 +116,23 @@ test('untrusted names, summaries, business and signatures cannot activate HTML, 
   assert.equal(compactSymbolHover(null), null)
   const legacy = { contents: [{ value: 'legacy' }] }
   assert.equal(compactSymbolHover(legacy), legacy)
+})
+
+test('typed variables retain the actual declaration while previews show only a bounded set of parameters', () => {
+  const variable = getTokenHover(model('count', 'python'), { lineNumber: 1, column: 2 }, {
+    contents: { language: 'python', value: '(variable) count: int' },
+  })
+  const compact = compactSymbolHover(variable)
+  assert.match(value(compact), /\| 类型 \| `int`/)
+  assert.match(value(compact), /```python\n\(variable\) count: int/)
+  assert.equal(compact.signature, variable.signature)
+  const signature = 'function read(' + Array.from({ length: 10 }, (_, index) => `value${index}: string`).join(', ') + '): string'
+  const full = getTokenHover(model('read', 'typescript'), { lineNumber: 1, column: 2 }, {
+    contents: { language: 'typescript', value: signature },
+  })
+  const preview = value(compactSymbolHover(full))
+  assert.match(preview, /\| 参数 \| `value0: string`、`value1: string`、`value2: string` 等 10 项/)
+  assert.doesNotMatch(preview, /\| 参数[^\n]*value3/)
+  assert.equal(full.symbol.parameters.length, 10)
+  assert.ok(full.sections.some(section => section.value === signature))
 })

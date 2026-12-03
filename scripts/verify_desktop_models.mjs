@@ -19,7 +19,7 @@ if(verifyJava){
 }
 assert.ok((await readFile(join(root,'web/dist/index.html'),'utf8')).includes('<html'),'Staged frontend must be built before this acceptance starts')
 await readFile(join(root,'code_agent/api/model_selection_api.py'),'utf8')
-const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'playwright-core')
 const {chromium}=pw.default||pw,sleep=ms=>new Promise(done=>setTimeout(done,ms))
 async function port(){return new Promise((done,reject)=>{const s=net.createServer();s.once('error',reject);s.listen(0,'127.0.0.1',()=>{const value=s.address().port;s.close(()=>done(value))})})}
 async function wait(fn,label,timeout=60000){const until=performance.now()+timeout;let last;while(performance.now()<until){try{const result=await fn();if(result)return result}catch(error){last=error}await sleep(150)}throw Error(`${label}: ${last?.message||'timed out'}`)}

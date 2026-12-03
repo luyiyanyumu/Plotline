@@ -1,9 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
-import { createHoverDocumentationRefresh } from '../src/lib/hoverDocumentationRefresh.js'
+import { createHoverDocumentationRefresh, documentationInvalidatedMessage } from '../src/lib/hoverDocumentationRefresh.js'
 
-function fixture() {
+function fixture(readCachedHover) {
   const events = new Map(), calls = [], listeners = new Set()
   const event = callback => { listeners.add(callback); return { dispose: () => listeners.delete(callback) } }
   let version = 7
@@ -17,7 +17,8 @@ function fixture() {
   const editor = { getContribution: id => { assert.equal(id, 'editor.contrib.contentHover'); return controller }, getModel: () => model, getDomNode: () => node }
   for (const name of ['onDidChangeModel', 'onDidChangeModelContent', 'onDidDispose']) editor[name] = callback => { events.set(name, callback); return { dispose: () => events.delete(name) } }
   const context = { projectId: 'fixture', tree: 'main', uri: 'file:///fixture.java', version: 2 }
-  const refresh = createHoverDocumentationRefresh({ editor, contextForModel: () => context })
+  wrapper._setCurrentResult = result => { wrapper._currentResult = result; for (const listener of listeners) listener() }
+  const refresh = createHoverDocumentationRefresh({ editor, contextForModel: () => context, readCachedHover })
   const notify = overrides => refresh.refresh({ ...context, position: { line: 2, character: 4 }, status: 'ready', ...overrides })
   return { calls, model, anchor, node, wrapper, controller, editor, context, refresh, notify, events, listeners, content: () => [...listeners].forEach(callback => callback()), change: () => { version++; events.get('onDidChangeModelContent')?.() } }
 }
@@ -83,6 +84,83 @@ test('an early terminal update refreshes its own visible pending receipt once, n
   g.wrapper._currentResult = null;g.wrapper._hoverOperation = { options: other.options };g.notify()
   g.wrapper._currentResult = { options: { ...other.options }, hoverParts: original.hoverParts };g.content();await Promise.resolve()
   assert.deepEqual(g.calls, [], 'unrelated operation cannot consume a terminal update')
+})
+
+test('progressive mouse hover replaces its first introduction in place and ignores cache misses and stale revisions', async () => {
+  const updates = [], tick = () => new Promise(setImmediate)
+  const f = fixture((context, position, token) => new Promise(resolve => updates.push({ context, position, token, resolve })))
+  const progressive = { progressive: true, total_parts: 4 }
+  const hover = (status, translated_parts, purpose) => ({ sections: [], contents: [{ value: purpose }], symbol: { name: 'readSession', purpose },
+    documentation_translation: { language: 'zh-CN', source: 'configured-model', status, translated_parts, ...progressive } })
+  const position = { line: 2, character: 8 }
+  const pending = hover('pending', 0, '')
+  f.wrapper._currentResult.hoverParts = [{ source: { hover: pending, hoverPosition: { lineNumber: 3, column: 9 } }, contents: pending.contents }]
+  f.content()
+  assert.equal(f.notify({ ...progressive, status: 'pending', position: { line: 2, character: 9 }, translated_parts: 1 }), false)
+  const first = { ...progressive, status: 'pending', position, translated_parts: 1 }
+  assert.equal(f.notify(first), true)
+  await tick()
+  assert.deepEqual(updates[0].position, { lineNumber: 3, column: 9 })
+  updates[0].resolve(null); await tick()
+  assert.equal(f.wrapper._currentResult.hoverParts[0].source.hover, pending)
+  assert.equal(f.notify(first), true)
+  await tick(); updates[1].resolve(hover('pending', 1, '这是已译简介。')); await tick()
+  assert.match(f.wrapper._currentResult.hoverParts[0].contents[0].value, /这是已译简介/)
+  assert.equal(f.notify({ ...first, translated_parts: 2 }), false)
+  assert.equal(updates.length, 2)
+  assert.deepEqual(f.calls, [], 'refresh neither hides the hover nor reissues its provider request')
+  assert.equal(f.notify({ ...first, status: 'ready', translated_parts: 4 }), true)
+  await tick(); f.change()
+  assert.equal(updates[2].token.isCancellationRequested, true)
+  updates[2].resolve(hover('ready', 4, '旧稿的回执。')); await tick()
+  assert.doesNotMatch(f.wrapper._currentResult.hoverParts[0].contents[0].value, /旧稿的回执/)
+})
+
+test('a dependency revision removes the visible old document and accepts the next ready receipt at the same anchor', async () => {
+  let finishOldRead, oldToken
+  const tick = () => new Promise(setImmediate)
+  const f = fixture((_context, _position, token) => {
+    oldToken = token
+    return new Promise(resolve => { finishOldRead = resolve })
+  })
+  const position = { line: 2, character: 8 }, metadata = { progressive: true, status: 'pending', translated_parts: 1, total_parts: 3 }
+  const old = { sections: [{ value: '旧版中文说明。' }], originalSections: [{ value: 'Old dependency documentation.' }], documentation_translation: metadata }
+  const diagnostics = { contents: [{ value: 'Current diagnostic.' }] }
+  const part = { source: { hover: old, hoverPosition: { lineNumber: 3, column: 9 } }, contents: old.sections }
+  f.wrapper._currentResult.hoverParts = [part, diagnostics]
+  f.wrapper._hoverOperation = { cancel() { f.calls.push('cancel') } }
+  f.content()
+  assert.equal(f.notify({ ...metadata, position, status: 'ready', translated_parts: 3 }), true)
+  await tick()
+
+  assert.equal(f.notify({ status: 'invalidated', position: undefined, version: 3 }), false)
+  assert.equal(f.wrapper._currentResult.hoverParts[0], part)
+  assert.equal(f.notify({ status: 'invalidated', position: undefined }), true)
+  assert.equal(oldToken.isCancellationRequested, true)
+  assert.deepEqual(f.calls, ['cancel'])
+  assert.equal(f.wrapper._currentResult.hoverParts[0].contents[0].value, documentationInvalidatedMessage)
+  assert.equal(f.wrapper._currentResult.hoverParts[0].source.hover.originalSections, undefined)
+  assert.equal(f.wrapper._currentResult.hoverParts[1], diagnostics)
+  finishOldRead({ ...old, symbol: { name: 'readSession', purpose: '旧版不能恢复。' }, documentation_translation: { ...metadata, status: 'ready', translated_parts: 3 } })
+  await tick()
+  assert.equal(f.wrapper._currentResult.hoverParts[0].contents[0].value, documentationInvalidatedMessage)
+  assert.equal(f.notify({ uri: 'file:///other.java' }), false)
+  assert.equal(f.notify(), true)
+  assert.deepEqual(f.calls, ['cancel', 'hide', [f.anchor, 1, 0, false, null]])
+})
+
+test('dependency invalidation hides an unsupported or still-loading native hover without reopening it', () => {
+  const unsupported = fixture()
+  unsupported.wrapper._setCurrentResult = undefined
+  assert.equal(unsupported.notify({ status: 'invalidated', position: undefined }), true)
+  assert.deepEqual(unsupported.calls, ['hide'])
+  assert.equal(unsupported.notify(), false)
+
+  const loading = fixture(), options = loading.wrapper._currentResult.options
+  loading.wrapper._currentResult = null; loading.wrapper.isVisible = false; loading.controller.isHoverVisible = false
+  loading.wrapper._hoverOperation = { options }
+  assert.equal(loading.notify({ status: 'invalidated', position: undefined }), true)
+  assert.deepEqual(loading.calls, ['hide'])
 })
 
 test('installed Monaco 0.56 still exposes the guarded native hover boundary', () => {

@@ -3,6 +3,7 @@ import UiIcon from '../ui/UiIcon.vue'
 import SymbolDocumentation from './SymbolDocumentation.vue'
 import CallHierarchyPanel from './CallHierarchyPanel.vue'
 import EditorActionMenu from './EditorActionMenu.vue'
+import MarkdownDocument from './MarkdownDocument.vue'
 import { ideActions, ideActionState, ideCapability, ideKeybinding } from '../../lib/ideActions.js'
 // 编辑器面板（M18 · P2）：Monaco + 乐观锁保存 + 只读守卫。
 //
@@ -11,10 +12,11 @@ import { ideActions, ideActionState, ideCapability, ideKeybinding } from '../../
 import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api } from '../../api.js'
 import { WorkspaceLanguageService } from '../../lib/workspaceLanguageService.js'
-import { getTokenHover, getJavaTokenTarget, registerTokenBusinessSource, withTokenBusiness, subscribeHoverDocumentationUpdates } from '../../lib/tokenHover.js'
-import { createBusinessMeaningSource, subscribeBusinessMeaning } from '../../lib/businessMeaning.js'
+import { resolveTokenHover, getJavaTokenTarget, registerTokenBusinessSource, withTokenBusiness, subscribeHoverDocumentationUpdates } from '../../lib/tokenHover.js'
+import { appendBusinessMeaning, createBusinessMeaningSource, subscribeBusinessMeaning } from '../../lib/businessMeaning.js'
 import { editorPreferenceOptions, usePreferences } from '../../lib/preferences.js'
-import { createHoverDocumentationRefresh } from '../../lib/hoverDocumentationRefresh.js'
+import { createHoverDocumentationRefresh, documentationInvalidatedMessage } from '../../lib/hoverDocumentationRefresh.js'
+import { createInlineCompletionController } from '../../lib/inlineCompletion.js'
 
 const { preferences } = usePreferences()
 const editorOptions = computed(() => editorPreferenceOptions(preferences))
@@ -24,6 +26,7 @@ const props = defineProps({
   documentKey: { type: String, default: '' },
   documents: { type: Array, default: () => [] },
   languageServers: { type: Array, default: () => [] },
+  languageSessionLimit: { type: Number, default: 3 },
   restoreViewState: { type: Object, default: null },
   highlight: { type: Object, default: null }, // { start, end, token }
   breakpoints: { type: Array, default: () => [] },
@@ -36,15 +39,34 @@ const props = defineProps({
   saving: { type: Boolean, default: false },
   projectId: { type: String, default: '' },
   sessionId: { type: String, default: '' },
+  aiCompletionEnabled: { type: Boolean, default: false },
+  aiCompletionContext: { type: String, default: '' },
+  requestAiCompletion: { type: Function, default: null },
   tree: { type: String, default: 'main' },
   // 语言服务器可用性（由父组件按项目语言探测后下发）：{ available, name, hint }
   lspServer: { type: Object, default: null },
 })
-const emit = defineEmits(['change', 'view-state', 'selection', 'save', 'open-file', 'breakpoint', 'language-edit', 'language-symbol'])
+const emit = defineEmits(['change', 'view-state', 'selection', 'save', 'open-file', 'breakpoint', 'language-edit', 'language-symbol', 'toggle-ai-completion', 'ai-completion-status'])
 
 const hostEl = ref(null)
+const previewPane = ref(null)
+const sourceTabs = ref(new Set())
+const isMarkdown = computed(() => props.file?.lang === 'markdown' || /\.(?:md|markdown|mdown|mkd)$/i.test(props.file?.path || ''))
+const showPreview = computed(() => isMarkdown.value && !sourceTabs.value.has(documentKey()))
+
+function focusDocument() {
+  if (showPreview.value) previewPane.value?.$el?.focus()
+  else editor?.focus()
+}
+
+function setMarkdownMode(source) {
+  if (source) sourceTabs.value.add(documentKey())
+  else sourceTabs.value.delete(documentKey())
+  nextTick(focusDocument)
+}
 const dirty = ref(false)
 const error = ref('')
+const filePathParts = computed(() => String(props.file?.path || '').split(/[\\/]/).filter(Boolean))
 const lspState = ref('idle')     // idle | connecting | ready | closed | error | unavailable
 const lspDetail = ref('')
 const lspStatusLabel = computed(() => ({ ready: '代码分析就绪', connecting: '代码分析连接中', unavailable: '代码分析未启用，查看配置', error: '代码分析连接失败，查看详情', closed: '代码分析重连中' })[lspState.value] || '代码分析未连接')
@@ -60,6 +82,7 @@ const lspPanelEl = ref(null)
 const lspTrigger = ref(null)
 const showAllLsp = ref(false)
 const refreshedLanguageCatalog = ref(null)
+let refreshedLanguageLimit = null
 let lspListRequest = 0
 let copyTimer = null
 
@@ -104,6 +127,7 @@ async function toggleLspPanel(refresh = false) {
     lspListLoaded.value = true
     if (refresh) {
       refreshedLanguageCatalog.value = lspList.value
+      refreshedLanguageLimit = Number.isInteger(body.max_sessions) && body.max_sessions > 0 ? body.max_sessions : null
       await connectLsp()
       await workspaceLanguage?.reconnect()
       if (!disposed && request === lspListRequest) refreshLanguageState()
@@ -158,6 +182,32 @@ const lspCounts = computed(() => {
   return { total, installed, missing, disabled }
 })
 let editor = null
+let inlineCompletion = null
+const aiCompletionState = ref({ state: 'disabled' })
+const aiCompletionLabel = computed(() => {
+  if (!props.aiCompletionEnabled) return 'AI补全'
+  if (aiCompletionState.value.state === 'loading') return 'AI生成…'
+  if (['unavailable', 'provider_unavailable', 'session_unavailable'].includes(aiCompletionState.value.reason)) return 'AI不可用'
+  if (['readonly', 'secret_file'].includes(aiCompletionState.value.reason)) return 'AI已暂停'
+  if (aiCompletionState.value.state === 'cooldown') return 'AI稍后重试'
+  return 'AI补全'
+})
+const aiCompletionTitle = computed(() => {
+  const state = aiCompletionState.value
+  const reason = {
+    unavailable: '当前模型连接不可用，请检查模型设置', provider_unavailable: '当前模型连接不可用，请检查模型设置',
+    session_unavailable: '当前AI会话暂不可用，请切换或恢复会话', timeout: '生成建议超时，稍后再试',
+    busy: '补全请求正在处理中，稍后再试', rate_limited: '补全请求较频繁，稍后再试',
+    readonly: '当前文件不允许AI补全，已暂停', secret_file: '敏感文件不发送AI补全上下文',
+    empty: '当前上下文暂无建议', selection: '已选择文本，暂停补全',
+    composition: '输入法编辑中，暂停补全', blur: '编辑器未聚焦，暂停补全',
+  }[state.reason]
+  const detail = !props.aiCompletionEnabled ? '已关闭' : effectiveReadonly.value ? '当前文件只读，已暂停'
+    : !props.requestAiCompletion ? '当前模型连接不可用，请检查模型设置' : reason || (
+      state.state === 'loading' ? '正在生成建议' : state.state === 'debouncing' ? '等待停止输入'
+        : state.state === 'cooldown' ? '请求未完成，稍后再试' : state.cached ? '已复用当前代码上下文的建议' : '已开启')
+  return `AI行内补全：${detail}。使用当前模型连接；Tab接受灰字，Esc取消，Alt+\\手动触发。只修改编辑缓冲区，不自动保存。`
+})
 let monacoRef = null
 let mapLanguage = (lang) => lang
 let suppress = false
@@ -272,6 +322,7 @@ function snapshot() {
 
 /** 关闭标签后释放其缓存模型；当前模型必须先经 Vue 切换，再由父级在 nextTick 调用。 */
 function releaseDocument(document) {
+  if (document?.key) sourceTabs.value.delete(document.key)
   if (!document || !monacoRef) return false
   const key = document.key
   const tracked = key && documentModels.get(key)
@@ -382,6 +433,11 @@ function disposeEditor() {
   if (debugDecorationIds.length) editor?.deltaDecorations?.(debugDecorationIds, [])
   debugDecorationIds = []
   for (const item of editorDisposables.splice(0)) item?.dispose()
+  inlineCompletion = null
+  // Detach while the editor's services are alive, so inline/hover observables
+  // release their old model before its instantiation service is disposed.
+  // The workspace still owns the model and its unsaved undo history.
+  editor?.setModel?.(null)
   editor?.dispose()
   editor = null
   activeDocument = null
@@ -513,6 +569,7 @@ async function mount() {
       scrollBeyondLastLine: false,
       renderLineHighlight: 'all',
       ...editorOptions.value,
+      inlineSuggest: { enabled: false, suppressSuggestions: false, showToolbar: 'onHover' },
       // Monaco/VS Code 默认会把"看起来像 ASCII 但不是"的字符框成小方块
       // （`ambiguousCharacters: true` + `includeStrings: true`）。在这个仓库里
       // 那就是中文全角标点：全仓 1.6 万处 `（ ） ： ； ，`，全在注释与文档串里——
@@ -544,10 +601,31 @@ async function mount() {
       if (disposed || candidate !== editor?.getModel() || !context || context.key !== documentKey()) return null
       const client = languageClient('hoverProvider')
       return { projectId: context.projectId, tree: context.tree || 'main', uri: context.uri,
-        version: client?.documents?.get(context.uri)?.version }
+        version: client?.documents?.get(context.uri)?.version, serverId: client?.serverId }
+    }, readCachedHover(context, position, token) {
+      return languageClient('hoverProvider')?.hover(context.uri, position, token, { cachedOnly: true })
     } })
     editorDisposables.push(nativeHoverRefresh)
     if (themeSubscription) editorDisposables.push(themeSubscription)
+    if (monacoRef.languages?.registerInlineCompletionsProvider) {
+      inlineCompletion = createInlineCompletionController({
+        monaco: monacoRef, editor,
+        getContext() {
+          const context = activeDocument
+          const current = context?.key === documentKey() && context?.projectId === props.projectId && context?.tree === props.tree
+          return { enabled: props.aiCompletionEnabled && current, readonly: effectiveReadonly.value,
+            projectId: context?.projectId, sessionId: props.sessionId, tree: context?.tree, path: context?.path,
+            language: props.file?.lang, modelContext: props.aiCompletionContext, request: props.requestAiCompletion }
+        },
+        onStatus(state) { aiCompletionState.value = state; emit('ai-completion-status', state) },
+      })
+      editorDisposables.push(inlineCompletion)
+      if (monacoRef.KeyCode.Backslash != null) editorDisposables.push(editor.addAction({
+        id: 'code-agent.ai-inline-completion', label: '触发AI行内补全',
+        keybindings: [monacoRef.KeyMod.Alt | monacoRef.KeyCode.Backslash], keybindingContext: 'editorTextFocus && !editorReadonly',
+        run: () => inlineCompletion?.trigger(),
+      }))
+    }
     model.updateOptions?.({ tabSize: preferences.editorTabSize, insertSpaces: true })
     editor.onDidChangeModelContent(() => {
       if (symbolDocumentation.value) retainPinnedDocumentation()
@@ -577,7 +655,7 @@ async function mount() {
     editor.addCommand(monacoRef.KeyMod.CtrlCmd | monacoRef.KeyCode.KeyS, () => save())
     editor.addAction({
       id: 'code-agent.save',
-      label: '保存（Code-agent）',
+      label: '保存（Plotline）',
       keybindings: [monacoRef.KeyMod.CtrlCmd | monacoRef.KeyCode.KeyS],
       run: () => save(),
     })
@@ -708,13 +786,17 @@ function languageDocuments() {
   return rows
 }
 
+function languageConnectionOptions() {
+  return { activeKey: documentKey(), maxSessions: refreshedLanguageLimit ?? props.languageSessionLimit ?? 3 }
+}
+
 async function connectLsp() {
   if (disposed || !editor || !props.projectId) return
   const version = lspVersion
   try {
     const service = await ensureWorkspaceLanguage()
     if (!service || disposed || version !== lspVersion) return
-    const ready = service.syncDocuments(languageDocuments())
+    const ready = service.syncDocuments(languageDocuments(), languageConnectionOptions())
     refreshLanguageState()
     await ready
     if (!disposed && service === workspaceLanguage) refreshLanguageState()
@@ -824,6 +906,7 @@ function fullDocumentationContent(result) {
     originalSections: result?.originalSections || [],
     source: result?.source,
     symbol: result?.symbol,
+    signature: result?.signature,
     tokenSection: result?.tokenSection,
     symbolSection: result?.symbolSection,
     businessBaseSections: result?.businessBaseSections,
@@ -831,6 +914,7 @@ function fullDocumentationContent(result) {
     business: result?.business,
     businessReadError: result?.businessReadError,
     untranslated: result?.untranslated,
+    revisionNotice: result?.revisionNotice,
     documentationTranslation: result?.documentationTranslation,
     documentation_translation: result?.documentation_translation,
     _code_agent_original: result?._code_agent_original,
@@ -843,7 +927,7 @@ async function refreshBusinessDocumentation(change) {
     || change?.projectId !== target.context.projectId || (change.tree || 'main') !== (target.context.tree || 'main')
     || (change.id && target.entityId && change.id !== target.entityId)) return false
   target.refreshNeeded = true
-  if (!target.base || symbolDocumentation.value.loading) return false
+  if (!target.base || target.queryPending || symbolDocumentation.value.loading) return false
   target.refreshNeeded = false
   const request = ++documentationBusinessRequest
   const current = () => target === documentationTarget && target.current() && request === documentationBusinessRequest
@@ -868,13 +952,27 @@ async function refreshLanguageDocumentation(change) {
   const client = languageClient('hoverProvider')
   const version = client?.documents?.get(target.context.uri)?.version ?? target.model.getVersionId?.()
   if (Number.isInteger(change.version) && Number.isInteger(version) && change.version !== version) return false
-  if (change.position) {
+  if (change.status === 'invalidated') {
+    if (target.base?.localOnly || !Number.isInteger(version) || change.version !== version
+      || (change.serverId && client?.serverId && change.serverId !== client.serverId)) return false
+    return showDocumentation({ refreshTarget: target, invalidated: true })
+  }
+  if (target.invalidated && change.status !== 'ready') return false
+  const cachedOnly = change.progressive === true
+  if (!cachedOnly && target.base?.documentation_translation?.progressive) return false
+  if (cachedOnly && (!client || (change.serverId && client.serverId !== change.serverId)
+    || change.position?.line + 1 !== target.position.lineNumber
+    || change.position?.character + 1 !== target.position.column)) return false
+  if (!cachedOnly && change.position) {
     if (change.position.line + 1 !== target.position.lineNumber) return false
     const word = target.model.getWordAtPosition?.(target.position), column = change.position.character + 1
     if (word ? column < word.startColumn || column >= word.endColumn : column !== target.position.column) return false
   }
-  if (target.queryPending || symbolDocumentation.value.loading) { target.languageRefreshNeeded = true; return false }
-  return showDocumentation({ refreshTarget: target })
+  if (target.queryPending || symbolDocumentation.value.loading) {
+    if (cachedOnly || !target.languageRefreshNeeded?.progressive) target.languageRefreshNeeded = change
+    return false
+  }
+  return showDocumentation({ refreshTarget: target, cachedOnly })
 }
 
 async function retryDocumentationTranslation() {
@@ -884,14 +982,9 @@ async function retryDocumentationTranslation() {
   return showDocumentation({ refreshTarget: target, retryTranslation: true })
 }
 
-async function showDocumentation({ refreshTarget = null, retryTranslation = false } = {}) {
+async function showDocumentation({ refreshTarget = null, retryTranslation = false, cachedOnly = false, invalidated = false } = {}) {
   const client = languageClient('hoverProvider'), instance = editor, model = editor?.getModel(), context = activeDocument
   if (!model || !context?.uri || context.key !== documentKey()) return false
-  if (!client && props.file?.lang !== 'java') {
-    instance.focus()
-    await instance.getAction?.('editor.action.showHover')?.run()
-    return true
-  }
   const previous = refreshTarget ? symbolDocumentation.value : null
   const pinned = !!previous?.pinned
   closeDocumentation(false)
@@ -910,42 +1003,49 @@ async function showDocumentation({ refreshTarget = null, retryTranslation = fals
     return { dispose: () => listeners.delete(callback) }
   } }
   const cancel = () => { cancelled = true; for (const callback of listeners) callback(); listeners.clear() }
-  cancelDocumentation = cancel
+  if (!invalidated) cancelDocumentation = cancel
   const current = () => !disposed && request === documentationRequest && editor === instance && activeDocument === context
     && context.key === documentKey() && context.projectId === props.projectId && context.tree === props.tree
     && model === editor?.getModel() && model.getVersionId?.() === version && !cancelled
-  const target = { model, context, position: { ...position }, current, base: null, lookup: null, entityId: '', refreshNeeded: false, languageRefreshNeeded: false, queryPending: true }
+  const target = { model, context, position: { ...position }, current, base: cachedOnly ? refreshTarget?.base : null,
+    lookup: cachedOnly ? refreshTarget?.lookup : null, entityId: cachedOnly ? refreshTarget?.entityId : '',
+    refreshNeeded: false, languageRefreshNeeded: null, queryPending: !invalidated, invalidated }
   documentationTarget = target
-  symbolDocumentation.value = { ...(previous || { sections: [] }), title, path: context.path, line: position.lineNumber, projectId: context.projectId, tree: context.tree || 'main', pinned, loading: !previous, error: '',
-    ...(retryTranslation ? { documentation_translation: { language: 'zh-CN', source: 'configured-model', status: 'pending' } } : {}) }
+  const display = invalidated ? fullDocumentationContent({ revisionNotice: documentationInvalidatedMessage }) : previous || { sections: [] }
+  symbolDocumentation.value = { ...display, title, path: context.path, line: position.lineNumber, projectId: context.projectId, tree: context.tree || 'main', pinned, loading: !previous && !invalidated, error: '',
+    ...(retryTranslation ? { documentation_translation: { ...previous?.documentation_translation, language: 'zh-CN', source: 'configured-model', status: 'pending' } } : {}) }
+  if (invalidated) return true
   if (!refreshTarget) void nextTick(() => { if (current()) documentationRef.value?.$el?.focus?.() })
   try {
     workspaceLanguage?.flushDocument(context.uri)
     if (retryTranslation && !client) throw new Error('language service unavailable')
-    const languageResult = client ? await client.hover(context.uri, position, token, { retryTranslation }) : getTokenHover(model, position)
+    const languageResult = client ? await client.hover(context.uri, position, token, cachedOnly ? { cachedOnly: true } : { retryTranslation })
+      : await resolveTokenHover(model, position, token)
     if (!current()) return false
+    if (cachedOnly && !languageResult) return false
     target.base = languageResult
-    const result = await withTokenBusiness(model, position, languageResult, token)
+    const result = cachedOnly ? appendBusinessMeaning({ ...languageResult, businessReadError: symbolDocumentation.value.businessReadError }, symbolDocumentation.value.business)
+      : await withTokenBusiness(model, position, languageResult, token)
     if (!current()) return false
-    target.lookup = result?.businessLookup || null
+    if (!cachedOnly) target.lookup = result?.businessLookup || null
     target.entityId = result?.business?.entity?.id || ''
-    target.queryPending = false
     symbolDocumentation.value = { ...symbolDocumentation.value, ...fullDocumentationContent(result), loading: false }
-    if (target.refreshNeeded) void refreshBusinessDocumentation({ projectId: context.projectId, tree: context.tree })
-    if (target.languageRefreshNeeded) void refreshLanguageDocumentation({ projectId: context.projectId, tree: context.tree, uri: context.uri })
     return true
   } catch (cause) {
-    if (current()) {
-      target.queryPending = false
+    if (current() && !cachedOnly) {
       symbolDocumentation.value = previous ? { ...symbolDocumentation.value, loading: false, error: '',
-        documentation_translation: { language: 'zh-CN', source: 'configured-model', status: 'failed', retryable: true, error_code: client ? 'request_failed' : 'provider_unavailable' } }
+        documentation_translation: { ...symbolDocumentation.value.documentation_translation, language: 'zh-CN', source: 'configured-model', status: 'failed', retryable: true, error_code: client ? 'request_failed' : 'provider_unavailable' } }
         : { ...symbolDocumentation.value, loading: false, error: cause.message || '暂时无法读取说明' }
-      if (target.languageRefreshNeeded) void refreshLanguageDocumentation({ projectId: context.projectId, tree: context.tree, uri: context.uri })
     }
     return false
   } finally {
     listeners.clear()
     if (cancelDocumentation === cancel) cancelDocumentation = null
+    if (current()) {
+      target.queryPending = false
+      if (target.refreshNeeded) void refreshBusinessDocumentation({ projectId: context.projectId, tree: context.tree })
+      if (target.languageRefreshNeeded) void refreshLanguageDocumentation(target.languageRefreshNeeded)
+    }
   }
 }
 
@@ -991,6 +1091,12 @@ function runEditorCommand(id) {
   if (!editor || !props.file || activeDocument?.key !== documentKey()) return false
   const actions = { undo: 'undo', redo: 'redo', find: 'actions.find', replace: 'editor.action.startFindReplaceAction', selectAll: 'editor.action.selectAll', gotoLine: 'editor.action.gotoLine' }
   if (!actions[id] || (['undo', 'redo', 'replace'].includes(id) && (props.readonly || fileReadonly.value))) return false
+  if (showPreview.value) {
+    const key = documentKey()
+    setMarkdownMode(true)
+    nextTick(() => { if (key === documentKey()) runEditorCommand(id) })
+    return true
+  }
   editor.focus()
   const action = editor.getAction?.(actions[id])
   const result = action ? action.run() : editor.trigger('code-agent.menu', actions[id], {})
@@ -1001,6 +1107,12 @@ function runEditorCommand(id) {
 function runIdeCommand(id) {
   const item = commandState(id)
   if (!item || item.disabled) { if (item?.reason) error.value = item.reason; return false }
+  if (showPreview.value) {
+    const key = documentKey()
+    setMarkdownMode(true)
+    nextTick(() => { if (key === documentKey()) runIdeCommand(id) })
+    return true
+  }
   error.value = ''
   if (id === 'documentation') {
     if (symbolDocumentation.value && !symbolDocumentation.value.detached) { toggleDocumentationPin(); return true }
@@ -1159,7 +1271,7 @@ function markSaved(text) {
 }
 
 defineExpose({ applyExternal, markSaved, notifySaved, notifyResourceChanges, setConflict, jumpToHighlight, snapshot, releaseDocument, toggleBreakpoint,
-    formatDocument, showDocumentation, showHierarchy, runIdeCommand, runEditorCommand, save, canSave, canEdit, commandState, focus: () => editor?.focus() })
+    formatDocument, showDocumentation, showHierarchy, runIdeCommand, runEditorCommand, save, canSave, canEdit, commandState, focus: focusDocument })
 
 // 分别比较身份值：保存会替换 file 元数据对象，不能因此重建编辑器或回退到陈旧的视图状态。
 watch(
@@ -1207,6 +1319,8 @@ watch(() => [props.file?.diskText, props.file?.savedText], ([diskText, savedText
   dirty.value = baseline == null || editor.getModel().getValue() !== baseline
 })
 watch(() => props.readonly, () => editor?.updateOptions({ readOnly: effectiveReadonly.value }))
+watch([() => props.aiCompletionEnabled, () => props.aiCompletionContext, () => props.requestAiCompletion,
+  () => effectiveReadonly.value, () => props.sessionId, () => props.file?.lang], () => inlineCompletion?.refresh())
 watch(editorOptions, options => {
   editor?.updateOptions(options)
   for (const model of ownedModels) model.updateOptions?.({ tabSize: options.tabSize, insertSpaces: true })
@@ -1219,19 +1333,24 @@ watch(() => props.lspServer?.available, () => {
   connectLsp()
 })
 watch(() => props.languageServers, () => { refreshedLanguageCatalog.value = null }, { deep: true })
-watch(() => [props.documents, props.languageServers], () => {
+watch(() => props.languageSessionLimit, () => { refreshedLanguageLimit = null })
+watch(() => [props.documents, props.languageServers, props.languageSessionLimit], () => {
   if (editor) connectLsp()
-  else if (workspaceLanguage) workspaceLanguage.syncDocuments(languageDocuments())
+  else if (workspaceLanguage) workspaceLanguage.syncDocuments(languageDocuments(), languageConnectionOptions())
 }, { deep: true })
 watch(() => [props.projectId, props.tree], () => {
   lspListRequest += 1
   lspList.value = []
   refreshedLanguageCatalog.value = null
+  refreshedLanguageLimit = null
   lspListLoaded.value = false
   lspListLoading.value = false
   lspPanel.value = false
 })
 // 只盯**值**：对象身份每次渲染都变，盯对象就会在诊断轮询（5s）时把视口拽回去
+watch([documentKey, () => props.highlight?.token, () => props.highlight?.start, () => props.highlight?.explicit], () => {
+  if (isMarkdown.value && props.highlight?.start && props.highlight.explicit !== false) sourceTabs.value.add(documentKey())
+}, { immediate: true })
 watch(
   () => [props.highlight?.start || 0, props.highlight?.end || 0, props.highlight?.column || props.highlight?.start_column || 1, props.highlight?.end_column || 1, props.highlight?.token || 0],
   () => jumpToHighlight(),
@@ -1265,7 +1384,19 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <div class="bar" :aria-label="compactToolbar ? '文件信息' : undefined">
-        <span class="path mono" :title="file.path"><template v-if="compactToolbar"><template v-for="(part, index) in file.path.split(/[\\/]/)" :key="index"><UiIcon v-if="index" class="breadcrumb-separator" name="chevron-right" :size="11" /><span :class="{ 'breadcrumb-file': index === file.path.split(/[\\/]/).length - 1 }">{{ part }}</span></template></template><template v-else>{{ file.path }}</template></span>
+        <span class="path" :class="{ mono: !compactToolbar }" :title="file.path">
+          <template v-if="compactToolbar">
+            <span v-if="filePathParts.length > 1" class="breadcrumb-folders">
+              <template v-for="(part, index) in filePathParts.slice(0, -1)" :key="index">
+                <UiIcon v-if="index" class="breadcrumb-separator" name="chevron-right" :size="11" />
+                {{ part }}
+              </template>
+            </span>
+            <UiIcon v-if="filePathParts.length > 1" class="breadcrumb-separator" name="chevron-right" :size="11" />
+            <span class="breadcrumb-file">{{ filePathParts.at(-1) }}</span>
+          </template>
+          <template v-else>{{ file.path }}</template>
+        </span>
         <span class="chip language-chip">{{ file.lang }}</span>
         <span v-if="file.secret" class="chip warn">疑似密钥</span>
         <span v-if="encodingReadonly" class="chip warn" :title="file.encoding_warning">
@@ -1275,6 +1406,16 @@ onBeforeUnmount(() => {
         <span v-else-if="readonly" class="chip lock" title="人工编辑未开启">只读</span>
         <span v-else-if="dirty" class="chip dirty">未保存</span>
         <span class="spacer" />
+        <div v-if="isMarkdown" class="markdown-modes" role="group" aria-label="Markdown 显示方式">
+          <button type="button" :aria-pressed="showPreview" @click="setMarkdownMode(false)">预览</button>
+          <button type="button" :aria-pressed="!showPreview" @click="setMarkdownMode(true)">源码</button>
+        </div>
+        <button v-if="!showPreview && (requestAiCompletion || aiCompletionEnabled)" type="button" class="ai-completion-toggle"
+          :class="{ active: aiCompletionEnabled, loading: aiCompletionState.state === 'loading' }"
+          :aria-pressed="aiCompletionEnabled" aria-label="AI行内补全" :title="aiCompletionTitle"
+          :disabled="effectiveReadonly || !requestAiCompletion" @click="emit('toggle-ai-completion', !aiCompletionEnabled)">
+          <span class="ai-completion-dot" aria-hidden="true"></span>{{ aiCompletionLabel }}
+        </button>
         <button
           v-if="!plainFile"
           class="lsp as-button"
@@ -1360,6 +1501,7 @@ onBeforeUnmount(() => {
             <span v-if="server.state === 'ready' && Number.isFinite(server.initializationMs)" class="muted">
               初始化 {{ (server.initializationMs / 1000).toFixed(2) }}s
             </span>
+            <div v-if="server.state !== 'ready' && server.detail" class="lsp-runtime-detail muted">{{ server.detail }}</div>
           </div>
           <div v-if="!runtimeServers.length" class="muted">当前文件尚未连接语言服务</div>
           <div v-if="lspState === 'ready'" class="lsp-features" aria-label="当前语言服务能力">
@@ -1414,7 +1556,9 @@ onBeforeUnmount(() => {
         <button class="ghost" aria-label="关闭编辑器提示" @click="error = ''">×</button>
       </div>
 
-      <div ref="hostEl" class="editor" />
+      <MarkdownDocument v-if="showPreview" ref="previewPane" :text="file.text || ''"
+        :path="file.path" :project-id="projectId" :tree="tree" @open-file="emit('open-file', $event)" />
+      <div v-show="!showPreview" ref="hostEl" class="editor" />
       <SymbolDocumentation v-if="symbolDocumentation" ref="documentationRef" :document="symbolDocumentation" :pinned="!!symbolDocumentation.pinned" @keydown="documentationKey" @toggle-pin="toggleDocumentationPin" @retry-translation="retryDocumentationTranslation" @close="closeDocumentation()" />
       <CallHierarchyPanel v-if="hierarchy" v-bind="hierarchy" @navigate="navigateHierarchy" @close="closeLanguageNavigation" />
       <aside v-if="lensReferences" class="language-symbol-panel card lens-references" aria-label="CodeLens 引用" @keydown.esc.stop="closeLanguageNavigation">
@@ -1429,6 +1573,18 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.markdown-modes { display: inline-flex; flex: none; padding: 2px; gap: 2px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-soft); }
+.markdown-modes button { border: 0; border-radius: 3px; background: transparent; color: var(--muted); padding: 2px 7px; min-height: 22px; font-size: var(--fs-xs); white-space: nowrap; }
+.markdown-modes button:hover { background: var(--hover); color: var(--text); }
+.markdown-modes button[aria-pressed="true"] { background: var(--panel); color: var(--accent); font-weight: var(--fw-semibold); box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+.markdown-modes button:focus-visible { outline: 2px solid var(--accent); }
+.ai-completion-toggle { display: inline-flex; align-items: center; gap: 5px; flex: none; padding: 3px 6px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--muted); font-size: var(--fs-2xs); white-space: nowrap; }
+.ai-completion-toggle.active { color: var(--accent); }
+.ai-completion-toggle:hover:not(:disabled) { border-color: var(--ide-divider, var(--border)); background: var(--ide-chrome, var(--panel-soft)); }
+.ai-completion-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ai-completion-toggle:disabled { opacity: .6; cursor: not-allowed; }
+.ai-completion-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; opacity: .5; }
+.ai-completion-toggle.active .ai-completion-dot { opacity: 1; }
 .pane { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; height: 100%; position: relative; }
 .editor { --ide-hover-width: 500px; }
 /* Keep Monaco's placement, focus, resizing and diagnostic actions; constrain only its reading surface. */
@@ -1526,42 +1682,56 @@ onBeforeUnmount(() => {
 .path { min-width: 50px; flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-2); font-size: var(--fs-xs); }
 .spacer { flex: 1; }
 .chip { flex: none; font-size: var(--fs-xs); padding: var(--sp-hair) var(--sp-1-5); border-radius: var(--r-sm); background: var(--hover); color: var(--muted); }
-.chip.warn { background: #fef3c7; color: #92400e; }
-.chip.lock { background: #eef2ff; color: #4338ca; }
-.chip.dirty { background: #fef9c3; color: #854d0e; }
-.meta { flex: none; font-size: var(--fs-xs); }
+.chip.warn, .chip.dirty {
+  background: var(--warn-soft); color: color-mix(in srgb, var(--warn) 58%, var(--text));
+}
+.chip.lock { background: var(--ide-selection, var(--accent-soft)); color: var(--ide-selection-text, var(--accent)); }
+.meta { flex: none; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
 .lsp {
   flex: none; font-size: var(--fs-xs); padding: var(--sp-hair) var(--sp-1-5); border-radius: var(--r-sm);
   background: var(--hover); color: var(--muted);
 }
 .lsp.ready { background: transparent; color: var(--ok); }
-.lsp.connecting { background: #eff6ff; color: var(--accent-hover); }
-.lsp.error { background: #fef2f2; color: var(--err); }
-.lsp.unavailable { background: #fffbeb; color: #92400e; }
+.lsp.connecting { background: var(--ide-selection, var(--accent-soft)); color: var(--ide-selection-text, var(--accent)); }
+.lsp.error { background: var(--err-soft); color: var(--err); }
+.lsp.unavailable { background: var(--warn-soft); color: color-mix(in srgb, var(--warn) 58%, var(--text)); }
 /* 可点：光标与悬停反馈要和普通标签区分开，否则没人会想到它能点 */
 .lsp.as-button {
   border: 1px solid transparent; cursor: pointer; font: inherit; font-size: var(--fs-xs);
 }
 .lsp.as-button:hover { border-color: currentColor; }
-.compact-toolbar .bar { container-type: inline-size; container-name: code-editor-header; min-height: 30px; height: 30px; gap: 6px; padding: 2px 9px; flex-wrap: nowrap; }
-.compact-toolbar .bar .path { display: flex; align-items: center; gap: 3px; flex: 1 1 auto; min-width: 32px; max-width: none; font-size: var(--fs-2xs); }
-.compact-toolbar .bar .path > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.compact-toolbar .breadcrumb-file { color: var(--text); }
-.compact-toolbar .breadcrumb-separator { flex-shrink: 0; color: var(--faint); }
+.compact-toolbar .bar {
+  container-type: inline-size; container-name: code-editor-header;
+  min-height: 30px; gap: 7px; padding: 2px 10px; flex-wrap: nowrap;
+  border-color: var(--ide-divider, var(--border));
+}
+.compact-toolbar .bar .path {
+  display: flex; align-items: center; gap: 4px; flex: 1 1 0;
+  min-width: 32px; max-width: none; color: var(--muted);
+}
+.breadcrumb-folders, .breadcrumb-file { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.breadcrumb-folders { flex: 0 1 auto; }
+.breadcrumb-folders .breadcrumb-separator { margin-inline: 3px; }
+.breadcrumb-file { flex: 0 1 auto; color: var(--text); font-weight: var(--fw-medium); }
+.breadcrumb-folders ~ .breadcrumb-file { max-width: 72%; flex-shrink: 0; }
+.breadcrumb-separator { flex-shrink: 0; color: var(--faint); }
 .compact-toolbar .bar > .spacer { display: none; }
-.compact-toolbar .bar .chip { font-size: var(--fs-2xs); padding: 1px 4px; }
-.compact-toolbar .bar .lsp { max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 4px; font-size: var(--fs-2xs); }
+.compact-toolbar .bar .chip { font-size: var(--fs-2xs); padding: 1px 5px; border-radius: 4px; }
+.compact-toolbar .bar .language-chip { background: transparent; padding: 0; }
+.compact-toolbar .bar .ai-completion-toggle, .compact-toolbar .bar .lsp { min-height: 23px; }
+.compact-toolbar .bar .lsp { max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 1px 5px; border-radius: 4px; font-size: var(--fs-2xs); }
 .compact-toolbar .bar .meta { font-size: var(--fs-2xs); }
 .compact-toolbar .bar .compact-save { min-height: 23px; padding: 1px 6px; border-color: transparent; background: transparent; color: var(--accent); font-size: var(--fs-2xs); box-shadow: none; }
 .compact-toolbar .bar .compact-save:disabled { color: var(--muted); opacity: .65; }
-.compact-toolbar .bar .compact-save:hover:not(:disabled) { background: var(--accent-soft); }
+.compact-toolbar .bar .compact-save:hover:not(:disabled) { background: var(--ide-selection, var(--accent-soft)); }
+.compact-toolbar .bar button:focus-visible { outline-offset: -2px; }
 @container code-editor-header (max-width: 520px) {
   .compact-toolbar .bar .meta, .compact-toolbar .bar .language-chip { display: none; }
   .compact-toolbar .bar .lsp { max-width: 90px; }
 }
 @media (max-width: 600px) {
-  .pane.compact-toolbar .bar { min-height: 30px; height: 30px; padding: 2px 7px; gap: 4px; flex-wrap: nowrap; }
-  .pane.compact-toolbar .bar .path { flex-basis: auto; max-width: none; }
+  .pane.compact-toolbar .bar { padding: 2px 7px; gap: 4px; flex-wrap: nowrap; }
+  .pane.compact-toolbar .bar .path { flex-basis: 0; max-width: none; }
 }
 .language-tools { display: flex; align-items: center; gap: var(--sp-1); min-width: 0; min-height: 32px; flex: none; padding: 2px 10px; border-bottom: 1px solid var(--border); background: var(--panel-soft); }
 .language-tools.in-workbench { min-height: 28px; padding: 0; border-bottom: 0; background: transparent; }
@@ -1597,6 +1767,7 @@ onBeforeUnmount(() => {
 .lsp-runtime { padding: 9px 0 11px; border-bottom: 1px solid var(--border); }
 .lsp-runtime-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 5px; font-size: 12px; }
 .lsp-runtime-row b { font-weight: 600; }
+.lsp-runtime-detail { flex-basis: 100%; overflow-wrap: anywhere; line-height: 1.5; }
 .lsp-runtime-state { color: var(--muted); }.lsp-runtime-state.ready { color: var(--ok); }.lsp-runtime-state.connecting { color: var(--accent); }.lsp-runtime-state.error { color: var(--err); }
 .lsp-features { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 9px; }
 .lsp-features span { padding: 2px 6px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); font-size: 11px; }

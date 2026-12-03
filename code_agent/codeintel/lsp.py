@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import copy
 import hashlib
+import itertools
 import os
 import secrets
 import time
@@ -33,10 +34,12 @@ from urllib.parse import urlparse
 from code_agent.codeintel import lsp_catalog
 from code_agent.codeintel.documentation_translation import DocumentationTranslator, needs_translation
 from code_agent.codeintel.documentation_translation_store import DocumentationTranslationStore
-from code_agent.codeintel.documentation_prewarm import DocumentationPrewarmer, apply_changes
+from code_agent.codeintel.documentation_prewarm import DocumentationPrewarmer, apply_changes, java_build_file
+from code_agent.codeintel.documentation_workspace import scan_documentation_workspace, source_digest
+from code_agent.codeintel.java_documentation_dependencies import java_classpath_fingerprint, java_module_sources
 from code_agent.codeintel.lsp_localization import localize_result, localize_notification, localize_error, restore_protocol_text
 from code_agent.codeintel.interpreter import interpreter_info
-from code_agent.codeintel.uri import normalize_uri, uri_to_path, uri_to_rel
+from code_agent.codeintel.uri import file_uri, normalize_uri, uri_to_path, uri_to_rel
 from code_agent.extensions.jsonrpc_stdio import JsonRpcError, JsonRpcStdio
 
 #: 空闲回收（秒）与并发上限
@@ -45,9 +48,14 @@ MAX_SESSIONS = int(os.environ.get("CODE_AGENT_LSP_MAX", "3"))
 #: initialize 超时：rust-analyzer/jdtls 首次索引会慢，给足
 INIT_TIMEOUT = float(os.environ.get("CODE_AGENT_LSP_INIT_TIMEOUT", "45"))
 DOCUMENTATION_RETRY_DELAY = 60.0
+DOCUMENTATION_CHECK_INTERVAL = 30.0
 MAX_COMPLETION_CONTEXTS = 4096
 COMPLETION_DOCUMENTATION_BUDGET = 0.03
 MAX_HOVER_CONTEXTS = 128
+
+
+class LspCapacityError(JsonRpcError):
+    """A busy pool can accept the request after a subscriber releases a slot."""
 
 
 def notification_needs_translation(message: dict) -> bool:
@@ -133,7 +141,9 @@ def client_capabilities() -> dict[str, Any]:
 #: 不显式下发就只会收到空诊断——地图上什么都看不到，用户以为坏了。
 #: 用户可在 lsp.json 的 `initializationOptions` 里覆盖任意字段。
 DEFAULT_SETTINGS: dict[str, Any] = {
-    "java": {"referencesCodeLens": {"enabled": True}, "implementationsCodeLens": {"enabled": True}},
+    "java": {"referencesCodeLens": {"enabled": True}, "implementationsCodeLens": {"enabled": True},
+             "configuration": {"updateBuildConfiguration": "automatic"},
+             "maven": {"downloadSources": True}, "eclipse": {"downloadSources": True}},
     "python": {
         "analysis": {
             "typeCheckingMode": "basic",
@@ -205,7 +215,10 @@ class LspSession:
     environment: dict[str, Any] = field(default_factory=dict)
     document_hashes: dict[str, str] = field(default_factory=dict)
     document_texts: dict[str, str] = field(default_factory=dict)
+    documentation_sources: dict[str, tuple[str, str]] = field(default_factory=dict)
     foreground_documents: set[str] = field(default_factory=set)
+    background_documents: set[str] = field(default_factory=set)
+    background_only: bool = False
     localization_tasks: dict[str, asyncio.Task] = field(default_factory=dict)
     completion_contexts: OrderedDict[str, dict] = field(default_factory=OrderedDict)
     hover_contexts: OrderedDict[str, dict] = field(default_factory=OrderedDict)
@@ -213,6 +226,7 @@ class LspSession:
     diagnostic_pull_tasks: dict[str, asyncio.Task] = field(default_factory=dict)
     diagnostic_pull_revisions: dict[str, int] = field(default_factory=dict)
     diagnostic_pull_disabled: bool = False
+    java_ready: asyncio.Event | None = None
     started_at: float = field(default_factory=time.monotonic)
     last_used: float = field(default_factory=time.monotonic)
     error: str = ""
@@ -290,6 +304,14 @@ class LspManager:
         self.documentation_prewarm = DocumentationPrewarmer(self, documentation_path)
         self._documentation_jobs: dict[tuple[str, str], asyncio.Task] = {}
         self._documentation_progress: dict[tuple[str, str], dict] = {}
+        self._documentation_inventories = {}
+        self._documentation_completed: dict[tuple[str, str], dict[str, str]] = {}
+        self._documentation_classpaths: dict[tuple[str, str], str | None] = {}
+        self._documentation_checked: dict[tuple[str, str], float] = {}
+        self._documentation_changes: dict[tuple[str, str], int] = {}
+        self._documentation_pending: set[tuple[str, str]] = set()
+        self._documentation_rescan: set[tuple[str, str]] = set()
+        self._documentation_lock = asyncio.Lock()
         self._foreground_hover_jobs: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------------
@@ -326,68 +348,286 @@ class LspManager:
 
     def start_documentation_prewarm(self, project: dict, *, tree_id="main") -> dict:
         key = (project["id"], tree_id)
-        if key not in self._documentation_jobs or self._documentation_jobs[key].done():
-            self._documentation_progress[key] = {"project_id": project["id"], "tree": tree_id,
-                "status": "queued", "total_files": 0, "processed_files": 0, "unavailable_languages": []}
-            self._documentation_jobs[key] = asyncio.create_task(self._prewarm_project(project, tree_id))
-            self._documentation_jobs[key].add_done_callback(self._observe_task)
+        if not self._closing:
+            if self._documentation_progress.get(key, {}).get("status") == "stopped":
+                self._documentation_progress[key]["status"] = "queued"
+            self._queue_documentation(project, tree_id)
         return self.documentation_status(*key)
 
-    async def _prewarm_project(self, project, tree_id):
-        from code_agent.codeintel.scanner import walk_project
-        from code_agent.codeintel.uri import file_uri
-
-        root = Path(project["root_path"])
-        walk = await asyncio.to_thread(walk_project, root)
-        progress = self._documentation_progress[(project["id"], tree_id)]
-        progress.update(status="running", total_files=len(walk.files), truncated=walk.truncated)
-        # The current editor is already queued by didOpen. Stream the remaining
-        # files one at a time; do not retain a project's source tree in memory.
-        sessions = {}
-        for entry in sorted(walk.files, key=lambda value: (value.lang, value.rel)):
-            if self._closing:
+    def refresh_documentation(self, project: dict, *, tree_id="main", check_only=False) -> None:
+        key = (project["id"], tree_id)
+        if self._closing or key not in self._documentation_progress:
+            return
+        if self._documentation_progress[key]["status"] == "stopped":
+            return
+        if check_only:
+            if time.monotonic() - self._documentation_checked.get(key, 0) < DOCUMENTATION_CHECK_INTERVAL:
                 return
-            if entry.skipped or entry.size > 2 * 1024 * 1024:
-                progress["processed_files"] += 1
+            job = self._documentation_jobs.get(key)
+            if job is not None and not job.done():
+                self._documentation_rescan.add(key)
+        else:
+            self._documentation_changes[key] = self._documentation_changes.get(key, 0) + 1
+            self._documentation_pending.add(key)
+        self._queue_documentation(project, tree_id)
+
+    def check_active_documentation(self) -> None:
+        """Revalidate installed libraries while an editor is connected."""
+        workspaces = {(s.project_id, s.tree_id): s for s in self._sessions.values() if s.alive and s.listeners}
+        for (project_id, tree_id), session in workspaces.items():
+            self.refresh_documentation({"id": project_id, "root_path": str(session.root)},
+                                       tree_id=tree_id, check_only=True)
+
+    def _queue_documentation(self, project, tree_id):
+        key = (project["id"], tree_id)
+        job = self._documentation_jobs.get(key)
+        if job is not None and not job.done():
+            return
+        self._documentation_progress.setdefault(key, {"project_id": project["id"], "tree": tree_id,
+            "status": "queued", "total_files": 0, "processed_files": 0, "unavailable_languages": []})
+        job = asyncio.create_task(self._prewarm_project(project, tree_id))
+        self._documentation_jobs[key] = job
+        job.add_done_callback(self._observe_task)
+
+    def _documentation_drafts(self, session, inventory):
+        drafts = []
+        for uri in sorted(session.foreground_documents):
+            source = session.documentation_sources.get(uri)
+            if source is None or inventory.saved_digest(source[0]) != source[1]:
+                drafts.append((uri, source, session.documents.get(uri)))
+        return drafts
+
+    def documentation_revision(self, session):
+        key = (session.project_id, session.tree_id)
+        inventory = self._documentation_inventories.get(key)
+        revision = self._documentation_file_revision(key, inventory, session.lang) if inventory is not None else ""
+        drafts = self._documentation_drafts(session, inventory) if inventory is not None else ()
+        pending = self._documentation_changes.get(key, 0) if key in self._documentation_pending else None
+        return repr((revision, drafts, pending))
+
+    def documentation_cacheable(self, session, uri):
+        key = (session.project_id, session.tree_id)
+        inventory = self._documentation_inventories.get(key)
+        source = session.documentation_sources.get(uri)
+        return (inventory is not None and key not in self._documentation_pending and source is not None
+                and (session.lang != "java" or self._documentation_classpaths.get(key, "") is not None)
+                and inventory.saved_digest(source[0]) == source[1]
+                and not self._documentation_drafts(session, inventory))
+
+    def _documentation_file_revision(self, key, inventory, language):
+        revision = inventory.revision(language)
+        if language == "java":
+            return f"{revision}:{self._documentation_classpaths.get(key, '')}"
+        return revision
+
+    @staticmethod
+    def _documentation_file_changes(previous, inventory):
+        if previous is None or previous.root != inventory.root:
+            return []
+        before = {**{entry.rel: previous.saved_digest(entry.rel) for entry in previous.files},
+                  **previous.dependency_inputs}
+        after = {**{entry.rel: inventory.saved_digest(entry.rel) for entry in inventory.files},
+                 **inventory.dependency_inputs}
+        return [{"uri": (inventory.root / path).as_uri(),
+                 "type": 3 if path not in after else 2 if path in before else 1}
+                for path in sorted(before.keys() | after.keys()) if before.get(path) != after.get(path)]
+
+    async def _notify_documentation_changes(self, key, changes):
+        for session in tuple(self._sessions.values()):
+            if not session.alive or (session.project_id, session.tree_id) != key:
                 continue
-            if entry.lang not in sessions or sessions[entry.lang] is not None and not sessions[entry.lang].alive:
-                definitions = await asyncio.to_thread(self.servers_for_language, entry.lang, project)
-                installed = None
-                for definition in definitions:
-                    if await asyncio.to_thread(lsp_catalog.resolve_command, definition["command"], root, root.parent):
-                        installed = definition
-                        break
+            with contextlib.suppress(JsonRpcError, OSError):
+                for offset in range(0, len(changes), 256):
+                    await session.client.notify("workspace/didChangeWatchedFiles",
+                                                {"changes": changes[offset:offset + 256]})
+
+    async def _notify_documentation_environments(self, key, previous, inventory):
+        for session in tuple(self._sessions.values()):
+            if (session.alive and (session.project_id, session.tree_id) == key
+                    and previous.environment_revision(session.lang) != inventory.environment_revision(session.lang)):
+                self._documentation_pending.add(key)
+                with contextlib.suppress(JsonRpcError, OSError):
+                    await session.client.notify("workspace/didChangeConfiguration", {"settings": session.settings})
+
+    async def _probe_java_documentation(self, project, tree_id, inventory, *, sync_build):
+        representatives = await asyncio.to_thread(java_module_sources, inventory.root, inventory.files)
+        if not representatives:
+            return ""
+        command = "java.project.getClasspaths"
+        try:
+            session = await self._documentation_session(project, tree_id, "java")
+            if session is None or session.server_id != "jdtls":
+                return ""
+            commands = (session.capabilities.get("executeCommandProvider") or {}).get("commands", ())
+            if command not in commands:
+                return ""
+            if session.java_ready is not None and not session.java_ready.is_set():
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(session.java_ready.wait(), timeout=15)
+            # The watched-file event handles ordinary source changes. Force a
+            # classpath refresh for auxiliary build inputs (e.g. Gradle catalogs).
+            if sync_build and _section_of(session.settings, "java.configuration.updateBuildConfiguration") == "automatic":
+                for source in representatives:
+                    await session.client.notify("java/projectConfigurationUpdate", {"uri": file_uri(source)})
+            async with asyncio.timeout(25):
+                classpaths = [
+                    await self.request(session, "workspace/executeCommand", {
+                        # JDT decodes ClasspathOptions from a JSON string.
+                        "command": command, "arguments": [file_uri(source), '{"scope":"test"}']}, timeout=12)
+                    for source in representatives
+                ]
+            if any(not isinstance(reply, dict) for reply in classpaths):
+                return None
+            return await asyncio.to_thread(java_classpath_fingerprint, classpaths) or None
+        except (JsonRpcError, OSError, TimeoutError):
+            # Keep old receipts off the read path while the resolver is busy.
+            return None
+
+    async def _prewarm_project(self, project, tree_id):
+        key = (project["id"], tree_id)
+        root = Path(project["root_path"])
+        progress = self._documentation_progress[key]
+        completed = self._documentation_completed.setdefault(key, {})
+        synchronized_build = None
+        while not self._closing:
+            self._documentation_rescan.discard(key)
+            change = self._documentation_changes.get(key, 0)
+            previous = self._documentation_inventories.get(key)
+            progress["status"] = "checking"
+            self._documentation_checked[key] = time.monotonic()
+            try:
+                inventory = await asyncio.to_thread(scan_documentation_workspace, root, previous)
+            except OSError:
+                progress["status"] = "partial"
+                return
+            if change != self._documentation_changes.get(key, 0):
+                continue
+            changes = self._documentation_file_changes(previous, inventory)
+            old_revisions = {lang: self._documentation_file_revision(key, previous, lang)
+                             for lang in {entry.lang for entry in previous.files}} if previous is not None else {}
+            if changes:
+                self._documentation_pending.add(key)
+                await self._notify_documentation_changes(key, changes)
+                if change != self._documentation_changes.get(key, 0):
+                    continue
+            if previous is not None:
+                await self._notify_documentation_environments(key, previous, inventory)
+            # Resolve outside the request path; no dependency command is issued
+            # by an interactive hover or Ctrl+Q.
+            build_inputs = tuple((path, digest) for path, digest in inventory.dependency_inputs.items()
+                                 if java_build_file(Path(path)))
+            sync_build = synchronized_build != build_inputs and any(
+                java_build_file(uri_to_path(item["uri"])) for item in changes)
+            if sync_build:
+                synchronized_build = build_inputs
+            classpath = await self._probe_java_documentation(project, tree_id, inventory, sync_build=sync_build)
+            if change != self._documentation_changes.get(key, 0):
+                continue
+            self._documentation_classpaths[key] = classpath
+            self._documentation_inventories[key] = inventory
+            for path in tuple(completed):
+                if inventory.saved_digest(path) is None:
+                    completed.pop(path)
+            self._documentation_pending.discard(key)
+            for session in tuple(self._sessions.values()):
+                if (session.project_id, session.tree_id) == key:
+                    for uri in tuple(session.foreground_documents):
+                        if (old_revisions.get(session.lang, "") != self._documentation_file_revision(
+                                key, inventory, session.lang) and previous is not None):
+                            self._publish(session, {"jsonrpc": "2.0", "method": "code-agent/documentationUpdated",
+                                "params": {"uri": uri, "version": session.documents.get(uri), "status": "invalidated"}})
+                        self.documentation_prewarm.schedule(session, uri, session.document_texts.get(uri))
+            async with self._documentation_lock:
+                if change == self._documentation_changes.get(key, 0):
+                    await self._prewarm_documentation_files(project, tree_id, inventory, progress, completed)
+            if change == self._documentation_changes.get(key, 0) and key not in self._documentation_rescan:
+                return
+
+    async def _prewarm_documentation_files(self, project, tree_id, inventory, progress, completed):
+        key = (project["id"], tree_id)
+        files = inventory.files
+        progress.update(status="running", total_files=len(files), processed_files=0, truncated=inventory.truncated,
+                        unavailable_languages=[], waiting_languages=[])
+        sessions = {}
+        partial = False
+        priority = tuple(entry for entry in files if inventory.has_imports(entry.rel))
+        for number, (entry, imports_only) in enumerate(itertools.chain(
+                ((entry, True) for entry in priority), ((entry, False) for entry in files))):
+            if number % 32 == 0:
+                await asyncio.sleep(0)
+            if self._closing or key in self._documentation_pending or key in self._documentation_rescan:
+                return
+            revision = self._documentation_file_revision(key, inventory, entry.lang)
+            if completed.get(entry.rel) == revision:
+                if not imports_only:
+                    progress["processed_files"] += 1
+                continue
+            known = sessions.get(entry.lang)
+            if entry.lang not in sessions or known is not None and not known.alive:
                 try:
-                    sessions[entry.lang] = await self.session_for(project, entry.lang, tree_id=tree_id,
-                                                                 server_id=installed["id"]) if installed else None
+                    sessions[entry.lang] = await self._documentation_session(project, tree_id, entry.lang)
                 except (JsonRpcError, OSError):
                     sessions[entry.lang] = None
-                if sessions[entry.lang] is None:
-                    progress["unavailable_languages"].append(entry.lang)
+                    progress["waiting_languages"].append(entry.lang)
+                    partial = True
+                else:
+                    if sessions[entry.lang] is None:
+                        progress["unavailable_languages"].append(entry.lang)
             session = sessions[entry.lang]
-            if session is None or not session.alive or not session.supports("hoverProvider"):
+            if session is not None:
+                if not await self._prewarm_documentation_file(session, entry, inventory, imports_only=imports_only):
+                    partial = True
+                elif not imports_only:
+                    completed[entry.rel] = revision
+            if not imports_only:
                 progress["processed_files"] += 1
-                continue
-            uri = file_uri(root / entry.rel)
-            uri = session.uri_index.get(normalize_uri(uri), uri)
-            background = uri not in session.documents
-            if background:
-                try:
-                    text = await asyncio.to_thread((root / entry.rel).read_text, encoding="utf-8", errors="replace")
+        progress["status"] = "partial" if partial else "completed"
+
+    async def _documentation_session(self, project, tree_id, language):
+        definitions = await asyncio.to_thread(self.servers_for_language, language, project)
+        root = Path(project["root_path"])
+        if not definitions or not await asyncio.to_thread(
+                lsp_catalog.resolve_command, definitions[0]["command"], root, root.parent):
+            return None
+        session = await self.session_for(project, language, tree_id=tree_id,
+                                         server_id=definitions[0]["id"], background=True)
+        return session if session.supports("hoverProvider") else None
+
+    async def _prewarm_documentation_file(self, session, entry, inventory, *, imports_only=False):
+        key = (session.project_id, session.tree_id)
+        if not session.alive or self._documentation_drafts(session, inventory):
+            return False
+        uri = file_uri(inventory.root / entry.rel)
+        uri = session.uri_index.get(normalize_uri(uri), uri)
+        if (uri not in session.documents
+                and self.documentation_prewarm.file_is_ready(session, uri, inventory.saved_digest(entry.rel),
+                                                            imports_only=imports_only)):
+            return True
+        opened = False
+        try:
+            if uri not in session.documents:
+                text = await asyncio.to_thread(inventory.read_text, entry)
+                if text is None:
+                    return False
+                uri = self._document_uri(session, uri)
+                if uri not in session.documents:
+                    opened = True
                     await self.open_document(session, uri, text, lang_id=entry.lang, background=True)
-                except (OSError, JsonRpcError):
-                    continue
-            else:
-                self.documentation_prewarm.schedule(session, uri, session.document_texts.get(uri), force=True)
-            while session.alive:
+            self.documentation_prewarm.schedule(session, uri, session.document_texts.get(uri),
+                                                force=True, imports_only=imports_only)
+            while session.alive and key not in self._documentation_rescan:
                 state = self.documentation_prewarm.states.get((id(session), uri))
-                if state is None or state["status"] in ("ready", "partial", "cancelled"):
-                    break
-                await asyncio.sleep(0.25)
-            if background and uri not in session.foreground_documents:
+                if state is None or not self.documentation_prewarm.current(state):
+                    return False
+                if state["status"] in ("ready", "partial"):
+                    return state["status"] == "ready"
+                await asyncio.sleep(0.1)
+        except (OSError, JsonRpcError):
+            return False
+        finally:
+            if opened and session.alive and uri not in session.foreground_documents:
                 await self.close_document(session, uri)
-            progress["processed_files"] += 1
-        progress["status"] = "completed"
+        return False
 
     async def servers_for_project(self, project: dict) -> list[dict]:
         """带上"项目里实际有哪些语言/关键文件"的探测结果。"""
@@ -421,7 +661,7 @@ class LspManager:
     # 会话生命周期
     # ------------------------------------------------------------------
     async def session_for(
-        self, project: dict, lang: str, *, tree_id: str = "main", server_id: str | None = None,
+        self, project: dict, lang: str, *, tree_id: str = "main", server_id: str | None = None, background=False,
     ) -> LspSession:
         """取（或启动）某项目某语言的会话。失败抛 JsonRpcError（带原因）。"""
         generation = self._generation
@@ -432,6 +672,7 @@ class LspManager:
             raise JsonRpcError(f"没有为 {lang} 配置语言服务器" + (f"：{server_id} 未启用或语言不匹配" if server_id else ""))
         entry = definitions[0]
         key = f"{project['id']}:{tree_id}:{lang}:{entry['id']}"
+        limit = MAX_SESSIONS + int(background)
         while True:
             retiring = None
             async with self._guard:
@@ -439,27 +680,36 @@ class LspManager:
                     raise JsonRpcError("语言服务会话已关闭，请重新连接")
                 existing = self._sessions.get(key)
                 if existing is not None and existing.alive and not existing.error:
+                    if not background:
+                        existing.background_only = False
                     existing.touch()
                     return existing
                 task = self._starting.get(key)
                 if task is None:
+                    background_idle = next((s for s in self._sessions.values()
+                                            if s.background_only and not s.listeners), None) if background else None
                     if key in self._stopping:
                         retiring = self._stopping[key]
                     elif existing is not None:  # Dead processes still need pipe cleanup.
                         retiring = self._retire_locked(existing)
-                    elif len(self._sessions) + len(self._starting) + len(self._stopping) >= MAX_SESSIONS:
+                    elif background_idle is not None:
+                        retiring = self._retire_locked(background_idle)
+                    elif len(self._sessions) + len(self._starting) + len(self._stopping) >= limit:
                         # Let an already exiting process free its reservation first.
                         if self._stopping:
                             retiring = next(iter(self._stopping.values()))
                         else:
-                            candidates = [s for s in self._sessions.values() if not s.listeners]
+                            candidates = [s for s in self._sessions.values()
+                                          if not s.listeners and (not background or s.background_only)]
                             if not candidates:
-                                raise JsonRpcError(
+                                raise LspCapacityError(
                                     f"语言服务并发上限 {MAX_SESSIONS} 已满；当前服务正在使用或启动中，请关闭其它代码工作区后重试"
                                 )
-                            retiring = self._retire_locked(min(candidates, key=lambda s: s.last_used))
+                            retiring = self._retire_locked(min(
+                                candidates, key=lambda s: (not s.background_only, s.last_used)))
                     else:
-                        task = asyncio.create_task(self._start_reserved(project, lang, tree_id, key, entry, generation))
+                        task = asyncio.create_task(self._start_reserved(
+                            project, lang, tree_id, key, entry, generation, background=background))
                         self._starting[key] = task
                         self._starting_info[key] = {
                             "key": key, "server": entry["id"], "lang": lang, "state": "starting",
@@ -470,7 +720,10 @@ class LspManager:
                 await asyncio.shield(retiring)
                 continue
             # One disconnected WebSocket cannot cancel another caller's startup.
-            return await asyncio.shield(task)
+            session = await asyncio.shield(task)
+            if not background:
+                session.background_only = False
+            return session
 
     def _start_finished(self, key: str, task: asyncio.Task) -> None:
         # A task cancelled before its first execution never enters its finally
@@ -488,11 +741,13 @@ class LspManager:
 
     async def _start_reserved(
         self, project: dict, lang: str, tree_id: str, key: str, entry: dict, generation: int,
+        *, background=False,
     ) -> LspSession:
         session = None
         task = asyncio.current_task()
         try:
             session = await self._start(project, lang, tree_id, key, entry)
+            session.background_only = background
             async with self._guard:
                 if self._closing or generation != self._generation:
                     raise asyncio.CancelledError
@@ -591,6 +846,8 @@ class LspManager:
             root=root, command=launch_command, args=launch_args, client=client,
             environment=launch_environment,
         )
+        if entry["id"] == "jdtls":
+            session.java_ready = asyncio.Event()
         session.settings = _deep_merge(DEFAULT_SETTINGS, entry.get("settings") or {})
         initial = entry.get("initialization_options") or {}
         if isinstance(initial.get("settings"), dict):
@@ -683,10 +940,11 @@ class LspManager:
         # next file would immediately recreate the server being stopped.
         jobs = []
         for identity, task in self._documentation_jobs.items():
-            if key.startswith(f"{identity[0]}:{identity[1]}:") and not task.done():
-                task.cancel()
-                jobs.append(task)
+            if key.startswith(f"{identity[0]}:{identity[1]}:"):
                 self._documentation_progress[identity]["status"] = "stopped"
+                if not task.done():
+                    task.cancel()
+                    jobs.append(task)
         async with self._guard:
             starting = self._starting.get(key)
             if starting is not None and not starting.cancelling():
@@ -1027,6 +1285,7 @@ class LspManager:
     async def handle_client_notification(self, session: LspSession, message: dict, *, background=False) -> None:
         method = message.get("method")
         params = message.get("params") or {}
+        replace_background = False
         if not isinstance(params, dict) or method not in self._DOC_SYNC:
             raise JsonRpcError("不支持该客户端通知")
         if method in self._DOC_SYNC:
@@ -1041,23 +1300,32 @@ class LspManager:
                 text = document.get("text")
                 if not isinstance(text, str):
                     raise JsonRpcError("didOpen.text 无效")
-                if not background:
-                    session.foreground_documents.add(uri)
                 digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
                 current = session.documents.get(uri)
-                if current is not None:
+                replace_background = not background and uri in session.background_documents and current is not None
+                if current is not None and not replace_background:
                     if version < current or (version == current and digest != session.document_hashes.get(uri)):
                         raise JsonRpcError("didOpen 文档版本已过期或内容与版本不符")
                     if version == current:
+                        if not background:
+                            session.foreground_documents.add(uri)
+                            session.background_documents.discard(uri)
                         session.document_texts[uri] = text
-                        self.documentation_prewarm.schedule(session, uri, text)
+                        if not background:
+                            self.documentation_prewarm.schedule(session, uri, text)
                         session.touch()
                         return  # Reconnect replay already matches the persistent document.
                     method = "textDocument/didChange"
                     params = {"textDocument": {"uri": uri, "version": version}, "contentChanges": [{"text": text}]}
+                if background:
+                    session.background_documents.add(uri)
+                else:
+                    session.foreground_documents.add(uri)
+                    session.background_documents.discard(uri)
                 session.documents[uri] = version
                 session.document_hashes[uri] = digest
                 session.document_texts[uri] = text
+                session.documentation_sources[uri] = (uri_to_rel(uri, session.root), source_digest(text))
                 session.closed_documents.discard(normalized)
                 session.uri_index[normalized] = uri
             elif method == "textDocument/didChange":
@@ -1074,13 +1342,16 @@ class LspManager:
                 self.documentation_prewarm.cancel(session, uri)
                 if snapshot is not None:
                     session.document_texts[uri] = snapshot
+                    session.documentation_sources[uri] = (uri_to_rel(uri, session.root), source_digest(snapshot))
                 else:
                     session.document_texts.pop(uri, None)
+                    session.documentation_sources.pop(uri, None)
                 if all("range" not in c for c in changes):
                     session.document_hashes[uri] = hashlib.sha256(changes[-1]["text"].encode("utf-8")).hexdigest()
                 else:
                     session.document_hashes.pop(uri, None)
             elif method == "textDocument/didClose":
+                was_background = uri in session.background_documents
                 pending = session.diagnostic_pull_tasks.pop(uri, None)
                 if pending is not None:
                     pending.cancel()
@@ -1091,7 +1362,9 @@ class LspManager:
                         session.completion_contexts.pop(ticket, None)
                 session.document_hashes.pop(uri, None)
                 session.document_texts.pop(uri, None)
+                session.documentation_sources.pop(uri, None)
                 session.foreground_documents.discard(uri)
+                session.background_documents.discard(uri)
                 self.documentation_prewarm.cancel(session, uri)
                 session.uri_index.pop(normalized, None)
                 session.diagnostics.pop(uri, None)
@@ -1099,14 +1372,18 @@ class LspManager:
                 session.closed_documents.add(normalized)
                 if len(session.closed_documents) > 1024:
                     session.closed_documents.pop()
-                self._sync_diagnostics(session, uri)
+                if not was_background:
+                    self._sync_diagnostics(session, uri)
             if method in ("textDocument/didOpen", "textDocument/didChange", "textDocument/didClose"):
                 self._cancel_hover_contexts(session, uri)
         session.touch()
+        if replace_background:
+            await session.client.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         await session.client.notify(method, params)
         if method in ("textDocument/didOpen", "textDocument/didChange", "textDocument/didSave"):
-            self.documentation_prewarm.schedule(session, uri, session.document_texts.get(uri))
-            self._schedule_diagnostic_pull(session, uri)
+            if not background:
+                self.documentation_prewarm.schedule(session, uri, session.document_texts.get(uri))
+                self._schedule_diagnostic_pull(session, uri)
 
     def _schedule_diagnostic_pull(self, session: LspSession, uri: str) -> None:
         """ESLint uses pull diagnostics; coalesce edits without blocking the stdio reader."""
@@ -1194,28 +1471,47 @@ class LspManager:
                 if task:
                     task.cancel()
 
-    async def _foreground_hover(self, session, result, uri, version, position, *, retry=False):
+    @staticmethod
+    def _hover_key(uri: str, position: dict) -> str:
+        return f"hover:{uri}:{position.get('line')}:{position.get('character')}"
+
+    def _cached_hover(self, session: LspSession, uri: str | None, position: Any) -> dict | None:
+        if (self._closing or not session.alive or uri not in session.documents or not isinstance(position, dict)
+                or any(type(position.get(field)) is not int or position[field] < 0 for field in ("line", "character"))):
+            return None
+        key = self._hover_key(uri, position)
+        state = session.hover_contexts.get(key)
+        if (state is None or state["version"] != session.documents[uri] or state["generation"] != self._generation
+                or state["workspace_revision"] != self.documentation_revision(session)):
+            return None
+        session.hover_contexts.move_to_end(key)
+        session.touch()
+        return copy.deepcopy(state["result"])
+
+    async def _foreground_hover(self, session, result, uri, version, position, *, retry=False, refresh=False):
         """Project immediately; notify only while the exact source is current."""
         if not isinstance(result, dict) or "contents" not in result:
             return result
         scope = f"{session.project_id}:{session.tree_id}:{session.server_id}"
-        key = f"hover:{uri}:{position.get('line')}:{position.get('character')}"
+        key = self._hover_key(uri, position)
+        workspace_revision = self.documentation_revision(session)
         digest = hashlib.sha256(repr(restore_protocol_text(result)).encode("utf-8")).hexdigest()
         state = session.hover_contexts.get(key)
-        if state and (state["version"] != version or state["digest"] != digest):
+        if state and (state["version"] != version or state["digest"] != digest
+                      or state["workspace_revision"] != workspace_revision):
             session.hover_contexts.pop(key, None)
             task = session.localization_tasks.pop(key, None)
             if task:
                 task.cancel()
             state = None
-        if state and (not retry or state["status"] == "pending"):
+        if state and (state["status"] == "pending" or not retry and (not refresh or state["status"] == "ready")):
             session.hover_contexts.move_to_end(key)
             return copy.deepcopy(state["result"])
         output = await localize_result(self.documentation_translator, "textDocument/hover", result,
             scope=scope, hover_mode="background", hover_retry=retry)
         state = {"uri": uri, "version": version, "digest": digest, "result": output,
                  "status": (output.get("documentation_translation") or {}).get("status"),
-                 "generation": self._generation}
+                 "generation": self._generation, "workspace_revision": workspace_revision}
         session.hover_contexts[key] = state
         session.hover_contexts.move_to_end(key)
         while len(session.hover_contexts) > MAX_HOVER_CONTEXTS:
@@ -1226,17 +1522,28 @@ class LspManager:
         if state["status"] != "pending":
             return output
 
+        progressive = (output.get("documentation_translation") or {}).get("progressive") is True
+
+        def update(translated):
+            if (not session.alive or self._generation != state["generation"]
+                    or session.documents.get(uri) != version or session.hover_contexts.get(key) is not state
+                    or self.documentation_revision(session) != workspace_revision
+                    or state["status"] != "pending" or translated == state["result"]):
+                return
+            metadata = translated.get("documentation_translation") or {}
+            state["result"] = translated
+            state["status"] = metadata.get("status")
+            progress = {field: metadata[field] for field in ("progressive", "translated_parts", "total_parts")
+                        if field in metadata} if progressive else {}
+            self._publish(session, {"jsonrpc": "2.0", "method": "code-agent/documentationUpdated", "params": {
+                "uri": uri, "version": version, "position": dict(position), "status": state["status"], **progress}})
+
         async def finished():
             try:
                 translated = await localize_result(self.documentation_translator, "textDocument/hover", result,
-                    scope=scope, hover_mode="wait")
-                if (not session.alive or self._generation != state["generation"]
-                        or session.documents.get(uri) != version or session.hover_contexts.get(key) is not state):
-                    return
-                state["result"] = translated
-                state["status"] = (translated.get("documentation_translation") or {}).get("status")
-                self._publish(session, {"jsonrpc": "2.0", "method": "code-agent/documentationUpdated", "params": {
-                    "uri": uri, "version": version, "position": dict(position), "status": state["status"]}})
+                    scope=scope, hover_mode="wait", hover_progress=update if progressive else None,
+                    hover_retry=retry if progressive else False)
+                update(translated)
             finally:
                 if session.localization_tasks.get(key) is asyncio.current_task():
                     session.localization_tasks.pop(key, None)
@@ -1257,9 +1564,12 @@ class LspManager:
         method = message.get("method")
         params = message.get("params")
         hover_retry = False
+        hover_cached = False
         if method == "textDocument/hover" and isinstance(params, dict):
             hover_retry = params.get("codeAgentRetryTranslation") is True
-            params = {key: value for key, value in params.items() if key != "codeAgentRetryTranslation"}
+            hover_cached = params.get("codeAgentCachedHover") is True
+            params = {key: value for key, value in params.items()
+                      if key not in ("codeAgentRetryTranslation", "codeAgentCachedHover")}
         if not isinstance(method, str) or not method:
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32600, "message": "缺少 method"}}
         if method in ("initialize", "shutdown", "exit"):
@@ -1316,6 +1626,15 @@ class LspManager:
         }.get(method)
         if unsupported and not session.supports(unsupported):
             return {"jsonrpc": "2.0", "id": rid, "result": None}
+        if hover_cached and not hover_retry:
+            position = params.get("position")
+            result = self.documentation_prewarm.lookup(session, uri, position)
+            if result is not None:
+                result = await self._foreground_hover(session, result, uri, session.documents[uri], position,
+                                                      refresh=True)
+            else:
+                result = self._cached_hover(session, uri, position)
+            return {"jsonrpc": "2.0", "id": rid, "result": result}
         if method in ("textDocument/semanticTokens/full", "textDocument/semanticTokens/range"):
             semantic = session.capabilities.get("semanticTokensProvider")
             mode = "range" if method.endswith("/range") else "full"
@@ -1340,6 +1659,10 @@ class LspManager:
                 local_completion_resolve = not (isinstance(provider, dict) and provider.get("resolveProvider"))
         version = session.documents.get(uri) if uri else None
         params = restore_protocol_text(params)
+        hover_position = params.get("position") if method == "textDocument/hover" and isinstance(params, dict) else None
+        hover_revision = self.documentation_revision(session) if isinstance(hover_position, dict) and uri else None
+        hover_snapshot = self.documentation_prewarm.snapshot(session, uri) if hover_revision is not None else None
+        cached_hover = self.documentation_prewarm.lookup(session, uri, hover_position) if hover_snapshot else None
         actual_id: int | None = None
 
         def assigned(value: int) -> None:
@@ -1349,10 +1672,17 @@ class LspManager:
                 on_request_id(value)
 
         try:
-            result = (copy.deepcopy(params) if local_completion_resolve else
-                      await self.request(session, method, params, timeout=timeout, on_request_id=assigned))
-            if uri and session.documents.get(uri) != version:
+            if cached_hover is not None:
+                result = cached_hover
+                session.touch()
+            else:
+                result = (copy.deepcopy(params) if local_completion_resolve else
+                          await self.request(session, method, params, timeout=timeout, on_request_id=assigned))
+            if uri and (session.documents.get(uri) != version or hover_revision is not None
+                        and self.documentation_revision(session) != hover_revision):
                 return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32801, "message": "请求期间文档已变化"}}
+            if hover_snapshot is not None and cached_hover is None:
+                self.documentation_prewarm.remember(session, uri, hover_position, result, snapshot=hover_snapshot)
             if method == "textDocument/rename" and result is not None:
                 result = self._check_workspace_edit(session, result)
                 await self._check_java_type_rename(session, params, result, timeout, on_request_id=assigned)
@@ -1381,7 +1711,8 @@ class LspManager:
                                            completion_timeout=(max(0.0, min(COMPLETION_DOCUMENTATION_BUDGET,
                                                timeout - (time.monotonic() - started)))
                                                if method == "completionItem/resolve" else None))
-            if uri and session.documents.get(uri) != version:
+            if uri and (session.documents.get(uri) != version or hover_revision is not None
+                        and self.documentation_revision(session) != hover_revision):
                 return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32801, "message": "翻译期间文档已变化"}}
             if completion_ticket is not None and (not session.alive
                     or session.completion_contexts.get(completion_ticket) is not completion_context):
@@ -1505,16 +1836,32 @@ class LspManager:
     # ------------------------------------------------------------------
     def _on_notification(self, session: LspSession, message: dict) -> None:
         method = message.get("method")
+        if session.java_ready is not None and method == "language/status":
+            params = message.get("params")
+            if isinstance(params, dict) and params.get("type") == "ServiceReady":
+                session.java_ready.set()
+        if session.server_id == "jdtls" and method == "language/eventNotification":
+            params = message.get("params")
+            key = (session.project_id, session.tree_id)
+            if (isinstance(params, dict) and params.get("type") in ("ClasspathUpdated", 100)
+                    and key in self._documentation_inventories and self._sessions.get(session.key) is session):
+                self.refresh_documentation({"id": session.project_id, "root_path": str(session.root)},
+                                           tree_id=session.tree_id)
         if method == "textDocument/publishDiagnostics":
-            if not self._store_diagnostics(session, message.get("params") or {}):
+            params = message.get("params") or {}
+            uri = params.get("uri") if isinstance(params, dict) else None
+            if isinstance(uri, str) and session.uri_index.get(normalize_uri(uri), uri) in session.background_documents:
+                return  # Temporary documentation opens do not replace editor diagnostics.
+            if not self._store_diagnostics(session, params):
                 return
-            params = message["params"]
             message = {**message, "params": {**params, "uri": self._document_uri(session, params["uri"])}}
         if method not in ("textDocument/publishDiagnostics", "$/progress", "window/showMessage", "window/logMessage", "code-agent/reviewEdit"):
             self._publish(session, message)
             return
         # Keep the stdio reader synchronous and responsive to cancellation.
         # Only the latest notification for a document/progress token may win.
+        if session.background_only and not session.listeners:
+            return
         params = message.get("params") or {}
         uri = params.get("uri")
         key = f"{method}:{uri or params.get('token', '')}"

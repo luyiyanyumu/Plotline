@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {rankedModels,reasoningSelection,selectionName} from '../src/lib/modelDirectory.js'
+import {providerName,rankedModels,reasoningSelection,selectionName} from '../src/lib/modelDirectory.js'
 
 test('model search keeps provider groups, ranks prefixes and supports ordered fuzzy names',()=>{
   const groups=[{id:'a',name:'A',models:[{id:'1',name:'Custom DeepSeek'},{id:'2',name:'DeepSeek Chat'},{id:'3',name:'Other'}]},
@@ -12,6 +12,9 @@ test('model search keeps provider groups, ranks prefixes and supports ordered fu
 })
 
 test('deleted provider/model keeps the saved model ID without choosing another catalog entry',()=>{
+  assert.equal(providerName({groups:[{id:'a',name:'My provider'}],current:{provider:'a'}}),'My provider')
+  assert.equal(providerName({groups:[],current:{provider:'removed'}}),'removed')
+  assert.equal(providerName(null),'选择提供方')
   assert.equal(selectionName({groups:[],current:{provider:'removed',model:'my-saved-model'}}),'my-saved-model')
   assert.equal(selectionName({groups:[{id:'a',models:[{id:'x',name:'Friendly name'}]}],current:{provider:'a',model:'x'}}),'Friendly name')
   assert.equal(selectionName(null),'选择模型')

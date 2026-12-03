@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 
 // Real Vue/Monaco/Chrome, with all API and language sockets replaced by fixtures.
-const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const base = process.argv[2] || 'http://127.0.0.1:5186', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || fileURLToPath(new URL('../.tmp/intellij-ide', import.meta.url)))
 fs.mkdirSync(output, { recursive: true })
@@ -19,7 +19,7 @@ const hash = text => createHash('sha1').update(text).digest('hex')
 for (const file of disks.values()) file.sha1 = hash(file.text)
 const inventory = () => [...disks].map(([filename, file]) => ({ path: filename, name: filename, size: file.text.length }))
 const file = filename => disks.has(filename) ? { ...disks.get(filename), path: filename, lang: 'python', uri: `file:///${project.root_path}/${filename}`, editable: true, secret: false, start_line: 1, end_line: disks.get(filename).text.split('\n').length, total_lines: disks.get(filename).text.split('\n').length } : null
-const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await (pw.default || pw).chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 let page, failure
 try {
   const context = await browser.newContext({ viewport: { width: 1600, height: 1050 }, serviceWorkers: 'block', permissions: ['clipboard-read', 'clipboard-write'] })

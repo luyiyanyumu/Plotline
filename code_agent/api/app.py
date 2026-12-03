@@ -23,6 +23,7 @@ import contextlib
 import logging
 import os
 import shutil
+import stat
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -190,8 +191,8 @@ def build_registry(
     for tool in build_job_tools():
         reg.register(tool)
     # M51 读图（对齐 dsh-tool-fs 的 read_image）：把图片附到下一次模型请求。
-    # 是否真的发出去由 CODE_AGENT_VISION 决定（默认关——默认 provider 是 deepseek，
-    # 其 chat 接口不吃 image_url 块）；没开时工具会如实说明"像素没有发出去"。
+    # 已知视觉模型自动启用图片输入，CODE_AGENT_VISION 可显式覆盖。
+    # 未启用时工具明确说明没有发送像素，不把文件信息冒充识图结果。
     from code_agent.tools.builtin.image_tools import build_image_tools
 
     for tool in build_image_tools():
@@ -278,6 +279,25 @@ def _clean_code_context(body: dict[str, Any]) -> dict[str, Any] | None:
 
 #: 附件上限（原始字节数）。base64 传输会膨胀 ~33%，30MB 原文对应 ~40MB 请求体
 MAX_UPLOAD_BYTES = 30 * 1024 * 1024
+MAX_UPLOAD_NAME_ATTEMPTS = 1000
+
+
+def _session_uploads_directory(workspace: Path, *, create: bool = False) -> Path | None:
+    """Use only the workspace's own uploads directory, including on Windows."""
+    uploads = workspace / "uploads"
+    try:
+        if create:
+            uploads.mkdir(exist_ok=True)
+        info = uploads.lstat()
+    except FileNotFoundError as exc:
+        if not create:
+            return None
+        raise HTTPException(status_code=409, detail="会话工作区已不存在") from exc
+    except OSError as exc:
+        raise HTTPException(status_code=409, detail="会话附件目录不可用") from exc
+    if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise HTTPException(status_code=409, detail="会话附件目录必须是工作区内的普通目录")
+    return uploads
 
 
 def _clean_web_flag(body: dict[str, Any]) -> bool | None:
@@ -388,18 +408,19 @@ def create_app(provider_name: str | None = None) -> FastAPI:
             await app.state.ide_runtime.aclose()
             await app.state.ide_debug.close()
             change_reviews.close()
+            if watch_task is not None:
+                watch_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await watch_task
             lsp_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await lsp_task
             with contextlib.suppress(Exception):
                 await lsp_manager.stop_all()
-            if watch_task is not None:
-                watch_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await watch_task
             await scheduler.stop()
             await code_intel.aclose()
             await mcp.stop_all()
+            await app.state.inline_completion.aclose()
             await router.aclose()
             await knowledge.aclose()
 
@@ -589,6 +610,16 @@ def create_app(provider_name: str | None = None) -> FastAPI:
                 changed = await code_intel.watch_once(within_s=within)
                 if changed:
                     logger.info("代码模式索引已随磁盘更新：%s", ", ".join(changed))
+                for pid in changed:
+                    project = projects_repo.get(pid)
+                    if project is not None:
+                        lsp_manager.refresh_documentation(project, tree_id="main")
+                # An environment install can change resolved dependencies
+                # without touching any indexed source file.
+                for pid in code_intel.recent_projects(within_s=within)[:3]:
+                    if pid not in changed and (project := projects_repo.get(pid)) is not None:
+                        lsp_manager.refresh_documentation(project, tree_id="main", check_only=True)
+                lsp_manager.check_active_documentation()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 —— watcher 绝不能因单次异常退出
@@ -840,16 +871,17 @@ def create_app(provider_name: str | None = None) -> FastAPI:
         }
 
     @app.put("/api/v1/settings/permission")
-    def put_permission_settings(
+    async def put_permission_settings(
         body: dict[str, Any], user: CurrentUser = Depends(get_current_user)
     ) -> dict:
-        """保存默认权限档位（admin）。只影响**新建**会话，存量会话各自记着自己的档位。"""
+        """保存默认档位；完全权限同时应用到当前账号的已有会话。"""
         require_admin(user)
         try:
-            settings.save_permission_mode(str(body.get("mode") or ""))
+            mode = settings.save_permission_mode(str(body.get("mode") or ""))
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return get_permission_settings(user)
+        updated = manager.apply_permission_mode(user.user_id, mode) if mode == "full-access" else 0
+        return {**get_permission_settings(user), "updated_sessions": updated}
 
     # ------------------------------------------------------------------
     # model profiles（M14：多 provider 档案，一键切换）
@@ -1100,19 +1132,15 @@ def create_app(provider_name: str | None = None) -> FastAPI:
 
     @app.get("/api/v1/web")
     def web_capability(user: CurrentUser = Depends(get_current_user)) -> dict:
-        """联网能力探测（M19）：前端据此决定「联网」开关能不能点、不能点为什么。
-
-        只报"当前配置能不能用"，不泄露 key（`api_key` 只用来判断有没有）。
-        """
+        """报告当前联网检索路径，无需真实请求，也不返回检索凭据。"""
         from code_agent.web import availability
 
         info = availability()
         return {
             **info,
             "tools": ["web_search", "web_fetch"],
-            "how_to": "检索走 DeepSeek 的 Anthropic 兼容 Messages 接口 + 原生 web_search 工具；"
-                      "端点用 CODE_AGENT_SEARCH_BASE_URL / config.json 的 search.base_url 配置，"
-                      "官方端点可复用模型设置中的官方 DeepSeek 连接；其他端点需要独立检索密钥。",
+            "how_to": "开启联网后，可使用内置工具搜索和抓取公开网页。优先使用独立配置的 DeepSeek 原生检索，"
+                      "缺少可用的原生检索配置或接口不支持时，改用内置 Bing 搜索。",
         }
 
     @app.post("/api/v1/sessions/{session_id}/web")
@@ -1242,6 +1270,14 @@ def create_app(provider_name: str | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         name = _safe_filename(str(body.get("name") or "attachment.bin"))
+        if os.name == "nt":
+            name = name.rstrip(".") or "attachment.bin"
+            is_reserved = getattr(os.path, "isreserved", None)
+            reserved = is_reserved(name) if is_reserved is not None else Path(name).is_reserved()
+            if reserved:
+                name = "attachment.bin"
+        elif name in {".", ".."}:
+            name = "attachment.bin"
         raw_b64 = str(body.get("content_b64") or "")
         try:
             data = base64.b64decode(raw_b64, validate=True)
@@ -1255,19 +1291,29 @@ def create_app(provider_name: str | None = None) -> FastAPI:
                 detail=f"附件超过 {MAX_UPLOAD_BYTES // (1024 * 1024)}MB 上限",
             )
 
-        uploads = runtime.workspace / "uploads"
-        uploads.mkdir(parents=True, exist_ok=True)
-        dest = uploads / name
-        if dest.exists():
-            # 同名不覆盖：加序号，避免两次上传互相吞掉
-            stem, dot, ext = name.partition(".")
-            for i in range(1, 1000):
-                cand = uploads / (f"{stem}-{i}{dot}{ext}" if dot else f"{name}-{i}")
-                if not cand.exists():
-                    dest = cand
-                    break
-        dest.write_bytes(data)
-        return {"name": dest.name, "path": f"uploads/{dest.name}", "size": len(data)}
+        uploads = _session_uploads_directory(runtime.workspace, create=True)
+        assert uploads is not None
+        stem, dot, ext = name.partition(".")
+        for i in range(MAX_UPLOAD_NAME_ATTEMPTS):
+            dest = uploads / (f"{stem}-{i}{dot}{ext}" if i else name)
+            try:
+                stream = dest.open("xb")
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                # Windows can report an occupied directory name as a permission error.
+                if isinstance(exc, PermissionError) and os.path.lexists(dest):
+                    continue
+                raise HTTPException(status_code=409, detail="无法创建会话附件") from exc
+            try:
+                with stream:
+                    stream.write(data)
+            except OSError as exc:
+                with contextlib.suppress(OSError):
+                    dest.unlink()
+                raise HTTPException(status_code=409, detail="无法保存会话附件") from exc
+            return {"name": dest.name, "path": f"uploads/{dest.name}", "size": len(data)}
+        raise HTTPException(status_code=409, detail="同名附件过多，请更改文件名后重试")
 
     @app.get("/api/v1/sessions/{session_id}/files")
     def list_session_files(
@@ -1278,14 +1324,21 @@ def create_app(provider_name: str | None = None) -> FastAPI:
             runtime = manager.get_runtime(session_id, user.user_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        root = runtime.workspace / "uploads"
-        if not root.exists():
+        root = _session_uploads_directory(runtime.workspace)
+        if root is None:
             return []
-        out = []
-        for f in sorted(root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-            if f.is_file():
-                out.append({"name": f.name, "path": f"uploads/{f.name}", "size": f.stat().st_size})
-        return out
+        files = []
+        for path in root.iterdir():
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                files.append((path.name, info))
+        return [
+            {"name": name, "path": f"uploads/{name}", "size": info.st_size}
+            for name, info in sorted(files, key=lambda file: file[1].st_mtime, reverse=True)
+        ]
     @app.get("/api/v1/sessions/{session_id}/approvals/pending")
     def pending_session_approval(
         session_id: str, user: CurrentUser = Depends(get_current_user)

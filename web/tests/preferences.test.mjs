@@ -42,6 +42,19 @@ test('preferences load validated values, persist updates and reset only requeste
   assert.equal(s.attributes.get('data-theme'), 'light')
 })
 
+test('AI inline completion is opt-in, boolean-only and persists independently of editor display', async t => {
+  const s = await setup(t)
+  assert.equal(s.preferences.editorAiCompletion, false)
+  assert.equal(s.updatePreference('editorAiCompletion', 'true'), false)
+  assert.equal(s.updatePreference('editorAiCompletion', true), true)
+  assert.equal(JSON.parse(s.values.get(s.PREFERENCE_STORAGE_KEY)).editorAiCompletion, true)
+  assert.equal(s.updatePreference('editorFontSize', 18), true)
+  assert.equal(s.preferences.editorAiCompletion, true)
+  assert.equal(s.resetPreferences(['editorAiCompletion']), true)
+  assert.equal(s.preferences.editorAiCompletion, false)
+  assert.equal(s.preferences.editorFontSize, 18)
+})
+
 test('invalid values and failed persistence never apply unpersisted controls', async t => {
   const s = await setup(t)
   for (const [key, value] of [['editorFontSize', 25], ['editorFontSize', 14.5], ['editorMinimap', 'false'], ['permissionMode', 'full-access'], ['theme', '__proto__'], ['defaultView', 'chat']]) {

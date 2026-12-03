@@ -83,6 +83,29 @@ def test_meta_reports_map_feature(client):
     assert body["features"]["feature_map"] is True
 
 
+def test_filesystem_watcher_refreshes_hover_for_indexed_projects(app, repo, monkeypatch):
+    monkeypatch.setenv("CODE_AGENT_CODE_WATCH", "1")
+    monkeypatch.setenv("CODE_AGENT_CODE_WATCH_INTERVAL", "0.02")
+    indexed_batches: list[list[str]] = []
+    refreshed: list[tuple[str, str]] = []
+    scheduled = Event()
+
+    async def watch_once(*, within_s):
+        return indexed_batches.pop() if indexed_batches else []
+
+    def refresh_documentation(project, *, tree_id, check_only=False):
+        refreshed.append((project["id"], tree_id))
+        scheduled.set()
+
+    monkeypatch.setattr(app.state.code_intel, "watch_once", watch_once)
+    monkeypatch.setattr(app.state.lsp, "refresh_documentation", refresh_documentation, raising=False)
+    with TestClient(app) as client:
+        pid = _open(client, _login(client), repo)
+        indexed_batches.append(["removed-project", pid])
+        assert scheduled.wait(5), "the watcher must schedule hover refresh after indexing"
+    assert refreshed == [(pid, "main")]
+
+
 def test_index_requires_scan_then_map_has_content(client, repo):
     token = _login(client)
     pid = _open(client, token, repo)

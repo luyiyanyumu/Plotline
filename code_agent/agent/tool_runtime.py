@@ -24,14 +24,15 @@ from typing import Any
 
 from code_agent.context.externalize import externalize_result
 from code_agent.context.images import data_url, vision_enabled
+from code_agent.extensions.artifacts import ArtifactDeliveryResult
 from code_agent.models.approval import (
     APPROVAL_ARGUMENT,
-    approval_details,
+    MISPLACED_APPROVAL_MESSAGE,
+    execution_explanation,
     executable_arguments,
-    missing_approval_fields,
 )
 from code_agent.models.events import Event, EventType, ToolCall
-from code_agent.permissions.hooks import Decision, PermissionDenied
+from code_agent.permissions.hooks import ApprovalGrant, Decision, PermissionDenied
 from code_agent.tools.base import ToolContext, ToolError
 
 logger = logging.getLogger(__name__)
@@ -59,6 +60,7 @@ class ToolRuntimeMixin:
             extra["shells"] = self.shells
         if getattr(self, "_images", None) is not None:
             extra["images"] = self._images
+        extra["image_model"] = getattr(getattr(self, "provider", None), "model", None)
         return extra
 
     def _inject_pending_notes(self, messages: list[dict[str, Any]], ctx: ToolContext) -> None:
@@ -90,7 +92,12 @@ class ToolRuntimeMixin:
         if inbox is None or inbox.count == 0:
             return
         pending = inbox.take()
-        if not vision_enabled():
+        if not vision_enabled(ctx.extra.get("image_model")):
+            text = "[图片附件] 当前运行配置关闭了图像输入，待附加的图片字节没有发给模型。"
+            messages.append({"role": "user", "content": text, "_context_source": "auto"})
+            self._emit(ctx, EventType.user_message, {
+                "text": text, "attachments": [], "auto": True, "quiet": True, "kind": "image",
+            })
             return
         lines = [f"- {item.describe()}" for item in pending]
         notes = [f"- {item.note}" for item in pending if item.note]
@@ -167,8 +174,14 @@ class ToolRuntimeMixin:
                 await after()
 
     async def _execute_tool(self, tc: ToolCall, ctx: ToolContext) -> str:
-        """Availability → team contract → policy → approval → leased dispatch."""
-        explanation = approval_details(tc.arguments.get(APPROVAL_ARGUMENT))
+        """Availability → team contract → policy → explanation → approval → dispatch."""
+        if tc.name == APPROVAL_ARGUMENT:
+            return self._tool_error(tc, ToolError(MISPLACED_APPROVAL_MESSAGE))
+        try:
+            from code_agent.models.approval import require_execution_explanation
+            explanation = require_execution_explanation(tc.name, tc.arguments)
+        except ValueError as exc:
+            return self._tool_error(tc, ToolError(str(exc)))
         tc = tc.model_copy(update={"arguments": executable_arguments(tc.arguments)})
         try:
             tool = self.registry.get(tc.name)
@@ -196,28 +209,26 @@ class ToolRuntimeMixin:
         except Exception as exc:
             return self._tool_error(tc, exc)
         approved = False
+        manual_approval = False
         if policy.decision == Decision.deny:
             self._audit(tc, "denied")
             self._remember_failure(tc, policy.reason)
             return f"[permission denied] {policy.reason}"
         if policy.decision == Decision.need_approval:
-            missing = missing_approval_fields(explanation)
-            if missing and self.permissions.approver is not None:
-                return self._tool_error(tc, ToolError(
-                    "审批说明不完整：缺少 " + "、".join(missing) + "。"
-                    "本次操作尚未发起审批，也未执行。请在本次调用的 _approval 中补齐"
-                    "非空 purpose（针对当前任务的操作目的）和至少一条具体 effects"
-                    "（将检查或改变哪些文件、程序或服务，以及预期结果），然后重试；"
-                    "不要使用内部思考或推理流代替操作说明。"
-                ))
             self._emit(ctx, EventType.approval_request, {
                 "call_id": tc.id, "tool": tc.name, "arguments": tc.arguments,
-                "reason": policy.reason, **explanation,
+                "reason": policy.reason, "purpose": explanation["purpose"], "effects": explanation["effects"],
+                "purpose_source": explanation["source"],
             })
-            approved = await self.permissions.request_approval(
+            grant = await self.permissions.request_approval(
                 tc.name, tc.arguments, ctx, policy.reason,
                 purpose=explanation["purpose"], effects=explanation["effects"],
+                purpose_source=explanation["source"],
             )
+            approved = bool(grant)
+            # A full-access upgrade can resume a queued operation, but cannot
+            # grant single-use authority after that mode has been withdrawn.
+            manual_approval = approved and grant is not ApprovalGrant.full_access
             self._emit(ctx, EventType.approval_decided, {
                 "call_id": tc.id, "tool": tc.name, "approved": approved,
             })
@@ -231,14 +242,16 @@ class ToolRuntimeMixin:
         deadline = asyncio.timeout(None) if budget is not None else None
         try:
             result = await self._dispatch_tool_leased(
-                tc, ctx, approved=approved, deadline=deadline, timeout_budget=budget,
+                tc, ctx, approved=manual_approval, deadline=deadline, timeout_budget=budget,
             )
-            # Rich read/edit receipts are string subclasses; scheduling and
-            # completion decisions belong to the Harness, not those receipts.
-            result = str(result) if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
-            result = externalize_result(result, self.session_id, tc.id, tool=tc.name)
+            # The model receives text. File delivery metadata stays on the
+            # Python side so it can be attached to this call's public event.
+            text = str(result) if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
+            text = externalize_result(text, self.session_id, tc.id, tool=tc.name)
             self._audit(tc, "ok")
-            return result
+            if isinstance(result, ArtifactDeliveryResult):
+                return ArtifactDeliveryResult(text, result.artifacts)
+            return text
         except PermissionDenied as exc:
             self._audit(tc, "denied")
             self._remember_failure(tc, str(exc))

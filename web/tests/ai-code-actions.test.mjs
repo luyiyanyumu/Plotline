@@ -4,6 +4,7 @@ import test from 'node:test'
 import vm from 'node:vm'
 import { computed, effectScope, nextTick, reactive, ref, watch } from 'vue'
 import { buildToolCards, summarizeToolArgs } from '../src/composables/useAgentSession.js'
+import { useComposerAttachments } from '../src/composables/useComposerAttachments.js'
 import { eventTime, sessionPresentation, internalMessagePresentation, incompleteCompletion } from '../src/lib/sessionPresentation.js'
 import { teamNoticePresentation } from '../src/lib/agentTeam.js'
 import { PREFERENCE_DEFAULTS, shouldSendMessage } from '../src/lib/preferences.js'
@@ -13,8 +14,10 @@ async function setup(t) {
   const session = { timeline: ref([]), busy: ref(false), phase: ref(''), streamState: ref('open'), historyLoading: ref(false), historyError: ref(''), lastStopReason: ref('end_turn'), banner: ref(''), bannerDismissed: ref(false), recoveredThroughSeq: ref(0), submissionError: ref(''), streaming: ref(''), web: ref(false), usage: ref({ input: 0, output: 0, cached: 0 }), teamRevision: ref(0), teamChange: ref(null), refreshApproval: async () => calls.push(['refreshApproval']), load: async () => {}, send: async (...args) => { calls.push(args); return true } }
   const source = (await readFile(new URL('../src/components/code/AiPanel.vue', import.meta.url), 'utf8')).match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*\r?\n/gm, '')
   const preferences = reactive({ ...PREFERENCE_DEFAULTS })
-  const ctx = vm.createContext({ computed, nextTick, ref, usePreferences: () => ({ preferences }), shouldSendMessage, onBeforeUnmount: () => {}, watch: (...args) => scope.run(() => watch(...args)), useAgentSession: () => session, buildToolCards, summarizeToolArgs, eventTime, sessionPresentation, internalMessagePresentation, incompleteCompletion, teamNoticePresentation, defineProps: () => props, defineEmits: () => (name, payload) => events.push([name, payload]) })
-  scope.run(() => vm.runInContext(`${source}\nglobalThis.subject = { input, prepareAction, modelStatus, messages, send, canSend, includeContext, onComposerKeydown, composing, usageLabel, usageTitle, chooseAgent, approvalReadonly, fullToolArgs }`, ctx))
+  // AiPanel exposes the active composer to the workbench.
+  const ctx = vm.createContext({ computed, nextTick, ref, usePreferences: () => ({ preferences }), shouldSendMessage, onBeforeUnmount: () => {}, watch: (...args) => scope.run(() => watch(...args)), useAgentSession: () => session, useComposerAttachments, buildToolCards, summarizeToolArgs, eventTime, sessionPresentation, internalMessagePresentation, incompleteCompletion, teamNoticePresentation, defineProps: () => props, defineEmits: () => (name, payload) => events.push([name, payload]) })
+  ctx.defineExpose = () => {}
+  scope.run(() => vm.runInContext(`${source}\nglobalThis.subject = { input, prepareAction, modelStatus, messages, send, canSend, includeContext, onComposerKeydown, composing, cacheHitRate, usageTitle, chooseAgent, approvalReadonly, fullToolArgs }`, ctx))
   await nextTick(); t.after(() => scope.stop())
   return { s: ctx.subject, props, session, calls, events, preferences }
 }
@@ -101,13 +104,13 @@ test('team receipts show executor navigation, cached usage and reconnect refresh
   s.chooseAgent('s'); await nextTick()
   assert.deepEqual(calls.at(-1), ['refreshApproval'])
   session.usage.value = { input: 1200, output: 300, cached: 100 }
-  assert.match(s.usageLabel.value, /会话累计输入 1,200.*缓存 100.*输出 300/)
+  assert.equal(s.cacheHitRate.value, '8.3%')
   assert.match(s.usageTitle.value, /未缓存输入 1,100/)
   assert.match(s.usageTitle.value, /缓存已包含在输入中，不额外相加/)
   session.lastExecutionUsage = ref({ usage: { input_tokens: 900348, output_tokens: 7000, cached_tokens: 880000 }, delta: {}, model_responses: 10, duration_seconds: 87.784 })
   session.usage.value = { input: 3012728, output: 44103, cached: 2889216 }
   assert.match(s.usageTitle.value, /最近执行：输入 900,348，输出 7,000，10 轮模型响应，87.8 秒/)
-  assert.match(s.usageLabel.value, /会话累计输入 3,012,728/)
+  assert.equal(s.cacheHitRate.value, '95.9%')
   session.teamChange.value = { project_id: 'p' }; session.teamRevision.value++
   await nextTick()
   assert.deepEqual(events.at(-1), ['team-refresh', session.teamChange.value])

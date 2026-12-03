@@ -15,11 +15,11 @@ async function setup({ preferenceSaves = true, initialSection } = {}) {
   const context = vm.createContext({ computed, nextTick, ref, watch, SETTINGS_GROUPS, SETTINGS_SECTIONS, WORKSPACE_SHORTCUTS, searchSettings,
     defineAsyncComponent: loader => ({ loader }),
     defineProps: () => props, defineEmits: () => (...args) => visited.push(args),
-    useDialog: () => ({}), onMounted() {},
+    useDialog: () => ({}), onMounted() {}, onBeforeUnmount() {},
     usePreferences: () => ({ preferences: { ...PREFERENCE_DEFAULTS }, storageError: ref(''), updatePreference: (...args) => { changes.push(args); return preferenceSaves }, resetPreferences: keys => { changes.push(keys); return true } }),
-    api: { tools: async () => { requests.push('tools'); return { tools: [], mcp: [], plugins: [], packs: [] } }, health: async () => { requests.push('health'); return { ok: true, version: 'fixture' } } },
+    api: { tools: async () => { requests.push('tools'); return { tools: [], mcp: [], plugins: [], packs: [] } }, health: async () => { requests.push('health'); return { ok: true, version: 'fixture' } }, settings: { agentTeam: async () => { requests.push('team'); return { max_depth: 3, max_parallel: 4 } }, agentTeamBudgets: async () => { requests.push('budgets'); return { task_tokens: 0, task_seconds: 0, team_tokens: 0, team_seconds: 0 } } } },
   })
-  vm.runInContext(`${script}\n;globalThis.s = { activeSection, currentGroup, currentTabs, groupSelections, selectGroup, navigateTabs, sectionPath, searchQuery, selectSection, contentPane, modelsVisited, modelPanel, modelAnchor, teamForm, setPreference, preferenceNotice, extensionsVisited, toolsPanel, resourceViews, visitedResources, resourcePanels }`, context)
+  vm.runInContext(`${script}\n;globalThis.s = { activeSection, currentGroup, groupSelections, selectGroup, navigateCategories, navigation, sectionPath, searchQuery, selectSection, contentPane, modelsVisited, permissionsVisited, modelPanel, modelAnchor, teamForm, setPreference, preferenceNotice, extensionsVisited, toolsPanel, resourceViews, visitedResources, resourcePanels, windowPanel, searchInput, syncWindow, windowKeyboard, cancelWindow, searchKeyboard }`, context)
   return { s: context.s, requests, visited, changes, source, props }
 }
 
@@ -59,23 +59,68 @@ test('eight groups retain the last subsection and accept legacy links without lo
   assert.equal(visited.at(-1)[1], 'usage', 'storage and old links keep stable leaf IDs')
 })
 
-test('subsection keyboard navigation wraps, focuses the selected tab and supports Home/End', async () => {
+test('category navigation wraps through visible entries and skips collapsed subcategories', async () => {
   const { s } = await setup()
   const focused = []
-  s.contentPane.value = { querySelector: selector => ({ focus: () => focused.push(selector) }) }
+  const items = ['workspace', 'general', 'editor', 'hidden-subcategory', 'models'].map(id => ({ id, getClientRects: () => id === 'hidden-subcategory' ? [] : [{}], focus: () => focused.push(id) }))
+  s.navigation.value = { querySelectorAll: () => items }
   let prevented = 0
-  const key = async key => s.navigateTabs({ key, preventDefault: () => prevented++ })
-  await key('ArrowLeft')
-  assert.equal(s.activeSection.value, 'shortcuts')
-  await key('ArrowRight')
-  assert.equal(s.activeSection.value, 'general')
-  await key('End')
-  assert.equal(s.activeSection.value, 'shortcuts')
-  await key('Home')
-  assert.equal(s.activeSection.value, 'general')
-  await key('Tab')
+  const key = (key, index = 0) => s.navigateCategories({ key, target: items[index], preventDefault: () => prevented++ })
+  key('ArrowUp'); key('ArrowDown', 2); key('End'); key('Home'); key('Tab')
   assert.equal(prevented, 4)
-  assert.equal(focused.at(-1), '[id="settings-tab-general"]')
+  assert.deepEqual(focused, ['models', 'models', 'models', 'workspace'])
+  assert.equal(s.activeSection.value, 'general', 'navigation focuses without making an expensive request until activation')
+})
+
+test('settings native window opens once and synchronously closes before returning to the editor', async () => {
+  const { s, props, visited } = await setup()
+  const events = []
+  const panel = { open: false, showModal() { this.open = true; events.push('open') }, close() { this.open = false; events.push('close') } }
+  s.windowPanel.value = panel
+  s.searchInput.value = { focus: () => events.push('search') }
+  await s.syncWindow(); await s.syncWindow()
+  assert.deepEqual(events, ['open', 'search'])
+  props.visible = false
+  const closing = s.syncWindow()
+  assert.equal(panel.open, false, 'underlying workspace must no longer be inert when App restores focus')
+  await closing
+  s.cancelWindow({ preventDefault() {} })
+  assert.equal(visited.at(-1)[0], 'close')
+})
+
+test('search keyboard supports first-result opening, local shortcuts, clearing and IME composition', async () => {
+  const { s, visited } = await setup()
+  let focused = 0, prevented = 0
+  s.searchInput.value = { focus: () => focused++, select() {} }
+  const event = (key, extra = {}) => ({ key, preventDefault: () => prevented++, ...extra })
+  s.searchQuery.value = '字体'
+  s.searchKeyboard(event('Enter', { isComposing: true }))
+  assert.equal(s.activeSection.value, 'general')
+  s.searchKeyboard(event('Enter')); await nextTick()
+  assert.equal(s.activeSection.value, 'editor')
+  s.searchQuery.value = '不存在的搜索'
+  s.searchKeyboard(event('Escape'))
+  assert.equal(s.searchQuery.value, '')
+  assert.equal(visited.some(([name]) => name === 'close'), false)
+  s.windowKeyboard(event('f', { ctrlKey: true }))
+  assert.equal(focused, 1)
+  assert.equal(prevented, 3)
+  s.cancelWindow(event('Escape'))
+  assert.equal(visited.at(-1)[0], 'close')
+})
+
+test('opening local preferences defers server configuration until its category is visited', async () => {
+  const { s, requests } = await setup()
+  await s.selectSection('appearance')
+  await s.selectSection('editor')
+  assert.equal(s.permissionsVisited.value, false)
+  assert.deepEqual(requests, [])
+  await s.selectSection('agents'); await nextTick()
+  assert.deepEqual(requests, ['team', 'budgets'])
+  await s.selectSection('general'); await s.selectSection('agents')
+  assert.deepEqual(requests, ['team', 'budgets'], 'returning to category preserves the current forms')
+  await s.selectSection('permissions')
+  assert.equal(s.permissionsVisited.value, true)
 })
 
 test('switching categories and search results preserves unsaved model and collaboration drafts', async () => {
@@ -210,6 +255,7 @@ test('rapid resource switching and repeated activation cannot run stale or overl
 
 test('settings view compiles and every search destination points to an existing control', async () => {
   const { source, s } = await setup()
+  const general = await readFile(new URL('../src/components/settings/GeneralSettings.vue', import.meta.url), 'utf8')
   const execution = await readFile(new URL('../src/components/settings/ExecutionSettings.vue', import.meta.url), 'utf8')
   const tools = await readFile(new URL('../src/views/ToolsView.vue', import.meta.url), 'utf8')
   const models = await readFile(new URL('../src/components/settings/ModelProviders.vue', import.meta.url), 'utf8')
@@ -233,12 +279,14 @@ test('settings view compiles and every search destination points to an existing 
     } else if (item.section === 'models') {
       assert.ok(models.includes(`id="${item.anchor}"`), item.anchor)
       assert.match(source, /modelPanel\.value\?\.focusField\(anchor\)/)
+    } else if (item.section === 'general') {
+      assert.ok(general.includes(`id="${item.anchor}"`), item.anchor)
     } else assert.ok(source.includes(`id="${item.anchor}"`), item.anchor)
   }
   assert.doesNotMatch(source, /emit\('navigate'/, 'settings destinations stay inside the settings panel')
   assert.match(source, /v-if="visitedResources\.has\(resourceSection\)"/)
   assert.match(source, /v-show="activeSection === resourceSection"/)
-  assert.match(source, /aria-label="返回代码工作区"/)
+  assert.match(source, /aria-label="关闭设置"/)
 })
 
 

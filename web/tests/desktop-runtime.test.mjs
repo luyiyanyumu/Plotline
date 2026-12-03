@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createDesktopBridge, createWorkbenchLeaveGuard } from '../src/lib/desktopRuntime.js'
+import { createDesktopBridge, createWorkbenchLeaveGuard, localBrowserAddress } from '../src/lib/desktopRuntime.js'
 
 function setup() {
   const messages = [], listeners = new Set()
@@ -11,6 +11,15 @@ function setup() {
   const bridge = createDesktopBridge(host)
   return { host, bridge, messages, listeners, respond: value => Promise.all([...listeners].map(listener => listener({ data: value }))) }
 }
+
+test('the external browser link accepts local web services without credentials', () => {
+  assert.equal(localBrowserAddress(' http://127.0.0.1:18070/odoo '), 'http://127.0.0.1:18070/odoo')
+  assert.equal(localBrowserAddress('https://localhost:8443/web/login'), 'https://localhost:8443/web/login')
+  assert.equal(localBrowserAddress('http://[::1]:18070/odoo'), 'http://[::1]:18070/odoo')
+  for (const input of ['https://example.invalid/', 'file:///C:/ERP/index.html', 'http://user@localhost:18070/odoo']) {
+    assert.equal(localBrowserAddress(input), '', input)
+  }
+})
 
 test('desktop requests correlate real responses and never send native credentials', async t => {
   const s = setup(); t.after(() => s.bridge.dispose())
@@ -143,4 +152,31 @@ test('window actions keep request correlation and close permission stays with th
   assert.equal(guarded, 1)
   assert.equal(s.messages.at(-1).method, 'close-response')
   assert.equal(s.messages.at(-1).params.allow, false)
+})
+
+test('native menu focus is a capability-gated event, with no RPC, replay or stale subscribers', async () => {
+  const s = setup()
+  let focused = 0
+  const focus = () => { focused++ }
+  const release = s.bridge.subscribeMenuFocus(focus)
+  const event = { channel: 'code-agent-desktop', event: 'focus-menubar' }
+  await s.respond(event)
+  assert.equal(focused, 0, 'older native hosts keep their own menu behavior')
+  s.host.__CODE_AGENT_DESKTOP__.integratedTitlebar = true
+  await s.respond({ ...event, channel: 'other' })
+  assert.equal(focused, 0)
+  s.bridge.subscribeMenuFocus(focus)
+  await s.respond(event)
+  assert.equal(focused, 1, 'registering the same callback does not duplicate focus')
+  assert.equal(s.messages.length, 0, 'focusing the web menu never calls a native window action')
+  release()
+  await s.respond(event)
+  assert.equal(focused, 1)
+  s.bridge.subscribeMenuFocus(focus)
+  assert.equal(focused, 1, 'menu focus is not replayed to a newly mounted view')
+  s.bridge.dispose()
+  s.bridge.connect()
+  await s.respond(event)
+  assert.equal(focused, 1, 'disposed views do not receive future native focus events')
+  s.bridge.dispose()
 })

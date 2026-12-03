@@ -43,6 +43,15 @@ def results(messages):
     return [str(m.get("content") or "") for m in messages if m.get("role") == "tool"]
 
 
+def model_tool_call(name, arguments):
+    """Predeclared mock-model output, including its required public explanation."""
+    target = arguments.get("path") or arguments.get("command")
+    return OfflineProvider.tool_call_turn(name, {**arguments, "_approval": {
+        "purpose": f"使用 {name} 检查本测试的源码读取或局部更新。",
+        "effects": [f"操作测试工作区中的 {target}，取得该调用的实际回执。"],
+    }})
+
+
 @pytest.mark.parametrize("prompt", ["为当前文件添加中文注释", "实现 result 返回新值的功能", "修复 result 初始值错误"])
 def test_real_harness_keeps_middle_anchor_and_edit_receipt_for_all_editing_tasks(workspace, prompt):
     source = source_text()
@@ -60,8 +69,8 @@ def test_real_harness_keeps_middle_anchor_and_edit_receipt_for_all_editing_tasks
             return await super().chat(messages, tools)
 
     provider = Reader(script=[
-        OfflineProvider.tool_call_turn("read_file", {"path": "current.py"}),
-        OfflineProvider.tool_call_turn("edit_file", {"path": "current.py", "old_string": "result = 1", "new_string": "result = 2"}),
+        model_tool_call("read_file", {"path": "current.py"}),
+        model_tool_call("edit_file", {"path": "current.py", "old_string": "result = 1", "new_string": "result = 2"}),
         OfflineProvider.text_turn("已完成局部修改。"),
     ])
     loop = make_loop(workspace, provider)
@@ -83,11 +92,11 @@ def test_stable_large_read_without_small_native_snapshot_is_still_preserved(work
                 assert any(body.replace("\r\n", "\n") == source for body in results(messages))
             return await super().chat(messages, tools)
 
-    loop = make_loop(workspace, Reader(script=[OfflineProvider.tool_call_turn("read_file", {"path": "large.py"}), OfflineProvider.text_turn("已读完整源码")]))
+    loop = make_loop(workspace, Reader(script=[model_tool_call("read_file", {"path": "large.py"}), OfflineProvider.text_turn("已读完整源码")]))
     assert asyncio.run(loop.run("检查当前文件")).turns == 2
 
 
-def test_current_source_survives_automatic_segment_but_not_a_new_user_task(workspace):
+def test_current_source_survives_segment_but_new_task_clears_preservation_authority(workspace):
     source = source_text()
     (workspace / "current.py").write_text(source, encoding="utf8")
 
@@ -96,10 +105,12 @@ def test_current_source_survives_automatic_segment_but_not_a_new_user_task(works
             if self.calls == 1:
                 assert any(body.replace("\r\n", "\n") == source for body in results(messages))
             if self.calls == 2:
-                assert not any(body.replace("\r\n", "\n") == source for body in results(messages))
+                # Affordable transcript facts may remain verbatim. A new task
+                # must clear active source/version authority, not erase history.
+                assert not loop._source_context.receipts
             return await super().chat(messages, tools)
 
-    loop = make_loop(workspace, Reader(script=[OfflineProvider.tool_call_turn("read_file", {"path": "current.py"}),
+    loop = make_loop(workspace, Reader(script=[model_tool_call("read_file", {"path": "current.py"}),
                                               OfflineProvider.text_turn("继续完成"), OfflineProvider.text_turn("新任务")]), max_turns=1)
 
     async def scenario():
@@ -166,12 +177,12 @@ class ShellReader(Tool):
 
 def test_alternating_native_and_shell_reads_remind_without_blocking_tools_or_forcing_final(workspace):
     (workspace / "current.py").write_text("value = 1\n", encoding="utf8")
-    script = [OfflineProvider.tool_call_turn("read_file", {"path": "current.py"}),
-              OfflineProvider.tool_call_turn("bash", {"command": "cat current.py"}),
-              OfflineProvider.tool_call_turn("bash", {"command": "unknown-validation-command"}),
-              OfflineProvider.tool_call_turn("read_file", {"path": "./current.py"}),
-              OfflineProvider.tool_call_turn("bash", {"command": "sed -n '1,1p' current.py"}),
-              OfflineProvider.tool_call_turn("edit_file", {"path": "current.py", "old_string": "value = 1", "new_string": "value = 2"}),
+    script = [model_tool_call("read_file", {"path": "current.py"}),
+              model_tool_call("bash", {"command": "cat current.py"}),
+              model_tool_call("bash", {"command": "unknown-validation-command"}),
+              model_tool_call("read_file", {"path": "./current.py"}),
+              model_tool_call("bash", {"command": "sed -n '1,1p' current.py"}),
+              model_tool_call("edit_file", {"path": "current.py", "old_string": "value = 1", "new_string": "value = 2"}),
               OfflineProvider.text_turn("已完成")]
 
     class Reader(OfflineProvider):
@@ -185,7 +196,8 @@ def test_alternating_native_and_shell_reads_remind_without_blocking_tools_or_for
     result = asyncio.run(loop.run("实现功能并验证"))
     assert result.turns == 7 and result.text == "已完成"
     notices = [event for event in loop.transcript.replay(loop.session_id) if event.payload.get("kind") == "source_read_reminder"]
-    assert len(notices) == 1
+    assert notices and all(event.payload["delivered_to_model"] for event in notices)
+    assert len({event.payload["text"] for event in notices}) == len(notices)
     assert (workspace / "current.py").read_text(encoding="utf8") == "value = 2\n"
 
 

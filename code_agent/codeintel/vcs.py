@@ -54,6 +54,53 @@ def git_available() -> bool:
     return shutil.which("git") is not None
 
 
+def parse_status_v2(output: str) -> dict:
+    """Parse `status --porcelain=v2 --branch -z` without unquoting or trimming filenames."""
+    # Truncation must never make a partial filename look like a complete change.
+    if not output or not output.endswith("\0"):
+        raise ValueError("Git 状态输出不完整，请缩小仓库中的未跟踪文件范围后重试")
+    result = {"branch": "", "head": "", "head_sha": "", "detached": False,
+              "upstream": "", "ahead": 0, "behind": 0, "changes": [], "conflicts": []}
+    records = iter(output.split("\0"))
+    for record in records:
+        if not record:
+            continue
+        if record.startswith("# "):
+            name, _, value = record[2:].partition(" ")
+            if name == "branch.oid" and value != "(initial)":
+                result["head_sha"], result["head"] = value, value[:12]
+            elif name == "branch.head":
+                result["detached"] = value == "(detached)"
+                result["branch"] = "HEAD" if result["detached"] else value
+            elif name == "branch.upstream":
+                result["upstream"] = value
+            elif name == "branch.ab":
+                ahead, behind = value.split()
+                result["ahead"], result["behind"] = int(ahead[1:]), int(behind[1:])
+            continue
+        kind = record[0]
+        if kind in {"1", "2", "u"}:
+            fields = record.split(" ", {"1": 8, "2": 9, "u": 10}[kind])
+            if len(fields) != {"1": 9, "2": 10, "u": 11}[kind]:
+                raise ValueError("无法解析 Git 文件状态，请刷新后重试")
+            status, path = fields[1].replace(".", " ").strip(), fields[-1]
+            if kind == "2":
+                # Renames/copies carry a separate original-path record.
+                if not next(records, None):
+                    raise ValueError("Git 重命名状态输出不完整，请刷新后重试")
+            if kind == "u":
+                result["conflicts"].append(path)
+        elif kind == "?":
+            status, path = "??", record[2:]
+        else:
+            continue
+        result["changes"].append({"status": status, "path": path})
+    if not result["branch"]:
+        raise ValueError("Git 分支状态输出不完整，请刷新后重试")
+    result["dirty"] = bool(result["changes"])
+    return result
+
+
 #: 破坏性操作黑名单（正则）。这些命令**不提供接口**，也不在审批范围内：
 #: 它们能不可逆地破坏用户的东西，属于"平台不该提供这个按钮"。
 DENY_PATTERNS: tuple[tuple[str, str], ...] = (
@@ -120,13 +167,25 @@ async def run_git(
     )
     env = git_env(ssh_key)
     env.update(extra_env or {})
-    proc = await asyncio.create_subprocess_exec(
+    spawn = asyncio.ensure_future(asyncio.create_subprocess_exec(
         *argv,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
         env=env,
         creationflags=creationflags,
-    )
+        start_new_session=platform.system() != "Windows",
+    ))
+    try:
+        proc = await asyncio.shield(spawn)
+    except asyncio.CancelledError:
+        # Process creation can finish just after the request is cancelled. Keep
+        # ownership of that child and reap it instead of abandoning its handle.
+        with contextlib.suppress(OSError):
+            proc = await spawn
+            await _kill_tree(proc)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(proc.communicate(), timeout=KILL_GRACE)
+        raise
     chunks: list[bytes] = []
 
     async def _pump() -> None:
@@ -142,17 +201,29 @@ async def run_git(
 
     pump = asyncio.ensure_future(_pump())
     waiter = asyncio.ensure_future(proc.wait())
-    done, _ = await asyncio.wait({waiter}, timeout=timeout)
-    if waiter in done:
-        await waiter
-    else:
+
+    async def settle() -> None:
+        for task in (pump, waiter):
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=KILL_GRACE)
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    try:
+        done, _ = await asyncio.wait({waiter}, timeout=timeout)
+        if waiter in done:
+            await waiter
+        else:
+            await _kill_tree(proc)
+        await settle()
+    except asyncio.CancelledError:
+        # GCM/SSH helpers belong to this command's process tree. Aborting a GUI
+        # connection check must close them and finish both pipe/wait tasks.
         await _kill_tree(proc)
-    with contextlib.suppress(asyncio.TimeoutError):
-        await asyncio.wait_for(asyncio.shield(pump), timeout=KILL_GRACE)
-    if not pump.done():
-        pump.cancel()
-        with contextlib.suppress(BaseException):
-            await pump
+        await settle()
+        raise
     code = proc.returncode if proc.returncode is not None else -1
     text = b"".join(chunks).decode("utf-8", errors="replace")[:max_output]
     return code, text.strip()
@@ -172,7 +243,9 @@ async def _kill_tree(proc: asyncio.subprocess.Process) -> None:
         import signal
 
         with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            group = os.getpgid(proc.pid)
+            if group == proc.pid:
+                os.killpg(group, signal.SIGKILL)
     with contextlib.suppress(ProcessLookupError):
         proc.kill()
     with contextlib.suppress(asyncio.TimeoutError):

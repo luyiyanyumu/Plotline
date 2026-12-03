@@ -80,9 +80,9 @@ const roster=await(await fetch('/__approval-purpose/team')).json();const team=re
   const chatFixture = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="fixture"></div><script type="module">
 import{createApp,h,ref}from'${vuePath}';import Component from '/fixture-chat-purpose.js';import '/src/style.css';Component.__scopeId='${scopeId}';const approval=ref(${JSON.stringify(makeApproval('fixture-chat'))}),submitting=ref(false);window.chatFixture={approval,submitting,decisions:[]};createApp({render:()=>h('div',{class:'modal-mask'},[h(Component,{approval:approval.value,submitting:submitting.value,readonly:true,onDecide:value=>{if(submitting.value)return;submitting.value=true;window.chatFixture.decisions.push(value)}})])}).mount('#fixture');
 </script><style>html,body,#fixture{height:100%;width:100%;margin:0;overflow:hidden}${modalRule}${chatStyle}</style></html>`
-  const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+  const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
   const { chromium } = loaded.default || loaded
-  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+  browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
   const context = await browser.newContext({ viewport: { width: 1400, height: 960 }, serviceWorkers: 'block' })
   await context.addInitScript(() => {
     const sockets = new Set(), sent = [], opened = {}

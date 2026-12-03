@@ -86,6 +86,25 @@ async def entered(events, key):
     await asyncio.wait_for(event.wait(), timeout=3)
 
 
+def test_documentation_uses_one_reclaimable_slot_without_evicting_editor(tmp_path, monkeypatch):
+    async def flow():
+        manager, project, state = pool(tmp_path, monkeypatch, limit=1)
+        try:
+            foreground = await manager.session_for(project, "editor")
+            detach = manager.subscribe(foreground, lambda _: None)
+            first = await manager.session_for(project, "docs-a", background=True)
+            second = await manager.session_for(project, "docs-b", background=True)
+            assert foreground.alive and not first.alive and second.alive
+            assert state.max_alive == 2
+            detach()
+            replacement = await manager.session_for(project, "next-editor")
+            assert replacement.alive and not second.alive and not foreground.alive
+            assert state.max_alive == 2
+        finally:
+            await manager.stop_all()
+    asyncio.run(flow())
+
+
 def test_slow_initialize_does_not_block_existing_or_independent_service(tmp_path, monkeypatch):
     async def flow():
         manager, project, state = pool(tmp_path, monkeypatch)

@@ -4,7 +4,7 @@ import {mkdir,writeFile} from 'node:fs/promises'
 import {join,resolve} from 'node:path'
 const base=process.argv[2]||'http://127.0.0.1:5179',origin=new URL(base).origin,out=resolve(process.argv[3]||'.tmp/lsp-panel-layout-browser')
 await mkdir(out,{recursive:true})
-const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'playwright-core')
 const source=await(await fetch(base+'/src/components/code/EditorPane.vue')).text(),vue=source.match(/from ["']([^"']*vue\.js[^"']*)["']/)?.[1]
 assert.ok(vue,'Start the Vite source server')
 const hint='未找到 Java 语言服务。请重新安装包含 Java 分析组件的 Code-agent 安装包。服务需要 Java 21 或更高版本；安装后点击“重新探测”即可连接。参考说明：https://example.invalid/very-long-distribution-name/installation-guide/windows-x64/java-language-server-and-runtime'
@@ -13,7 +13,7 @@ const servers=[{id:'jdtls',name:'Eclipse JDT (Java)',languages:['java'],enabled:
  {id:'yaml',name:'YAML',languages:['yaml'],enabled:true,state:'installed',detected:true,resolved_command:command},
  {id:'other',name:'AnExtremelyLongLanguageServerNameWithoutAnyNaturalBreakpointsForNarrowViewports',languages:['other'],state:'missing',enabled:true,detected:false,install_hint:'安装其他语言的服务组件。'}]
 const report={passed:false,checks:[],viewports:[],errors:[],unexpected:[],requests:[]}
-const browser=await(pw.default||pw).chromium.launch({executablePath:process.env.CHROME_PATH||'C:/Program Files/Google/Chrome/Application/chrome.exe',headless:true})
+const browser=await(pw.default||pw).chromium.launch({executablePath:process.env.CHROME_PATH || undefined,headless:true})
 const page=await browser.newPage({viewport:{width:1280,height:860}})
 page.setDefaultTimeout(20000);page.on('pageerror',e=>report.errors.push(e.message))
 await page.addInitScript(()=>{Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{if(window.__copyFailure)throw Error('Fixture denied');window.__copiedText=text}},configurable:true})})

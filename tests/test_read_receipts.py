@@ -96,9 +96,13 @@ def test_unstable_missing_or_inconsistent_stat_never_creates_cache(before, after
 class Observation:
     def __init__(self):
         self.reads = []
+        self.forgot = []
 
     def record_read(self, path, **kwargs):
         self.reads.append((path, kwargs))
+
+    def forget(self, path):
+        self.forgot.append(path)
 
 
 def read(tmp_path, args, observation=None):
@@ -116,17 +120,17 @@ def test_actual_whole_file_read_display_and_observation_remain_unchanged(tmp_pat
     view, = result.source_views
     assert view.text == raw.decode("utf-8") and view.complete
     assert result.source_stat == (path.stat().st_mtime_ns, len(raw))
-    assert obs.reads == [(path, {"raw": raw})]
+    assert obs.reads == [(path, {"raw": raw, "expected_stat": (path.stat().st_mtime_ns, path.stat().st_size)})]
 
 
-def test_actual_truncated_read_keeps_cheap_observation_and_original_display(tmp_path):
+def test_actual_truncated_read_keeps_cheap_observation_and_reports_truncation(tmp_path):
     path = tmp_path / "a.py"
     path.write_bytes(b"abcdef")
     obs = Observation()
     result = read(tmp_path, {"path": "a.py", "max_bytes": 3}, obs)
-    assert result == "abc"
+    assert result.startswith("abc\n[read_file truncated]") and "max_bytes=3" in result
     assert result.source_views == () and result.source_stat is None
-    assert obs.reads == [(path, {"cheap": True})]
+    assert obs.reads == [(path, {"cheap": True, "expected_stat": (path.stat().st_mtime_ns, path.stat().st_size)})]
 
 
 def test_exact_file_byte_limit_still_has_no_full_metadata(tmp_path):
@@ -147,29 +151,41 @@ def test_window_read_keeps_display_and_cheap_observation_and_caches_only_window(
     assert view.offset == args.get("offset", 1)
     assert view.text == ("first\n" if view.offset == 1 else "second\n")
     assert view.complete is False and view.expected_fingerprint == ""
-    assert obs.reads == [(tmp_path / "a.py", {"cheap": True})]
+    path = tmp_path / "a.py"
+    assert obs.reads == [(path, {"cheap": True, "expected_stat": (path.stat().st_mtime_ns, path.stat().st_size)})]
 
 
 def test_concurrent_change_during_real_read_is_not_cached_and_content_read_once(tmp_path, monkeypatch):
     path = tmp_path / "a.py"
     path.write_bytes(b"old\n")
-    original = Path.read_bytes
+    original = Path.open
     calls = []
 
-    def racing_read(self):
-        data = original(self)
-        if self == path:
-            calls.append(self)
-            self.write_bytes(b"changed while reading\n")
-        return data
+    class RacingReader:
+        def __init__(self, stream):
+            self.stream = stream
+        def __enter__(self):
+            self.stream.__enter__()
+            return self
+        def __exit__(self, *args):
+            return self.stream.__exit__(*args)
+        def read(self, amount):
+            data = self.stream.read(amount)
+            calls.append(amount)
+            path.write_bytes(b"changed while reading\n")
+            return data
 
-    monkeypatch.setattr(Path, "read_bytes", racing_read)
+    def racing_open(self, *args, **kwargs):
+        stream = original(self, *args, **kwargs)
+        return RacingReader(stream) if self == path and args and args[0] == "rb" else stream
+
+    monkeypatch.setattr(Path, "open", racing_open)
     obs = Observation()
     result = read(tmp_path, {"path": "a.py"}, obs)
-    assert result == "old\n"
+    assert result.startswith("old\n") and "[read_file changed]" in result
     assert result.source_views == () and result.source_stat is None
-    assert calls == [path]
-    assert obs.reads == [(path, {"raw": b"old\n"})]
+    assert calls == [65537]
+    assert obs.reads == [] and obs.forgot == [path]
 
 
 def test_optional_stat_failure_does_not_change_successful_read_result(tmp_path, monkeypatch):
@@ -260,7 +276,7 @@ def test_window_concurrent_change_drops_metadata_with_one_content_open(tmp_path,
     monkeypatch.setattr(Path, "open", count_open)
     obs = Observation()
     result = read(tmp_path, {"path": "a.py", "offset": 2, "limit": 1}, obs)
-    assert result.endswith("2\tsecond")
+    assert "2\tsecond\n[read_file changed]" in result
     assert result.source_views == () and result.source_stat is None
     assert opened == [path]
-    assert obs.reads == [(path, {"cheap": True})]
+    assert obs.reads == [] and obs.forgot == [path]

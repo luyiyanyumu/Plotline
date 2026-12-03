@@ -1,11 +1,14 @@
 """Coalesced indexing uses temporary projects and controlled fixture workers."""
 import asyncio
+import ast
+import os
 import threading
 from pathlib import Path
 
 import pytest
 
 from code_agent.codeintel.hashing import sha1_file_bytes, sha1_text
+from code_agent.codeintel.parsers import PARSERS
 from code_agent.codeintel.service import CodeIntelService
 
 
@@ -203,8 +206,12 @@ def test_parse_error_remains_visible_when_unchanged_file_is_reused(project):
         try:
             first = await service.scan(project)
             assert first["scan"]["errors"] and first["index_refresh"]["state"] == "error"
+            service.index(project["id"]).set_meta("imports_revision", "")
             reused = await service.scan(project)
-            assert reused["scan"]["parsed"] == 0 and reused["scan"]["errors"]
+            assert reused["scan"]["parsed"] == 0
+            assert reused["scan"]["errors"] == first["scan"]["errors"]
+            assert reused["scan"]["error_file_count"] == 1
+            assert "a.py" in reused["index_refresh"]["error"] and "SyntaxError" in reused["index_refresh"]["error"]
             assert reused["index_refresh"]["state"] == "error"
             saved = await service.save_file(project, "a.py", "def valid():\n    return 1\n")
             assert saved["ok"]
@@ -215,6 +222,67 @@ def test_parse_error_remains_visible_when_unchanged_file_is_reused(project):
             status = service.refresh_status(project["id"])
             assert status["state"] == "done" and not status["error"]
             assert status["completed_generation"] == status["requested_generation"] == 3
+        finally:
+            await service.aclose()
+    asyncio.run(scenario())
+
+
+def test_incremental_scan_recovers_cached_bom_errors_with_matching_hash_or_mtime(project, monkeypatch):
+    root = Path(project["root_path"])
+    files = [root / "bom.py", root / "touched.py"]
+    for path in files:
+        path.write_text("from a import before\n\ndef run():\n    return before()\n", encoding="utf-8-sig")
+    strategy, parse_python = PARSERS["python"]
+
+    def legacy_parser(path, text):
+        try:
+            ast.parse(text, filename=path)
+        except SyntaxError as exc:
+            return {"error": f"SyntaxError: {exc}"}
+        return parse_python(path, text)
+
+    async def scenario():
+        service = CodeIntelService(_Projects())
+        try:
+            with monkeypatch.context() as legacy:
+                legacy.setitem(PARSERS, "python", ("ast", legacy_parser))
+                first = await service.scan(project)
+                assert first["scan"]["error_file_count"] == 2
+            old_time = files[1].stat().st_mtime
+            os.utime(files[1], (old_time + 2, old_time + 2))
+
+            assert not service.ensure_fresh(project)
+            refreshed = await service.ensure_indexed(project)
+            assert refreshed["index_refresh"]["state"] == "done"
+            assert refreshed["scan"]["parsed"] == 2
+            assert refreshed["scan"]["reused"] == 1
+            index = service.index(project["id"])
+            for path in files:
+                assert index.file_row(path.name)["strategy"] == strategy
+                assert index.file_row(path.name)["sha1"] == sha1_file_bytes(path)
+                assert [s["name"] for s in index.symbols_for(path.name)] == ["run"]
+                assert index.edges(src=f"file:{path.name}", kind="imports")
+            assert service.ensure_fresh(project)
+            assert (await service.scan(project))["scan"]["parsed"] == 0
+        finally:
+            await service.aclose()
+    asyncio.run(scenario())
+
+
+def test_refresh_counts_files_beyond_error_sample(project):
+    for number in range(51):
+        (Path(project["root_path"]) / f"bad_{number}.py").write_text("pass\ufeff", encoding="utf-8-sig")
+
+    async def scenario():
+        service = CodeIntelService(_Projects())
+        try:
+            for _ in range(2):
+                result = await service.scan(project)
+                assert result["index_refresh"]["state"] == "error"
+                assert "51 个文件" in result["index_refresh"]["error"]
+                assert result["scan"]["error_file_count"] == 51
+                assert len(result["scan"]["errors"]) == 50
+                assert all("U+FEFF" in error["error"] for error in result["scan"]["errors"])
         finally:
             await service.aclose()
     asyncio.run(scenario())

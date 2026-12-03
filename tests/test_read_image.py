@@ -4,7 +4,7 @@
 所以三层都要钉住：
 
 1. **按签名识别**：`report.png` 可能是改名的 JPEG、也可能根本是文本；
-2. **默认关图像输入**（`CODE_AGENT_VISION`）——没开时工具必须明说"像素没有发出去"，
+2. **遵守运行时图像开关**（`CODE_AGENT_VISION`）——没开时工具必须明说"像素没有发出去"，
    而不是回一句"已读入图片"；
 3. **开了之后字节要一模一样地到请求里**：data URL 解出来必须等于磁盘上的字节。
 """
@@ -13,10 +13,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
+import random
 import struct
 import zlib
 
 import pytest
+import httpx
 
 from code_agent.context.images import (
     MAX_IMAGES_PER_RUN,
@@ -34,8 +37,9 @@ from code_agent.tools.builtin.image_tools import ReadImageTool
 # ----------------------------------------------------------------------
 # 造几张**真**图（合法头部，尺寸正确）
 # ----------------------------------------------------------------------
-def _png(width: int = 1, height: int = 1) -> bytes:
-    raw = b"".join(b"\x00" + b"\xff\x00\x00\xff" * width for _ in range(height))
+def _png(width: int = 1, height: int = 1, *, raw: bytes | None = None) -> bytes:
+    if raw is None:
+        raw = b"".join(b"\x00" + b"\xff\x00\x00\xff" * width for _ in range(height))
 
     def chunk(tag: bytes, data: bytes) -> bytes:
         return (
@@ -204,10 +208,10 @@ def test_oversize_image_is_refused_with_the_reason(tmp_path, monkeypatch) -> Non
 
 def test_inbox_caps_the_number_of_images() -> None:
     inbox = ImageInbox()
-    item = PendingImage(path="a.png", mime="image/png", width=1, height=1, size=10, data=b"x")
-    for _ in range(MAX_IMAGES_PER_RUN):
+    for index in range(MAX_IMAGES_PER_RUN):
+        item = PendingImage(path=f"{index}.png", mime="image/png", width=1, height=1, size=1, data=bytes([index]))
         assert inbox.add(item) is None
-    reason = inbox.add(item)
+    reason = inbox.add(PendingImage(path="extra.png", mime="image/png", width=1, height=1, size=1, data=b"x"))
     assert reason is not None and "上限" in reason
 
 
@@ -215,6 +219,16 @@ def test_inbox_take_clears() -> None:
     inbox = ImageInbox()
     inbox.add(PendingImage(path="a.png", mime="image/png", width=1, height=1, size=1, data=b"x"))
     assert len(inbox.take()) == 1
+    assert inbox.count == 0
+
+
+def test_inbox_keeps_deduplication_and_limit_after_take():
+    inbox = ImageInbox(max_images=1)
+    item = PendingImage(path="a.png", mime="image/png", width=1, height=1, size=1, data=b"x")
+    assert inbox.add(item) is None
+    inbox.take()
+    assert "无需重复附加" in inbox.add(item)
+    assert "上限" in inbox.add(PendingImage(path="b.png", mime="image/png", width=1, height=1, size=1, data=b"y"))
     assert inbox.count == 0
 
 
@@ -241,7 +255,9 @@ def _loop_with_image(workspace, home, *, vision: bool):
     loop = AgentLoop(
         provider=Spy(
             script=[
-                OfflineProvider.tool_call_turn("read_image", {"path": "shot.png", "note": "看下报错"}),
+                OfflineProvider.tool_call_turn("read_image", {"path": "shot.png", "note": "看下报错", "_approval": {
+                    "purpose": "查看用户要求检查的截图", "effects": ["读取 shot.png 并检查图中报错。"],
+                }}),
                 OfflineProvider.text_turn("看到了"),
             ]
         ),
@@ -331,3 +347,165 @@ def test_attached_image_is_recorded_as_a_quiet_event(tmp_path, monkeypatch) -> N
 def test_data_url_roundtrip() -> None:
     url = data_url("image/png", b"\x00\x01\x02")
     assert url == "data:image/png;base64," + base64.b64encode(b"\x00\x01\x02").decode()
+
+
+@pytest.mark.parametrize("model,expected", [
+    ("deepseek-flash", True), ("deepseek-v4-flash-vision-exp", True),
+    ("deepseek-chat", False), ("unknown", False),
+])
+def test_vision_defaults_are_model_scoped(model, expected, monkeypatch):
+    monkeypatch.delenv("CODE_AGENT_VISION", raising=False)
+    assert vision_enabled(model) is expected
+    monkeypatch.setenv("CODE_AGENT_VISION", "0")
+    assert vision_enabled(model) is False
+
+
+def _http_loop(workspace, home, *, model="deepseek-flash", reread=False, retry=False):
+    """Capture the actual serialized HTTP payload, without a network or API key."""
+    from code_agent.agent.loop import AgentLoop
+    from code_agent.permissions.hooks import PermissionManager
+    from code_agent.providers.openai_compat import OpenAICompatProvider
+    from code_agent.storage.jsonl import TranscriptStore
+    from code_agent.tools.registry import ToolRegistry
+
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        if retry and len(bodies) == 1:
+            return httpx.Response(503, text="temporary mock failure")
+        if reread and len(bodies) == 1:
+            delta = {"tool_calls": [{"index": 0, "id": "reread", "type": "function", "function": {
+                "name": "read_image", "arguments": json.dumps({"path": "uploads/shot.png", "_approval": {
+                    "purpose": "检查用户上传的截图内容", "effects": ["读取 uploads/shot.png 的图片内容。"],
+                }}),
+            }}]}
+            finish = "tool_calls"
+        else:
+            delta, finish = {"content": "图片检查结束"}, "stop"
+        frame = {"choices": [{"delta": delta, "finish_reason": finish}]}
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                              content="data: " + json.dumps(frame) + "\n\ndata: [DONE]\n\n")
+
+    provider = OpenAICompatProvider(api_key="mock-only", base_url="http://mock.local/v1", model=model,
+                                    transport=httpx.MockTransport(handler), max_retries=1 if retry else 0,
+                                    context_window=131_072, max_output_tokens=8192)
+    provider._backoff = lambda _: 0
+    registry = ToolRegistry()
+    registry.register(ReadImageTool())
+    loop = AgentLoop(provider=provider, registry=registry, permissions=PermissionManager(workspace_root=workspace),
+                     transcript=TranscriptStore(home / "transcripts"), workspace=workspace,
+                     context_window_tokens=131_072, max_output_tokens=8192)
+    return loop, bodies
+
+
+def _run_upload(loop, attachments, *, history=None):
+    async def run():
+        try:
+            return await loop.run("查看这些附件", attachments=attachments, history=history)
+        finally:
+            await loop.provider.aclose()
+    return asyncio.run(run())
+
+
+def test_uploaded_image_reaches_first_http_request_and_is_not_reread(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODE_AGENT_VISION", raising=False)
+    workspace = tmp_path / "ws"
+    (workspace / "uploads").mkdir(parents=True)
+    pixels = _png(64, 32)
+    (workspace / "uploads/shot.png").write_bytes(pixels)
+    (workspace / "uploads/report.txt").write_text("normal document", encoding="utf-8")
+    loop, bodies = _http_loop(workspace, tmp_path, reread=True)
+    result = _run_upload(loop, [{"name": "shot.png", "path": "uploads/shot.png"},
+                                {"name": "report.txt", "path": "uploads/report.txt"}])
+    assert result.stop_reason == "end_turn"
+    assert len(bodies) == 2
+    for body in bodies:
+        blocks = _image_blocks(body["messages"])
+        assert len(blocks) == 1, "首轮发送像素，后续 read_image 不能重复附加同图"
+        assert base64.b64decode(blocks[0]["image_url"]["url"].split(",", 1)[1]) == pixels
+    assert "uploads/report.txt" in json.dumps(bodies[0], ensure_ascii=False)
+    assert any("无需重复附加" in str(row.get("content")) for row in bodies[1]["messages"])
+
+
+def test_upload_retry_and_new_run_each_include_one_image(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODE_AGENT_VISION", raising=False)
+    (tmp_path / "shot.bin").write_bytes(_png())
+    loop, bodies = _http_loop(tmp_path, tmp_path, retry=True)
+    attachment = [{"name": "shot.bin", "path": "shot.bin"}]
+    _run_upload(loop, attachment)
+    assert len(bodies) == 2 and bodies[0] == bodies[1], "网络重试复用相同图片请求"
+    _run_upload(loop, attachment)
+    assert len(bodies) == 3
+    assert all(len(_image_blocks(body["messages"])) == 1 for body in bodies)
+
+
+def test_large_upload_preserves_pixels_and_affordable_history(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODE_AGENT_VISION", raising=False)
+    rng = random.Random(7)
+    raw = b"".join(b"\x00" + rng.randbytes(512 * 4) for _ in range(512))
+    pixels = _png(512, 512, raw=raw)
+    assert len(pixels) > 1024 * 1024
+    (tmp_path / "large.png").write_bytes(pixels)
+    loop, bodies = _http_loop(tmp_path, tmp_path)
+    previous = "此前确认的任务资料：" + "保留已经验证的内容。" * 1000
+    _run_upload(loop, [{"name": "large.png", "path": "large.png"}],
+                history=[{"role": "assistant", "content": previous}])
+    assert len(bodies) == 1
+    blocks = _image_blocks(bodies[0]["messages"])
+    assert len(blocks) == 1
+    assert base64.b64decode(blocks[0]["image_url"]["url"].split(",", 1)[1]) == pixels
+    assert any(row.get("content") == previous for row in bodies[0]["messages"])
+
+
+@pytest.mark.parametrize("kind,reason", [
+    ("disabled", "没有发给模型"), ("unknown_model", "没有发给模型"),
+    ("fake", "不是受支持的图片"), ("truncated", "图片头不完整"),
+    ("outside", "读取路径不在允许范围"), ("missing", "文件不存在"),
+    ("oversize", "超过单张上限"),
+])
+def test_failed_upload_is_visible_and_never_sends_pixels(kind, reason, tmp_path, monkeypatch):
+    monkeypatch.delenv("CODE_AGENT_VISION", raising=False)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    target = workspace / "shot.png"
+    target.write_bytes(_png())
+    path = "shot.png"
+    if kind == "disabled":
+        monkeypatch.setenv("CODE_AGENT_VISION", "0")
+    elif kind == "fake":
+        target.write_text("not an image")
+    elif kind == "truncated":
+        target.write_bytes(b"\x89PNG\r\n\x1a\n")
+    elif kind == "outside":
+        (tmp_path / "outside.png").write_bytes(_png())
+        path = "../outside.png"
+    elif kind == "missing":
+        path = "missing.png"
+    elif kind == "oversize":
+        from code_agent.context.images import MAX_IMAGE_BYTES
+        target.write_bytes(_png() + b"\x00" * MAX_IMAGE_BYTES)
+    loop, bodies = _http_loop(workspace, tmp_path, model="unknown" if kind == "unknown_model" else "deepseek-flash")
+    _run_upload(loop, [{"name": "shot.png", "path": path}])
+    assert len(bodies) == 1 and _image_blocks(bodies[0]["messages"]) == []
+    assert reason in json.dumps(bodies[0], ensure_ascii=False)
+    notices = [event.payload["text"] for event in loop.transcript.replay(loop.session_id)
+               if event.type.value == "user_message" and event.payload.get("kind") == "image"]
+    assert any(reason in notice for notice in notices), "拒绝原因必须在用户会话中可见"
+
+
+def test_upload_limit_and_duplicate_are_reported_without_hiding_documents(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODE_AGENT_VISION", raising=False)
+    attachments = []
+    for index in range(4):
+        path = f"{index}.png"
+        (tmp_path / path).write_bytes(_png(index + 1, 1))
+        attachments.append({"name": path, "path": path})
+    (tmp_path / "large.pdf").write_bytes(b"%PDF-1.4" + b"x" * (5 * 1024 * 1024))
+    attachments += [attachments[0], {"name": "large.pdf", "path": "large.pdf"}]
+    loop, bodies = _http_loop(tmp_path, tmp_path)
+    _run_upload(loop, attachments)
+    assert len(_image_blocks(bodies[0]["messages"])) == MAX_IMAGES_PER_RUN
+    text = json.dumps(bodies[0], ensure_ascii=False)
+    assert "上限" in text and "3.png" in text and "无需重复附加" in text
+    assert "large.pdf" in text and "超过单张上限" not in text

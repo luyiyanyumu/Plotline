@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 from pathlib import Path
 import shutil
 
@@ -75,3 +76,37 @@ def test_invalid_source_manifest_cannot_escape_runtime(copied_runtime, monkeypat
     monkeypatch.setattr(runtime, "_command", forbidden)
     with pytest.raises(runtime.HarnessError, match="清单"):
         asyncio.run(runtime.prepare_runtime())
+
+
+def test_run_uses_one_process_and_detects_same_stat_source_changes(copied_runtime, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("run should use the child's verifier without a Python scan or separate probe")
+
+    monkeypatch.setattr(runtime, "_source_snapshot", forbidden)
+    monkeypatch.setattr(runtime, "_command", forbidden)
+    models = []
+
+    async def host(method, frame):
+        assert method == "model"
+        models.append(frame)
+        return {"text": "verified", "stop_reason": "end_turn"}
+
+    async def scenario():
+        start = {"messages": [{"role": "user", "content": "test startup"}]}
+        assert (await runtime.run_harness(start, host))["text"] == "verified"
+        assert len(models) == 1
+
+        source = copied_runtime / "src" / "index.ts"
+        before = source.stat()
+        original = source.read_bytes()
+        source.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+        os.utime(source, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+        # Larger than the stdin pipe capacity, so validation may fail while
+        # Python is still writing the first frame.
+        large_start = {"messages": [{"role": "user", "content": "x" * (4 * 1024 * 1024)}]}
+        with pytest.raises(runtime.HarnessError, match=r"source changed: src/index\.ts"):
+            await asyncio.wait_for(runtime.run_harness(large_start, host), 8)
+        assert len(models) == 1
+
+    asyncio.run(scenario())

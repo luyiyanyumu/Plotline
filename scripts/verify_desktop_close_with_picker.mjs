@@ -9,7 +9,7 @@ import net from 'node:net'
 import http from 'node:http'
 const root=resolve(process.argv[2]),out=resolve(process.argv[3]);await mkdir(out,{recursive:true})
 const fixture=join(out,'project');await mkdir(fixture,{recursive:true});await writeFile(join(fixture,'README.md'),'# Isolated close regression\n')
-const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'playwright-core')
 const {chromium}=pw.default||pw,run=promisify(execFile),delay=ms=>new Promise(done=>setTimeout(done,ms))
 async function port(){return new Promise(done=>{const s=net.createServer();s.listen(0,'127.0.0.1',()=>{const value=s.address().port;s.close(()=>done(value))})})}
 async function wait(fn,label,timeout=90000){const end=Date.now()+timeout;while(Date.now()<end){const value=await fn();if(value)return value;await delay(200)}throw Error(`Timed out: ${label}`)}

@@ -4,7 +4,7 @@ import path from 'node:path'
 
 // Mount the real menu component with isolated command records. No project,
 // model, service, editor or settings API request is permitted by this fixture.
-const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const loaded = await import(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core')
 const { chromium } = loaded.default || loaded
 const base = process.argv[2] || 'http://127.0.0.1:5175', origin = new URL(base).origin
 const output = path.resolve(process.argv[3] || '.tmp/ide-menu-browser')
@@ -12,7 +12,7 @@ await fs.mkdir(output, { recursive: true })
 const source = await (await fetch(`${base}/src/components/code/IdeMenuBar.vue`)).text()
 const vue = source.match(/from ["']([^"']*vue\.js[^"']*)["']/)?.[1]
 assert.ok(vue, 'A Vite development server is required')
-const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true })
+const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined, headless: true })
 const checks = [], errors = [], forbidden = []
 try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' })

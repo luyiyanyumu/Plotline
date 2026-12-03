@@ -142,7 +142,8 @@ def test_existing_chat_permissions_recheck_project_switch_and_saved_mode_without
     runtime = manager.get_runtime(chat["id"], project["user_id"])
     permissions = runtime._make_permissions()
     ctx = ToolContext(chat["id"], root, project["user_id"])
-    for allowed, effective in [(False, "read-only"), (True, mode), (False, "read-only"), (True, mode)]:
+    for allowed in (False, True, False, True):
+        effective = mode if allowed or mode == "full-access" else "read-only"
         app.state.projects.set_flags(project["id"], allow_direct_write=allowed)
         assert runtime._current_permission_mode() == effective
         decision = asyncio.run(permissions.evaluate("write_file", {"path": "source.txt"}, ctx)).decision

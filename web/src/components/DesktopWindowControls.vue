@@ -35,7 +35,7 @@ onBeforeUnmount(() => { release?.(); clearTimeout(errorTimer) })
 </template>
 
 <style scoped>
-.desktop-window-controls { position: fixed; top: 0; right: 0; z-index: 2000; display: flex; height: 35px; width: 138px; border-bottom: 1px solid var(--border); background: var(--panel-soft); color: var(--text); user-select: none; -webkit-app-region: no-drag; app-region: no-drag; }
+.desktop-window-controls { position: fixed; top: 0; right: 0; z-index: 2000; display: flex; height: 35px; width: 138px; color: var(--text); user-select: none; -webkit-app-region: no-drag; app-region: no-drag; }
 .desktop-window-controls > button { display: inline-flex; justify-content: center; align-items: center; width: 46px; height: 34px; flex: none; min-height: 0; padding: 0; margin: 0; border: 0; border-radius: 0; box-shadow: none; color: inherit; background: transparent; cursor: default; -webkit-app-region: no-drag; app-region: no-drag; }
 .desktop-window-controls > button:hover:not(:disabled) { background: var(--hover); }
 .desktop-window-controls > button:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }

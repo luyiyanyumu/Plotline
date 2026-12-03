@@ -13,15 +13,15 @@
    尺寸是给模型与人的一句人话（"1024×768"），也是"这图是不是缩略图"的判断依据。
 3. **有上限，超了如实拒绝**。图片进上下文是要花 token 的（而且是按块算的大头），
    一次塞十张 10MB 的图会把一轮请求撑爆。默认单张 ≤ 4 MiB、一轮 ≤ 3 张。
-4. **没有图像能力就说没有**。`CODE_AGENT_VISION=0`（默认见下）时**不假装**读到了图：
+4. **没有启用图像输入就明说**。`CODE_AGENT_VISION=0` 时**不假装**读到了图：
    工具仍然给出签名/尺寸/大小（这些是有用的事实），并明确说明"图片字节没有发给模型"。
-   默认关是因为 code-agent 的默认 provider 是 deepseek，其 chat 接口不吃 `image_url` 块——
-   默认开着会让每次读图都变成一次 provider 报错。
+   未显式配置时，只为已知支持图像输入的模型开启；未知模型保持关闭。
 """
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import struct
 from dataclasses import dataclass, field
@@ -32,13 +32,17 @@ MAX_IMAGE_BYTES = 4 * 1024 * 1024
 #: 一次请求里最多附几张（多图很吃 token，而且模型通常也只需要关键那一两张）。
 MAX_IMAGES_PER_RUN = 3
 
-#: 环境变量：设为 "1" 才把图片字节发给模型。默认关（见模块头的第 4 条）。
+#: 显式配置优先于模型能力默认值，尤其保留 "0" 的关闭语义。
 VISION_ENV = "CODE_AGENT_VISION"
+VISION_MODELS = frozenset({"deepseek-flash", "deepseek-v4-flash-vision-exp"})
 
 
-def vision_enabled() -> bool:
-    """本部署是否把图片发给模型。默认 **关**。"""
-    return (os.environ.get(VISION_ENV) or "").strip() in ("1", "true", "yes", "on")
+def vision_enabled(model: str | None = None) -> bool:
+    """显式开关优先；未配置时仅启用已知支持图片的模型。"""
+    configured = os.environ.get(VISION_ENV)
+    if configured is not None:
+        return configured.strip().lower() in ("1", "true", "yes", "on")
+    return str(model or "").strip().lower() in VISION_MODELS
 
 
 # ----------------------------------------------------------------------
@@ -155,6 +159,9 @@ class ImageInbox:
     max_images: int = MAX_IMAGES_PER_RUN
     max_bytes: int = MAX_IMAGE_BYTES
     _items: list[PendingImage] = field(default_factory=list)
+    # Retain fingerprints after take(): tool retries must not duplicate images
+    # already present in this run's model history. A new run gets a new inbox.
+    _seen: set[str] = field(default_factory=set)
 
     @property
     def count(self) -> int:
@@ -162,7 +169,10 @@ class ImageInbox:
 
     def add(self, image: PendingImage) -> str | None:
         """收一张。返回 None = 收下了；返回字符串 = **拒绝原因**（给模型看）。"""
-        if len(self._items) >= self.max_images:
+        fingerprint = hashlib.sha256(image.data).hexdigest()
+        if fingerprint in self._seen:
+            return f"`{image.path}` 的图片内容已加入本轮图片上下文，无需重复附加。"
+        if len(self._seen) >= self.max_images:
             return (
                 f"这一轮已经读入 {self.max_images} 张图片（上限），`{image.path}` 没有加进去。"
                 "多图很吃上下文；请只挑关键的那一两张，或先用 bash 把图裁小/合并。"
@@ -173,6 +183,7 @@ class ImageInbox:
                 "没有读入。请先用 bash 压缩/裁剪它（或只读其中的关键区域）。"
             )
         self._items.append(image)
+        self._seen.add(fingerprint)
         return None
 
     def take(self) -> list[PendingImage]:
@@ -189,8 +200,7 @@ def data_url(mime: str, data: bytes) -> str:
 def read_pending(path: Path, *, note: str = "") -> tuple[PendingImage | None, str | None]:
     """读一个文件并组装成 PendingImage。返回 (图片, 错误说明)。
 
-    **先 stat 再读**：超过上限的文件直接拒绝、不进内存。先用 `read_bytes()` 再判大小
-    的话，一张 500 MB 的图会先把整个进程的内存吃掉——而拒绝信息本来只需要知道大小。
+    先 stat 拒绝过大文件，再限量读取，文件在 stat 后增长也不会无界占用内存。
     """
     target = Path(path)
     try:
@@ -203,9 +213,12 @@ def read_pending(path: Path, *, note: str = "") -> tuple[PendingImage | None, st
             "（避免把大文件整个读进内存）。请先用 bash 压缩或裁剪。"
         )
     try:
-        data = target.read_bytes()
+        with target.open("rb") as source:
+            data = source.read(MAX_IMAGE_BYTES + 1)
     except OSError as exc:
         return None, f"读取失败：{exc}"
+    if len(data) > MAX_IMAGE_BYTES:
+        return None, f"`{target}` 超过单张上限 {MAX_IMAGE_BYTES} 字节，图片没有读入。"
     mime = sniff_image(data)
     if mime is None:
         return None, (
@@ -213,6 +226,8 @@ def read_pending(path: Path, *, note: str = "") -> tuple[PendingImage | None, st
             "只支持 PNG / JPEG / WebP / GIF。"
         )
     dimensions = image_size(data, mime)
+    if not dimensions or not all(dimensions):
+        return None, f"`{target}` 的图片头不完整或尺寸无效，图片没有读入。"
     return (
         PendingImage(
             path=str(target),

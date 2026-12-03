@@ -130,12 +130,11 @@ async def _stop_process(process: asyncio.subprocess.Process) -> None:
 class GitReadTool(Tool):
     name = "git_read"
     description = (
-        "Read Git status, diffs and commit history in the current workspace without a shell. "
-        "Operations: status; diff (scope unstaged/staged/head); log (limit 1-50); "
-        "show (one commit, defaults to HEAD). Optional paths are literal workspace-relative paths. "
-        "revision accepts a branch/tag/commit name, not Git expressions or command arguments. "
-        "This tool cannot stage, commit, fetch, switch branches, run hooks or execute arbitrary commands. "
-        "Use read_file/list_dir/grep for source and logs; delegate builds and tests to an execution agent."
+        "Read workspace Git status/diff/log/show without a shell. Reuse results until their inputs change. "
+        "diff scope: unstaged/staged/head; log limit: 1-50; show defaults to HEAD. "
+        "paths are literal workspace-relative paths; revision is a branch/tag/commit, not an expression or command. "
+        "No staging, commits, fetch, branch changes, hooks or arbitrary commands. "
+        "Use read_file/grep for source. The current agent may run builds/tests when its tools and permissions allow."
     )
     description_zh = "只读核查当前项目的 Git 状态、差异和提交历史，不启动 shell，不修改索引或工作区。"
     timeout = QUERY_TIMEOUT_SECONDS + 5

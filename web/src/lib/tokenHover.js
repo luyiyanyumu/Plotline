@@ -1,9 +1,11 @@
 // Language-specific explanations share one hover surface with the server's
-// documentation. Java adds lexical help; all other languages use LSP facts.
+// documentation. Local syntax help and verified semantic facts work even when
+// a language server has no documentation or is temporarily unavailable.
 import { createJavaTokenIndex, describeJavaToken } from './javaTokenDocumentation.js'
+import { describeLanguageSyntax } from './languageSyntaxDocumentation.js'
 import { isChineseDocumentationTranslation } from './javaSymbolPurpose.js'
 import { hoverMarkdownStrings, normalizeHoverDocumentation } from './hoverDocumentation.js'
-import { describeSymbolHover, documentationTranslationState, documentationTranslationNote, chineseDocumentationProjection } from './symbolHoverDocumentation.js'
+import { describeSymbolHover, documentationTranslationState, documentationTranslationProgress, documentationTranslationNote, chineseDocumentationProjection } from './symbolHoverDocumentation.js'
 import { compactSymbolHover } from './compactSymbolHover.js'
 
 const indexes = new WeakMap()
@@ -113,16 +115,20 @@ function semanticAt(model, position) {
 
 export function getTokenHover(model, position, serverResult = null) {
   if (!model || model.isDisposed?.()) return null
-  if (model.getLanguageId?.() !== 'java') return describeSymbolHover({ model, position, serverResult, semanticToken: semanticAt(model, position) })
+  if (model.getLanguageId?.() !== 'java') return describeLanguageSyntax({ model, position })
+    || describeSymbolHover({ model, position, serverResult, semanticToken: semanticAt(model, position) })
   const raw = serverResult?.contents == null ? [] : Array.isArray(serverResult.contents) ? serverResult.contents : [serverResult.contents]
   const projection = chineseDocumentationProjection(serverResult, 'java')
-  const documentationTranslation = documentationTranslationState(serverResult?.documentation_translation) === 'ready' && isChineseDocumentationTranslation(serverResult?.documentation_translation)
+  const translation = serverResult?.documentation_translation
+  const progress = documentationTranslationProgress(translation)
+  const documentationTranslation = (documentationTranslationState(translation) === 'ready' || progress?.translated > 0) && isChineseDocumentationTranslation(translation)
     ? { language: 'zh-CN', source: 'configured-model' } : null
   let description = null, range
   if (model.getLanguageId?.() === 'java') {
     const entry = indexed(model)
     const location = javaTokenLocation(model, position, entry)
-    description = describeJavaToken({ text: entry.text, offset: location.offset, index: entry.index, semanticToken: semanticAt(model, location.position), hoverContents: serverResult?.contents, documentationTranslation })
+    description = describeJavaToken({ text: entry.text, offset: location.offset, index: entry.index, semanticToken: semanticAt(model, location.position), hoverContents: serverResult?.contents,
+      purposeHoverContents: progress ? projection.sections : serverResult?.contents, documentationTranslation })
     if (description) {
       const start = positionAt(entry, description.start), end = positionAt(entry, description.end)
       range = { startLineNumber: start.lineNumber, startColumn: start.column, endLineNumber: end.lineNumber, endColumn: end.column }
@@ -140,8 +146,9 @@ export function getTokenHover(model, position, serverResult = null) {
         : paragraph.startsWith('作用依据：') ? '' : paragraph).filter(Boolean).join('\n\n') }))
   }
   const translationNote = raw.length ? documentationTranslationNote(serverResult?.documentation_translation, projection) : []
+  const readingSections = progress ? normalizeHoverDocumentation(raw) : projection.sections
   const allContents = [...tokenSections, ...translationNote,
-    ...(originalSections.length ? [{ kind: 'markdown', value: 'Ctrl+Q 查看完整说明或原文。' }] : []), ...projection.sections]
+    ...(originalSections.length ? [{ kind: 'markdown', value: 'Ctrl+Q 查看完整说明或原文。' }] : []), ...readingSections]
   const sections = normalizeHoverDocumentation(allContents)
   if (!sections.length) return null
   const serverRange = serverResult?.range
@@ -195,23 +202,45 @@ export async function withTokenBusiness(model, position, hover, token) {
   return token?.isCancellationRequested || model.isDisposed?.() || revision(model) !== version ? null : result
 }
 
+export async function resolveTokenHover(model, position, token) {
+  if (!model || !position) return null
+  if (token?.isCancellationRequested || model.isDisposed?.()) return null
+  const version = revision(model), language = model.getLanguageId?.(), local = getTokenHover(model, position)
+  const current = () => !token?.isCancellationRequested && !model.isDisposed?.()
+    && revision(model) === version && model.getLanguageId?.() === language
+  if (local?.localOnly) return local
+  const matching = [...sources].filter(candidate => candidate.matches(model))
+  // Companion servers must not shadow semantic services. Built-in worker
+  // documentation remains available when an external server has no hover.
+  const source = matching.reduce((best, candidate) => !best || (candidate.priority || 0) > (best.priority || 0) ? candidate : best, null)
+  let result = local
+  if (source) {
+    try { result = await source.provide(model, position, token) || local }
+    catch (error) {
+      if (error?.name === 'CancellationError' || error?.code === -32800) return null
+      // An unavailable server still leaves a local explanation.
+    }
+  }
+  if (!current()) return null
+  // A server may legitimately return no hover for this symbol. Reuse only the
+  // local built-in worker as fallback; never fan out to all language servers.
+  const fallback = matching.find(candidate => candidate !== source && candidate.fallback === true)
+  if (fallback && (!result || result.semanticOnly)) {
+    try { result = await fallback.provide(model, position, token) || result }
+    catch (error) { if (error?.name === 'CancellationError' || error?.code === -32800) return null }
+  }
+  if (!current()) return null
+  return result
+}
+
 export function installTokenHoverProvider(monaco) {
   if (installations.has(monaco)) return installations.get(monaco)
-  const provider = monaco.languages.registerHoverProvider('java', {
+  // One composite provider owns the application hover for every language.
+  // Registering both local and server providers separately duplicates cards
+  // and requests, and loses the fallback when a server has no hover capability.
+  const provider = monaco.languages.registerHoverProvider('*', {
     async provideHover(model, position, token) {
-      if (token?.isCancellationRequested || model.isDisposed?.()) return null
-      const version = revision(model), local = getTokenHover(model, position)
-      if (local?.localOnly) return compactSymbolHover(local)
-      const source = [...sources].find(candidate => candidate.matches(model))
-      let result = local
-      if (source) {
-        try { result = await source.provide(model, position, token) || local }
-        catch (error) {
-          if (error?.name === 'CancellationError' || error?.code === -32800) return null
-          // An unavailable server still leaves a local explanation.
-        }
-      }
-      if (token?.isCancellationRequested || model.isDisposed?.() || revision(model) !== version) return null
+      const result = await resolveTokenHover(model, position, token)
       return compactSymbolHover(await withTokenBusiness(model, position, result, token))
     },
   })

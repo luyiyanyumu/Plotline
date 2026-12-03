@@ -8,6 +8,7 @@ const row = (name, text = name, extra = {}) => ({ key: `p/main/${name}.py`, uri:
 
 function fixture(options = {}) {
   const clients = [], timers = new Map(), statuses = [], edits = [], diagnostics = []
+  const connections = []
   let timerId = 0
   class Client {
     constructor(opts) {
@@ -16,14 +17,14 @@ function fixture(options = {}) {
       this.ready = options.pending ? deferred() : null
       clients.push(this)
     }
-    connect() { this.calls.push(['connect']) }
+    connect() { this.calls.push(['connect']); connections.push(['connect', this.options.serverId]) }
     waitForReady() { return this.ready?.promise || Promise.resolve() }
     openDocument(value) { this.documents.set(value.uri, { ...value }); this.calls.push(['open', value.uri, value.text]) }
     changeDocument(uri, text) { this.documents.get(uri).text = text; this.calls.push(['change', uri, text]) }
     saveDocument(uri, text) { this.calls.push(['save', uri, text]) }
     closeDocument(uri) { this.documents.delete(uri); this.calls.push(['close', uri]) }
     registerProviders() { this.calls.push(['providers']) }
-    dispose() { this.disposed = true; this.calls.push(['dispose']) }
+    dispose() { this.disposed = true; this.calls.push(['dispose']); connections.push(['dispose', this.options.serverId]) }
   }
   const service = new WorkspaceLanguageService({
     clientClass: Client, projectId: 'p', tree: 'main', sessionId: 'session',
@@ -32,7 +33,7 @@ function fixture(options = {}) {
     setTimer: (fn, delay) => { timers.set(++timerId, { fn, delay }); return timerId }, clearTimer: id => timers.delete(id),
   })
   const flushTimers = () => { const tasks = [...timers.values()]; timers.clear(); for (const task of tasks) task.fn() }
-  return { service, clients, timers, statuses, edits, diagnostics, flushTimers }
+  return { service, clients, timers, statuses, edits, diagnostics, connections, flushTimers }
 }
 
 test('navigation callbacks include workspace context and stop after the client is removed', async () => {
@@ -59,6 +60,55 @@ test('switching active models keeps all open tabs and a single workspace connect
   assert.equal(clients[0].calls.some(([name]) => name === 'close' || name === 'dispose'), false)
   assert.equal(clients[0].options.tree, 'main')
   assert.equal(clients[0].options.sessionId, 'session')
+  service.dispose()
+})
+
+test('the active Java tab displaces a background companion before connecting and its service stays warm when switching back', async () => {
+  const { service, clients, connections } = fixture()
+  const python = row('ops-panel', 'unsaved Python', { servers: ['pyright', 'ruff'] })
+  const java = row('Main', 'unsaved Java', { key: 'p/main/Main.java', uri: 'file:///E:/project/Main.java', lang: 'java', servers: ['jdtls'] })
+  const readme = row('README', 'readme', { key: 'p/main/README.md', uri: 'file:///E:/project/README.md', lang: 'markdown', servers: ['markdown'] })
+  await service.syncDocuments([readme, python], { activeKey: python.key, maxSessions: 3 })
+  const [pyright, oldRuff, markdown] = clients
+  assert.deepEqual(connections, [['connect', 'pyright'], ['connect', 'ruff'], ['connect', 'markdown']])
+
+  await service.syncDocuments([readme, python, java], { activeKey: java.key, maxSessions: 3 })
+  const jdtls = clients[3]
+  assert.deepEqual(connections.slice(-2), [['dispose', 'ruff'], ['connect', 'jdtls']])
+  assert.equal(service.clients.size, 3)
+  assert.equal(service.clientFor('java'), jdtls)
+  assert.equal(jdtls.documents.get(java.uri).text, 'unsaved Java')
+  assert.equal(pyright.documents.get(python.uri).model, python.model)
+  assert.ok(oldRuff.disposed)
+
+  const latest = { ...python, text: 'edited while Ruff was paused' }
+  service.changeDocument(python.uri, latest.text)
+  await service.syncDocuments([readme, java, latest], { activeKey: python.key, maxSessions: 3 })
+  const newRuff = clients[4]
+  assert.deepEqual(connections.slice(-2), [['dispose', 'markdown'], ['connect', 'ruff']])
+  assert.ok(markdown.disposed)
+  assert.equal(service.clientFor('java'), jdtls)
+  assert.equal(newRuff.documents.get(python.uri).text, latest.text)
+  assert.equal(newRuff.documents.get(python.uri).model, python.model)
+  assert.equal(service.documents.get(readme.uri).text, readme.text)
+  assert.equal(clients.some(client => client.calls.some(([name]) => name === 'save')), false)
+  service.dispose()
+})
+
+test('tabs sharing a bounded language slot keep it until the last document closes', async () => {
+  const { service, clients } = fixture()
+  const a = row('a', 'unsaved a', { servers: ['pyright', 'ruff'] })
+  const b = row('b', 'unsaved b', { servers: ['pyright', 'ruff'] })
+  await service.syncDocuments([a, b], { activeKey: b.key, maxSessions: 1 })
+  await service.syncDocuments([a, b], { activeKey: a.key, maxSessions: 1 })
+  assert.equal(clients.length, 1)
+  assert.equal(clients[0].options.serverId, 'pyright')
+  assert.equal(clients[0].documents.size, 2)
+  assert.equal(service.closeDocument(a), true)
+  assert.equal(service.clientFor('python'), clients[0])
+  assert.equal(service.closeDocument(b), true)
+  assert.equal(service.clients.size, 0)
+  assert.deepEqual(clients[0].calls.slice(-3), [['close', a.uri], ['close', b.uri], ['dispose']])
   service.dispose()
 })
 
@@ -156,6 +206,18 @@ test('ordinary connection failure retains its client and ready resumes latest do
   service.dispose()
 })
 
+test('a transient backend capacity message survives the ready wait rejection', async () => {
+  const { service, clients, statuses } = fixture({ pending: true })
+  const pending = service.syncDocuments([row('a')])
+  const detail = '等待语言服务名额，正在重新连接'
+  clients[0].ready.reject(new Error('socket closed'))
+  clients[0].options.onStatus('closed', detail)
+  await pending
+  assert.equal(service.statesFor('python')[0].state, 'closed')
+  assert.equal(statuses.at(-1).detail, detail)
+  service.dispose()
+})
+
 test('explicit retry reconnects only failed slots and preserves documents and healthy services', async () => {
   const { service, clients } = fixture({ pending: true })
   const a = row('a', 'draft', { servers: ['pyright', 'ruff'] })
@@ -215,6 +277,18 @@ test('server removal closes that server only and capabilities can come from Ruff
   await service.syncDocuments([{ ...a, servers: [] }])
   assert.equal(clients[0].disposed, true)
   assert.equal(service.clients.size, 0)
+  service.dispose()
+})
+
+test('full documentation and native hover select the same semantic service regardless of readiness order', async () => {
+  const { service, clients } = fixture({ capabilities: { pyright: { hoverProvider: true }, ruff: { hoverProvider: true } } })
+  const a = row('a', 'draft', { servers: ['ruff', 'pyright'] })
+  await service.syncDocuments([a])
+  clients[0].hoverPriority = 1
+  clients[1].hoverPriority = 2
+  assert.equal(service.clientFor('python', 'hoverProvider'), clients[1])
+  await service.syncDocuments([{ ...a, servers: ['ruff'] }])
+  assert.equal(service.clientFor('python', 'hoverProvider'), clients[0])
   service.dispose()
 })
 

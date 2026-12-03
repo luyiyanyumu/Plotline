@@ -10,7 +10,7 @@ const root=resolve(process.argv[2]),out=resolve(process.argv[3])
 await mkdir(out,{recursive:true})
 const fixture=join(out,'chooser-fixture');await mkdir(fixture,{recursive:true})
 await writeFile(join(fixture,'README.md'),'# Isolated DPI picker verification\n')
-const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'file:///C:/Users/dyh/.workbuddy/binaries/node/workspace/node_modules/playwright-core/index.js')
+const pw=await import(process.env.PLAYWRIGHT_CORE_PATH||'playwright-core')
 const {chromium}=pw.default||pw
 const sleep=ms=>new Promise(done=>setTimeout(done,ms))
 async function port(){return new Promise((done,reject)=>{const s=net.createServer();s.on('error',reject);s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>done(p))})})}
